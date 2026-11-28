@@ -917,34 +917,48 @@ generating, not just the decode program at open) and prints the image symbol as 
 `SN_OPS_READ` reads the staged ids/positions back after every op; `SN_ARENA` prints both arena
 layouts; `SN_SNAP_ARG` prints the snapshot arguments each GDN launch is given.
 
-**What the gate says.** *Output identity*: **met at draft 1, 3 and 4** — token-for-token identical to
-the non-speculative run on both prompts, asserted for draft 1 by `tests/phase9.rs`; the row GEMVs are
-separately asserted bit-identical to the decode GEMVs they replace at T = 1, 2, 4, 8. Draft 2 (a
-three-row verify program) is **not** identical: `first difference 1`, and the standalone verifier
-reproduces it as `--chunk 3 --verify → head NMSE 0.486` while `--chunk 2` and `--chunk 4` are exact.
-*Throughput*: **not met** — 18.94 t/s plain; 10.96 t/s at draft 1, 7.67 t/s at draft 3 (nothing is
-accepted; the cycle costs what a verify of that many rows costs). The measured premise is narrower
-than the plan assumed: a second token through the trunk costs **1.24–1.5×** a first, a fourth ~1.9×,
-an eighth 3.5–7× (the row GEMV stops being bandwidth-bound past ~2 rows — 26 GB/s at T = 8). So the
-gate can only be met on *acceptance at K = 1–2*, and that is exactly what is broken.
+**What the gate says (2026‑11‑28b, after the defect below was fixed).** *Output identity*: **met at
+`--draft 1` through `--draft 4` on both prompts** — token‑for‑token identical to the non‑speculative
+run (`first difference none`) **and** the per‑token logits match it at NMSE **4.8e‑9** (gate 1e‑6),
+asserted for draft 1 by `tests/phase9.rs`, which is green including its acceptance floor. Draft 2 (the
+three‑row verify) is now identical too; the earlier `--chunk 3 → head NMSE 0.486` was the same defect
+as the draft's NaN head, not a verify‑program defect. *Acceptance*: **75.7 % at draft 1** on
+`p4-definition` (28/37), 45.6 % chained at draft 2, 36.6 % at 3, 25.8 % at 4 — a real draft chain that
+decays along the chain, which is what the phase asked for. *Throughput*: **still not met** — 18.92 t/s
+plain vs 17.73 t/s at draft 1 (mean 1.76 tokens per verify step), 15.27 at 2, 14.68 at 3, 10.65 at 4.
+The measured premise stays as narrow as §8.3 records, so the gate now hinges on per‑cycle cost, not on
+acceptance; that is the remaining Phase 9 work.
 
-**The open defect, stated where it will be found.** The draft block proposes **the token it was
-fed**: with `SN_SPEC_DEBUG=1`, every verify step stages `ids [t, t]`. At draft 2 the degenerate
-proposal is token 0 and the verify rows agree with it, which is where this session's earlier
-"acceptance 80 %" figures came from; they are not a working draft chain. Ruled out by measurement in
-this state: the verify path's matmuls (`SN_VER_NOROWS=1` changes nothing; the row GEMVs are
-bit-identical), the prefill path (identical with `--chunk 512`, `--chunk 8` and without chunking, on
-two prompts), the loop (`SN_SPEC_NODRAFT=1` behaves the same; emitted tokens stay identical to greedy),
-and the sampling plumbing (the value read is the value the program computed). That leaves the MTP
-front end: the `enorm(tok_embd) ‖ hnorm(h_hidden)` order, which row of `h_hidden` the draft reads
-(`generate_spec` copies `slots.h` into `slots.a` after each draft step while the draft's `hnorm` reads
-`slots.h`), or the draft position. It is a **regression** against this morning's state (71 %
-acceptance at draft 1, decaying normally along the chain), with no change to `mtp.rs`, the draft loop
-or the cache layout in between — and the kernel images were rebuilt from current sources in between,
-so the acceptance tables of the previous record were made with images that no longer exist.
-Reproducing that number is the first task, not tuning K. `tests/phase9.rs`'s acceptance floor
-(`accept_rate() > 0.2`) is **red** and is the tripwire that names it; leave it red until the front
-end is right, because a draft that predicts nothing still produces correct tokens — just slowly.
+**The defect, and what it actually was.** "The draft block proposes the token it was fed" was never a
+statement about the draft's judgement: the draft head was **all NaN**, and `sn_argmax_f32` writes
+nothing when no logit beats its initial `-INFINITY` (`if (bi[0] >= 0) *out_id = …`), so the pinned
+sample slot still held the **previous** token — the token fed to the draft. Two probes said so: `SN_SPEC_TOPK`
+(the draft's own top‑5, all NaN) and `SN_SPEC_NANSCAN` (step the draft program, name the first
+non‑finite or implausible value per buffer and the contents of that op's arguments). The first bad
+values appeared at `gemm attn_output blk.56` with plausible inputs — one op *downstream* of the real
+fault, because the earlier row GEMVs happened to be writing registers that held zero.
+
+The fault is one line in `SN_ROWS_CASE`: **`float acc[N];` with no initializer**, while
+`sn_q4k_row_dot_n` accumulates with `acc[t] +=`. Every row GEMV — the whole Phase 9 family — started
+its sum from register garbage. It passed every existing check because the checks only ran T = 2..4 and
+the garbage was usually zero; the T = 1 instantiation, which **only the draft program uses**, produced
+rows at 1e36 on some rows and 1e14 on others. Fixing the initialization took the row‑GEMV table from
+`T=1 FAIL on every shape` to **150 checks, 0 failing** (`sn gpu gemm --model M --rows 1,2,4,8`), and
+the MTP block was only in that table because this session added it: `gemm::model_shapes` deduplicated
+the draft block's tensors into the trunk's roles, and `blk.N.nextn.eh_proj.weight` — the widest `k` in
+the model — was not in `MATMUL_ROLES` at all, so no check had ever read those bytes.
+
+**The two front‑end facts that came with it.** (1) `Engine::handoff_hidden` handed the draft the raw
+`cur` row. The reference's `t_h_nextn` is `build_norm(cur, output_norm)` (`src/models/qwen35.cpp`,
+`build_output`) and `graph_mtp` applies `hnorm` **on top of that**, so the vector the draft must read
+is the one the trunk's head already reads — which the programs already leave in `slots.h` (one row per
+verified position). The handoff is now a row copy inside `slots.h`, and no copy at all for row 0, which
+is every post‑prefill handoff and the common accept case; the draft chain's next `h` is the draft's own
+shared‑head‑normed output, which the draft program already leaves in `slots.h` row 0 (the reference
+reads `llama_get_embeddings_nextn_ith(ctx_dft, …)` for the same reason). (2) `--sp-check`'s logits half
+read row `a` of `slots.vlogits` at `a * vocab`; `Slots` fields are arena **byte** offsets, so a row is
+`4 * vocab` bytes — the read landed mid‑row, which is why the same run showed identical tokens next to
+a "worst NMSE 9e‑1". `Engine::vlogits_row` names the stride once.
 
 **Deliberate departures from the plan, recorded.** (1) The MTP block keeps **its own KV**, with a
 separate meta block (`cache::CacheGeom::mtp_kv`, `Sessions::{append_mtp, truncate_mtp}`): one draft
@@ -1018,7 +1032,8 @@ cases have a frozen `.prompt` and are still refused over the wire.
 **10.4, 10.5 and the rest of 10.3 remain**: `/v1/chat/completions` + `/v1/completions` and SSE, stop ids
 and stop sequences (`chat::stop_ids`/`stop_sequences` exist), samplers and `logprobs` on device, CORS /
 API keys / chunked transfer if any client needs them, sessions, `Tools/openai-check.py`, and CI. Test
-state: `cargo test --workspace` green except the Phase 9 accept‑rate tripwire; `cargo clippy
+state (2026‑11‑28b): `cargo test --workspace` green **including** the Phase 9 accept‑rate
+tripwire; `cargo clippy
 --workspace --all-targets` 0.
 
 The contract is `llama-server`'s, not a re‑interpretation of it. The reference of record is

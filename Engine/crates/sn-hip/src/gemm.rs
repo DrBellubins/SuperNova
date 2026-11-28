@@ -50,7 +50,7 @@ pub const PICK_CUS: usize = 40;
 /// the twelfth: decode *gathers* a row of it (`row_gather_*`, Phase 6) rather than multiplying,
 /// but it has the same shape as `output` and the same cost when it is used, and the plan counts it
 /// in the §1.2 table. `nextn.eh_proj` is a thirteenth shape and belongs to Phase 9 (MTP).
-pub const MATMUL_ROLES: [&str; 12] = [
+pub const MATMUL_ROLES: [&str; 13] = [
     "token_embd.weight",
     "output.weight",
     "blk.N.attn_qkv_gate.weight",
@@ -63,6 +63,10 @@ pub const MATMUL_ROLES: [&str; 12] = [
     "blk.N.ffn_gate.weight",
     "blk.N.ffn_up.weight",
     "blk.N.ffn_down.weight",
+    // The MTP block's fused front end: the widest `k` in the model (2·n_embd), and the matmul that
+    // decides whether a draft is worth anything. A role list that stops at the trunk's leaves the
+    // draft program reading a matrix no check has ever run.
+    "blk.N.nextn.eh_proj.weight",
 ];
 
 /// One shape, and a real tensor that has it.
@@ -84,6 +88,11 @@ pub struct Shape {
     pub variant: bool,
     /// How many times this tensor is streamed per decoded token, from the plan.
     pub visits: usize,
+    /// Set for a tensor of the **MTP block** (`blk.56.*`). Its role is the trunk role — the draft
+    /// block is a full-attention block, by §2.8 — so deduplicating by (role, type) leaves the draft
+    /// program reading weight bytes nothing ever checked. That is exactly how the first `--draft`
+    /// defect hid: a head full of NaN, with no failing check anywhere in the suite.
+    pub mtp: Option<usize>,
 }
 
 impl Shape {
@@ -93,6 +102,14 @@ impl Shape {
     }
     pub fn key(&self) -> String {
         format!("{}x{}", self.n, self.k)
+    }
+    /// The role as it should appear in a check name: the real block index for an MTP tensor, so a
+    /// line in the table says which bytes were actually read.
+    pub fn role_label(&self) -> String {
+        match self.mtp {
+            Some(blk) => self.role.replacen("blk.N.", &format!("blk.{blk}."), 1),
+            None => self.role.to_string(),
+        }
     }
 }
 
@@ -121,6 +138,16 @@ fn dtype_of(type_name: &str) -> Option<DType> {
 /// tensor of a (role, type) pair is the representative, so two runs pick the same bytes.
 pub fn model_shapes(g: &Gguf, plan: &Plan) -> Result<Vec<Shape>> {
     let mut out: Vec<Shape> = Vec::new();
+    // The draft program reads the MTP block's weights; the trunk budget does not, and neither did
+    // this table, until the first `--draft` NaN said otherwise. Their role is the trunk role, so the
+    // block index is what keeps them a separate entry.
+    let mtp_block = plan.execs.iter().find(|e| e.mtp != 0).map(|e| e.tensor_block);
+    let is_mtp_tensor = |name: &str| -> bool {
+        mtp_block == name
+            .strip_prefix("blk.")
+            .and_then(|r| r.split('.').next())
+            .and_then(|n| n.parse::<usize>().ok())
+    };
     for t in g.tensors() {
         let role = match role_of(&t.name) {
             Some(r) => r,
@@ -141,7 +168,8 @@ pub fn model_shapes(g: &Gguf, plan: &Plan) -> Result<Vec<Shape>> {
         }
         let n = t.ne[1] as usize;
         let k = t.ne[0] as usize;
-        if out.iter().any(|s| s.role == role && s.dtype == dtype) {
+        let mtp = is_mtp_tensor(&t.name);
+        if out.iter().any(|s| s.role == role && s.dtype == dtype && s.mtp.is_some() == mtp) {
             continue;
         }
         // A shape only belongs to the trunk if some execution reads it; the head and the embedding
@@ -157,6 +185,7 @@ pub fn model_shapes(g: &Gguf, plan: &Plan) -> Result<Vec<Shape>> {
             bytes: t.size as usize,
             variant: false,
             visits,
+            mtp: if mtp { mtp_block } else { None },
         });
         // A second element type for the same role is a second entry (same shape, different bytes).
     }
@@ -173,7 +202,8 @@ pub fn model_shapes(g: &Gguf, plan: &Plan) -> Result<Vec<Shape>> {
             Some(d) => d,
             None => continue,
         };
-        if out.iter().any(|s| s.role == role && s.dtype == dtype) {
+        let mtp = is_mtp_tensor(&t.name);
+        if out.iter().any(|s| s.role == role && s.dtype == dtype && s.mtp.is_some() == mtp) {
             continue;
         }
         let n = t.ne[1] as usize;
@@ -190,6 +220,7 @@ pub fn model_shapes(g: &Gguf, plan: &Plan) -> Result<Vec<Shape>> {
             bytes: t.size as usize,
             variant: true,
             visits,
+            mtp: if mtp { mtp_block } else { None },
         });
     }
     if out.len() < MATMUL_ROLES.len() {
@@ -491,18 +522,26 @@ pub fn rows_checks(
     let mut out = Vec::new();
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     // One shape per weight class: the row mapping is the same code for every (n, k), and the pair
-    // check above already covers "two matrices, one launch".
+    // check above already covers "two matrices, one launch". Plus every MTP-block tensor of that
+    // class: the draft program runs this kernel at T = 1 on those bytes, and no trunk shape's bytes
+    // can vouch for them.
     for want in ["q4_k", "q6_k", "f32"] {
-        let s = match shapes.iter().find(|s| s.type_name == want && s.role != "blk.N.nextn.eh_proj.weight") {
-            Some(s) => s,
-            None => continue,
-        };
-        let si = shapes.iter().position(|x| std::ptr::eq(x, s)).unwrap();
-        for &t in token_rows {
-            if !(2..=4).contains(&t) {
+        let mut picked: Vec<&Shape> = Vec::new();
+        if let Some(s) = shapes
+            .iter()
+            .find(|s| s.type_name == want && s.mtp.is_none() && s.role != "blk.N.nextn.eh_proj.weight")
+        {
+            picked.push(s);
+        }
+        picked.extend(shapes.iter().filter(|s| s.type_name == want && s.mtp.is_some()));
+        // T = 1 is the claim the draft program rests on, and the one the CLI's default row list asks
+        // for: an instantiation that is never launched by any check is a free pass.
+        for (s, t) in picked.iter().flat_map(|s| token_rows.iter().map(move |t| (*s, *t))) {
+            if !(1..=MAX_ROW_GEMV_ROWS).contains(&t) {
                 continue;
             }
-            eprintln!("  checking {want} rows x{t} ({}) ...", s.role);
+            let si = shapes.iter().position(|x| std::ptr::eq(x, s)).unwrap();
+            eprintln!("  checking {want} rows x{t} ({}) ...", s.role_label());
             // T distinct token rows, token-major, exactly the arena layout the chunk program uses.
             let mut x = Vec::with_capacity(s.k * t);
             for tt in 0..t {
@@ -553,7 +592,7 @@ pub fn rows_checks(
                 }
             }
             out.push(Check {
-                name: format!("gemv rows {want} x{t} {}", s.key()),
+                name: format!("gemv rows {want} x{t} {} {}", s.role_label(), s.key()),
                 against: "sn_core::dq",
                 n: s.n * t,
                 nmse: if bad_oracle == 0 { 0.0 } else { 1.0 },
@@ -561,7 +600,7 @@ pub fn rows_checks(
                 gate: 0.0,
             });
             out.push(Check {
-                name: format!("gemv rows {want} x{t} bit-identical to the single-row GEMV"),
+                name: format!("gemv rows {want} x{t} {} bit-identical to the single-row GEMV", s.role_label()),
                 against: "single-token GEMV",
                 n: s.n * t,
                 nmse: if bad_bit == 0 { 0.0 } else { 1.0 },
@@ -832,7 +871,7 @@ pub fn gemm_checks(p5: &Phase5, g: &Gguf, ws: &mut WeightSlab, shapes: &[Shape],
             continue;
         }
         let t0 = std::time::Instant::now();
-        eprintln!("  checking {} {} [{}] ...", s.role, s.key(), s.type_name);
+        eprintln!("  checking {} {} [{}] ...", s.role_label(), s.key(), s.type_name);
         ws.rewind(); // one shape's buffers never outlive its iteration
         let waddr = ws.slab.addr() + ws.offsets[i] as u64;
         let xoff = ws.alloc(s.k * 4)?;
@@ -929,7 +968,7 @@ pub fn gemm_checks(p5: &Phase5, g: &Gguf, ws: &mut WeightSlab, shapes: &[Shape],
             std::fs::write(format!("/tmp/sn_want_{}.txt", s.type_name), want.iter().map(|v| format!("{v:.9e}\n")).collect::<String>()).ok();
             eprintln!("    {} row0: got {:?} want {:?} (x/got/want in /tmp/sn_*.txt)", s.tensor, &got[..2], &want[..2]);
         }
-        out.push(score_g(&format!("gemv {} {} [{}] wpr={wpr}", s.role, s.key(), s.type_name), &got, &want, 1e-4));
+        out.push(score_g(&format!("gemv {} {} [{}] wpr={wpr}", s.role_label(), s.key(), s.type_name), &got, &want, 1e-4));
 
         // ---- the same GEMV with the pre-norm folded in -------------------------------
         let norm: Vec<f32> = (0..s.k).map(|j| 1.0 + 0.001 * ((j % 61) as f32) - 0.03).collect();
@@ -941,7 +980,7 @@ pub fn gemm_checks(p5: &Phase5, g: &Gguf, ws: &mut WeightSlab, shapes: &[Shape],
         let nx = oracle::rmsnorm(&x, Some(&norm), plan.hp.rms_eps);
         let mut want2 = vec![0f32; s.n];
         m.gemv_par(&nx, &mut want2, threads);
-        out.push(score_g(&format!("gemv {} {} [{}] + norm folded", s.role, s.key(), s.type_name), &got2, &want2, 1e-4));
+        out.push(score_g(&format!("gemv {} {} [{}] + norm folded", s.role_label(), s.key(), s.type_name), &got2, &want2, 1e-4));
 
         // ---- the GEMM path, on shapes with reuse --------------------------------------
         eprintln!("    {} in {:.1} s", s.role, t0.elapsed().as_secs_f64());
@@ -974,7 +1013,7 @@ pub fn gemm_checks(p5: &Phase5, g: &Gguf, ws: &mut WeightSlab, shapes: &[Shape],
                 // Only the checked columns take part in the score.
                 let got_sub: Vec<f32> = (0..t).step_by(stride).flat_map(|c| gotg[c * s.n..(c + 1) * s.n].to_vec()).collect();
                 let want_sub: Vec<f32> = (0..t).step_by(stride).flat_map(|c| wantg[c * s.n..(c + 1) * s.n].to_vec()).collect();
-                let mut c = score_g(&format!("gemm {} {} x T={t} ({checked}/{t} columns) [{}]", s.role, s.key(), s.type_name), &got_sub, &want_sub, 1e-4);
+                let mut c = score_g(&format!("gemm {} {} x T={t} ({checked}/{t} columns) [{}]", s.role_label(), s.key(), s.type_name), &got_sub, &want_sub, 1e-4);
                 c.n = got_sub.len();
                 out.push(c);
                 let _ = checked;
@@ -1005,6 +1044,7 @@ pub fn f32_checks(p5: &Phase5, ws: &mut WeightSlab, dev: &crate::hip::Device, st
         bytes: n * k * 4,
         variant: true,
         visits: 0,
+        mtp: None,
     };
     let xoff = ws.alloc(k * 4)?;
     let yoff = ws.alloc(n * 4)?;
@@ -1115,7 +1155,7 @@ pub fn pair_checks(p5: &Phase5, g: &Gguf, ws: &mut WeightSlab, shapes: &[Shape],
             let m = Mat::by_name(g, &s.tensor)?;
             let mut want = vec![0f32; s.n];
             m.gemv_par(&x, &mut want, threads);
-            out.push(score_g(&format!("gemv pair {} {}", s.role, s.key()), got, &want, 1e-4));
+                out.push(score_g(&format!("gemv pair {} {}", s.role_label(), s.key()), got, &want, 1e-4));
         }
         // And the pair must agree with the two single launches bit-for-bit: same kernel body, same
         // accumulation order per row, so any difference is the row mapping, not rounding.

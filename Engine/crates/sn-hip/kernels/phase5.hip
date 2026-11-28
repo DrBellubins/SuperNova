@@ -573,9 +573,15 @@ extern "C" __global__ void sn_gemv_f32(const float* __restrict__ W, const float*
 // shape than the same kernel sized to four, which is exactly the amortisation this kernel exists to
 // provide. `red`/`ystride`/`row`/`in_row` are the caller's; the store is the group sum the
 // single-row GEMV does, unchanged.
+//
+// The accumulators are **zeroed**, not merely declared, and that is not a style point:
+// `sn_q4k_row_dot_n` accumulates with `acc[t] +=`, so an uninitialized `float acc[N]` starts the sum
+// from register garbage. The T >= 2 checks passed for weeks on registers that happened to hold zero;
+// the T = 1 instantiation - the one the MTP draft program runs - started some rows at 1e36 and the
+// draft head came out NaN. The single-row entry point has always written `float acc = 0.0f;`.
 #define SN_ROWS_CASE(N, DOT_CALL)                                                     \
     case N: {                                                                         \
-        float acc[N];                                                                 \
+        float acc[N] = { 0.0f };                                                      \
         DOT_CALL;                                                                     \
         for (int t_ = 0; t_ < N; t_++) {                                              \
             const float v_ = sn_row_group_sum(acc[t_], red, warps_per_row);            \

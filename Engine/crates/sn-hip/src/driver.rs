@@ -270,6 +270,54 @@ impl Engine {
             let t = g.tensor(name)?;
             Ok((*wmap.get(&t.offset).unwrap_or(&t.offset), sn_core::qtypes::name(t.ty).to_string()))
         };
+        // `SN_VERIFY_WEIGHTS=1`: every name a program can ask for, checked to be the bytes the file
+        // has **at the address the program will bake**. The repack moves tensors, and a name that
+        // resolves to a moved-but-not-remapped offset is the silent kind of wrong: plausible garbage
+        // on some rows and a NaN on others, never an error. `--draft`'s first NaN is what asked for
+        // this, so the check runs over every tensor rather than the trunk's subset.
+        if std::env::var_os("SN_VERIFY_WEIGHTS").is_some() {
+            // 192 bytes stays inside the first super-block of every quant the model uses (a Q6_K
+            // super-block is copied verbatim and then zero-padded, a Q4_K block is 144), so a prefix
+            // compare is a true compare.
+            const WIN: usize = 192;
+            let wslab = sub.weights()?;
+            let data = g.data_section();
+            let api = sub.dev.api;
+            let mut checked = 0usize;
+            let mut bad: Vec<String> = Vec::new();
+            for t in g.tensors() {
+                let Some((off, _)) = names.get(&t.name) else { continue };
+                let n = WIN.min(t.size as usize);
+                let got = wslab.read(&api, *off as usize, n)?;
+                let want = &data[t.offset as usize..t.offset as usize + n];
+                checked += 1;
+                if got != want {
+                    let at = got.iter().zip(want).position(|(a, b)| a != b).unwrap_or(0);
+                    bad.push(format!(
+                        "{}: gguf offset {:#x} resolved to device offset {:#x}; byte {at} differs (device {:?} vs file {:?})",
+                        t.name,
+                        t.offset,
+                        off,
+                        &got[at..(at + 8).min(n)],
+                        &want[at..(at + 8).min(n)],
+                    ));
+                }
+            }
+            eprintln!(
+                "SN_VERIFY_WEIGHTS: {} tensors compared against the file at their resolved address, {} mismatched",
+                checked,
+                bad.len()
+            );
+            for b in bad.iter().take(12) {
+                eprintln!("SN_VERIFY_WEIGHTS: {b}");
+            }
+            if !bad.is_empty() {
+                return Err(Error::msg(format!(
+                    "SN_VERIFY_WEIGHTS: {} tensor names do not resolve to their own bytes",
+                    bad.len()
+                )));
+            }
+        }
         let bases = Bases {
             activations: sub.activations()?.addr(),
             weights: sub.weights()?.addr(),
@@ -999,6 +1047,9 @@ impl Engine {
     /// same rule prefill chunks follow: the first run of a program is also the first time the device
     /// loads its code, and a module load inside a capture is not something to discover late).
     fn replay_spec(&mut self, draft: bool, idx: usize) -> Result<()> {
+        if draft && std::env::var_os("SN_SPEC_NANSCAN").is_some() {
+            return self.scan_draft_nan();
+        }
         let (program, graph) = if draft {
             let p = self.draft.as_mut().ok_or_else(|| Error::msg("no draft program"))?;
             (&mut p.program, &mut p.graph)
@@ -1040,6 +1091,125 @@ impl Engine {
         self.sub.sync()
     }
 
+    /// `SN_SPEC_NANSCAN=1`: step the draft program one op at a time and name the first op that
+    /// leaves a non-finite value in any activation buffer it can write.
+    ///
+    /// This exists because of what a NaN draft looks like from the outside: the program runs without
+    /// faulting, the head is full of NaN, `sn_argmax_f32` never finds a new maximum, and the pinned
+    /// sample slot still holds the **previous** token - which is the token the draft was fed. So "the
+    /// draft proposes the token it was fed" is not a statement about the draft's judgement at all; it
+    /// is the read-back of a stale slot. The op that first produced a NaN is the whole diagnosis, and
+    /// no amount of reading the accept histogram can say it.
+    fn scan_draft_nan(&mut self) -> Result<()> {
+        const SCAN: usize = 4096; // elements of each watched buffer read back after every op
+        let api = self.sub.dev.api;
+        let base = self.bases.activations;
+        let s = &self.slots;
+        let qg_gate = s.qg + 4 * self.plan.hp.dims.n_q * 4; // the gate half of the `attn_q` row
+        let watch: Vec<(&str, u64)> = [
+            ("mtp_emb", s.mtp_emb),
+            ("concat", s.concat),
+            // The scan reads `SCAN` elements; `concat` is 2·d wide, so the hnorm half needs its own
+            // entry or the half that `eh_proj` is most likely to get wrong is the half nobody looks at.
+            ("concat_h", s.concat + 4 * s.d * 4),
+            ("a", s.a),
+            ("h", s.h),
+            ("branch", s.branch),
+            ("qg", s.qg),
+            // Q occupies columns 0..n_q of the `attn_q` row and the gate the rest, so watching `qg`
+            // alone says nothing about the half the gate norm reads.
+            ("qg_gate", qg_gate),
+            ("k", s.k),
+            ("v", s.v),
+            ("attn_out", s.attn_out),
+            ("attn_gated", s.attn_gated),
+            ("ffn_g", s.ffn_g),
+            ("ffn_u", s.ffn_u),
+            ("ffn_act", s.ffn_act),
+            ("head", s.head),
+            ("cos", s.cos),
+            ("sin", s.sin),
+        ]
+        .into_iter()
+        .map(|(n, o)| (n, base + o as u64))
+        .collect();
+        let p = self.draft.as_mut().ok_or_else(|| Error::msg("no draft program"))?;
+        // Before anything is launched: is any watched buffer *already* holding something implausible?
+        // A value flagged after op N is only evidence about op N if the buffer was clean before the
+        // program ran - the trunk's own programs write to most of these slots too.
+        for (name, addr) in &watch {
+            let v = crate::program::dump_f32(&api, *addr, SCAN);
+            let pre = v.iter().filter(|x| !x.is_finite() || x.abs() > IMPLAUSIBLE).count();
+            if pre != 0 {
+                eprintln!(
+                    "NANSCAN pre: {name} already holds {pre} implausible values, e.g. {:?}",
+                    &v[..4.min(v.len())]
+                );
+            }
+        }
+        let labels: Vec<String> = p.program.ops().iter().map(|o| o.label.clone()).collect();
+        // The arguments of the op that first produced the NaN, as the buffers they point at. Which
+        // input was already bad, and whether the weight pointer is reading the tensor anyone thinks
+        // it is, are the two questions this answers; nothing else in the trace can say them.
+        let argv: Vec<Vec<crate::program::Arg>> = p
+            .program
+            .ops()
+            .iter()
+            .map(|o| match &o.kind {
+                crate::program::OpKind::Kernel { args, .. } => args.clone(),
+                _ => Vec::new(),
+            })
+            .collect();
+        let wbase = self.bases.weights;
+        let cbase = self.bases.caches;
+        let mut seen: Vec<&str> = Vec::new();
+        // An activation of a normed transformer is O(1..10²); 1e20 is as much a defect as a NaN, it
+        // just does not say so. It is also what a wrong stride or the wrong half of a buffer looks
+        // like, and the first `--draft` bug was of that kind, so the scan flags both.
+        const IMPLAUSIBLE: f32 = 1e6;
+        crate::program::stepped_launch(&self.sub.dev, self.sub.stream, &p.program, &mut |i| {
+            for (name, addr) in &watch {
+                if seen.iter().any(|n| n == name) {
+                    continue;
+                }
+                let v = crate::program::dump_f32(&api, *addr, SCAN);
+                let hit = v.iter().position(|x| !x.is_finite() || x.abs() > IMPLAUSIBLE);
+                if let Some(first) = hit {
+                    let hits = v.iter().filter(|x| !x.is_finite() || x.abs() > IMPLAUSIBLE).count();
+                    eprintln!(
+                        "NANSCAN {name} first {} at element {first} of {hits} after op {i} {}; values {:?}",
+                        if v[first].is_finite() { "implausible value" } else { "non-finite value" },
+                        labels.get(i).map(|s| s.as_str()).unwrap_or("?"),
+                        &v[first.saturating_sub(2)..(first + 4).min(v.len())],
+                    );
+                    for k in i.saturating_sub(2)..=i {
+                        for (j, arg) in argv.get(k).map(|a| a.as_slice()).unwrap_or(&[]).iter().enumerate() {
+                            if let crate::program::Arg::Ptr(addr) = arg {
+                                let addr = *addr;
+                                let is_w = addr >= wbase && addr < wbase + self.weights_len as u64;
+                                eprintln!(
+                                    "NANSCAN   op {k} arg {j} {} {addr:#x}: floats {:?}",
+                                    if is_w {
+                                        "weights"
+                                    } else if addr >= cbase {
+                                        "caches"
+                                    } else {
+                                        "activations"
+                                    },
+                                    crate::program::dump_f32(&api, addr, 6),
+                                );
+                            }
+                        }
+                    }
+                    seen.push(name);
+                }
+            }
+        })?;
+        self.sub.sync()?;
+        eprintln!("NANSCAN draft program: {} watched buffers went non-finite", seen.len());
+        Ok(())
+    }
+
     /// Stage one draft step: the token id and position the MTP block consumes (row 0 of the chunk
     /// arrays, the same rows the verify program reads) and the **draft** meta row, whose length is
     /// the draft block's own cache length.
@@ -1054,6 +1224,43 @@ impl Engine {
         Ok(())
     }
 
+    /// The byte offset of one verify row's logits. Every `Slots` field is an arena **byte** offset
+    /// (slots are reserved with `f32s(n) = n * 4`), so a logits row is `4 * vocab` bytes wide. Taking
+    /// `row * vocab` instead reads from the middle of an earlier row - which is what made `--sp-check`
+    /// report a worst-case NMSE of 9e-1 next to a token sequence that was identical, and left the
+    /// logits half of that gate untrustworthy for two sessions.
+    fn vlogits_row(&self, row: usize) -> usize {
+        self.slots.vlogits + 4 * row * self.plan.hp.vocab
+    }
+
+    /// `SN_SPEC_TOPK=1`: read the draft's own logits back and name what it actually proposed, with
+    /// the fed token and the magnitude of the `h` half it was given. "the draft proposes the token it
+    /// was fed" has two very different causes - the draft program wrote nothing (the read-back is the
+    /// *previous* sample, which is the fed token by construction), or it wrote a peaked distribution
+    /// on the wrong token - and only the logits say which. One 1 MB read-back per draft step, under a
+    /// debug switch, which is the price of not guessing.
+    fn draft_topk(&self, fed: u32, pos: u32) -> Result<()> {
+        let d = self.plan.hp.n_embd;
+        let lg = self.read_f32(self.slots.head, self.plan.hp.vocab)?;
+        let mut top: Vec<(f32, u32)> = lg.iter().enumerate().map(|(i, v)| (*v, i as u32)).collect();
+        top.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        // The two halves of the concat the `eh_proj` consumed. Reading them after the draft program
+        // ran (rather than the `h` row before it) is deliberate: the draft's own `rmsnorm attn`
+        // overwrites `slots.h`, and `slots.concat` is the only place the front end's input survives.
+        let e = self.read_f32(self.slots.concat, d)?;
+        let hh = self.read_f32(self.slots.concat + 4 * d, d)?;
+        let l2 = |v: &[f32]| -> f64 { v.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt() };
+        eprintln!(
+            "TOPK draft fed {fed} pos {pos}: top5 {} | max|logit| {:.3} flat {} | concat L2 enorm {:.4} hnorm {:.4}",
+            top.iter().take(5).map(|(v, i)| format!("{i}:{v:.3}")).collect::<Vec<_>>().join(" "),
+            lg.iter().fold(0f32, |m, v| m.max(v.abs())),
+            lg.iter().all(|v| *v == lg[0]),
+            l2(&e),
+            l2(&hh),
+        );
+        Ok(())
+    }
+
     /// The argmax the last verify left in pinned memory for row `r` (row 0 is at `PIN_SAMPLE`).
     fn sampled_row(&mut self, r: usize) -> Result<u32> {
         let o = decode::PIN_SAMPLE + 4 * r;
@@ -1062,15 +1269,26 @@ impl Engine {
         Ok(u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]))
     }
 
-    /// Hand the MTP block the trunk's pre-head hidden state for a position (§2.8's `h_hidden`): a
-    /// 16 KB device-to-device copy of one row of `cur` into `slots.h`, which is where the draft
-    /// program's `hnorm` reads it. A row, because which row is the newest *accepted* one is a
-    /// host-side fact (the accept test), and the draft program is one captured graph that cannot
-    /// branch on it.
+    /// Hand the MTP block the `h` it is fed (§2.8's `h_hidden`). It is the **normed** pre-head
+    /// vector, not the raw residual: the reference's `t_h_nextn` is `build_norm(cur, output_norm)`
+    /// (`src/models/qwen35.cpp`, `build_output`), and the MTP graph applies `hnorm` *on top of that*
+    /// (`graph_mtp`: `h_norm = build_norm(h_embd, nextn.hnorm)`, then `concat(e_norm, h_norm)`).
+    ///
+    /// The trunk already produces exactly that vector for the head: the decode and prefill programs
+    /// leave it in `slots.h` row 0, and a verify program writes one row per verified position. So this
+    /// is a row copy inside `slots.h`, and for row 0 - every post-prefill handoff, and the common
+    /// accept case - there is nothing to copy at all.
+    ///
+    /// Copying the raw `cur` row (which this did, and which the old comment argued for) hands the
+    /// draft an h with `output_norm`'s per-channel gain missing: a plausible-looking draft with no
+    /// acceptance, which is the exact failure mode Phase 9 was stuck in.
     fn handoff_hidden(&self, row: usize) -> Result<()> {
+        if row == 0 {
+            return Ok(());
+        }
         let d = self.plan.hp.n_embd;
         let act = self.sub.activations()?;
-        act.copy_dev(&self.sub.dev.api, self.sub.stream, self.slots.h, self.slots.cur + 4 * d * row, 4 * d)
+        act.copy_dev(&self.sub.dev.api, self.sub.stream, self.slots.h, self.slots.h + 4 * d * row, 4 * d)
     }
 
     /// Roll the GDN state back to the snapshot boundary `slot`: two launches (the state regions, then
@@ -1148,13 +1366,11 @@ impl Engine {
 
         // ---- prefill, exactly the Phase 8 path ----------------------------------------
         self.prefill(seq, prompt, chunk)?;
-        let last_chunk = *chunk_lengths(prompt.len(), chunk.clamp(1, self.n_chunk.max(1))).last().unwrap();
         let mut out = vec![self.sampled()?];
         on_token(prompt.len(), out[0], &self.logits()?);
-        // The first draft consumes the trunk hidden of the **last prompt token**, which the prefill
-        // program left in `cur` (its last row). Nothing extra is computed: `h_hidden` is an
-        // intermediate the LM head already had to produce.
-        self.handoff_hidden(last_chunk - 1)?;
+        // The first draft consumes the trunk hidden of the **last prompt token**, which is what the
+        // prefill program's own head left in `slots.h` row 0: `h_hidden` is the normed vector, and the
+        // head had to compute it to produce the logits. Nothing is copied, and nothing extra is computed.
 
         let vocab = self.plan.hp.vocab;
         let _ = seed; // see the note above `impl Engine`: no host-side sampler in this path yet.
@@ -1184,12 +1400,16 @@ impl Engine {
                 self.stage_draft(seq, tok, pos)?;
                 if std::env::var_os("SN_SPEC_DEBUG").is_some() { eprintln!("DBG cycle {n} draft j={j} pos {pos} l0 {l0} mtp_len {}", self.sessions.mtp_len(seq), n=st.cycles); }
                 self.replay_spec(true, 0)?;
+                if std::env::var_os("SN_SPEC_TOPK").is_some() {
+                    self.draft_topk(tok, pos)?;
+                }
                 let dft = self.sampled()?;
                 drafts.push(dft);
-                // The next draft step's `h_hidden` is the MTP block's own pre-head state (§2.8 as
-                // the reference runs it: the draft chain feeds itself, since the trunk has not seen
-                // this token).
-                self.sub.activations()?.copy_dev(&self.sub.dev.api, self.sub.stream, self.slots.h, self.slots.a, 4 * self.plan.hp.n_embd)?;
+                // The next draft step's `h_hidden` is this step's own `t_h_nextn` - the reference
+                // reads `llama_get_embeddings_nextn_ith(ctx_dft, …)`, which the MTP graph sets to the
+                // **shared-head-normed** output (`graph_mtp`: `build_norm(cur, shared_head_norm)`
+                // before `t_h_nextn`). The draft program already leaves exactly that vector in
+                // `slots.h` row 0, where its next `hnorm` reads it, so a draft chain costs no copy.
                 tok = dft;
                 pos += 1;
             }
@@ -1219,7 +1439,7 @@ impl Engine {
                 let ok = match accept {
                     Accept::Greedy => model == dft,
                     Accept::Typical { tau } => {
-                        let lg = self.read_f32(self.slots.vlogits + a * vocab, vocab)?;
+                        let lg = self.read_f32(self.vlogits_row(a), vocab)?;
                         typical_accept(&lg, dft as usize, tau)
                     }
                 };
@@ -1255,13 +1475,13 @@ impl Engine {
             // 1 MB read-back per emitted token is exactly the host traffic Phase 4 removed.
             for j in 0..a {
                 let tk = drafts[j];
-                let lg = if row_logits { self.read_f32(self.slots.vlogits + j * vocab, vocab)? } else { Vec::new() };
+                let lg = if row_logits { self.read_f32(self.vlogits_row(j), vocab)? } else { Vec::new() };
                 out.push(tk);
                 on_token((p0 + 1 + j as u32) as usize, tk, &lg);
                 emitted += 1;
             }
             let next = self.sampled_row(a)?;
-            let lg = if row_logits { self.read_f32(self.slots.vlogits + a * vocab, vocab)? } else { Vec::new() };
+            let lg = if row_logits { self.read_f32(self.vlogits_row(a), vocab)? } else { Vec::new() };
             out.push(next);
             on_token((p0 + 1 + a as u32) as usize, next, &lg);
             emitted += 1;

@@ -451,6 +451,13 @@ pub fn dump_u32(api: &HipApi, addr: u64, n: usize) -> Vec<u32> {
     v
 }
 
+/// The same read-back as `dump_u32`, as the floats the buffers actually hold. Used by the Phase 9
+/// NaN scan: the first non-finite value in a program is the only fact worth knowing about a program
+/// that runs without faulting.
+pub fn dump_f32(api: &HipApi, addr: u64, n: usize) -> Vec<f32> {
+    dump_u32(api, addr, n).into_iter().map(f32::from_bits).collect()
+}
+
 fn launch_one(dev: &Device, stream: HipStream, op: &Op) -> Result<()> {
     let single = Program { ops: vec![op.clone()], device: String::new() };
     single.launch(dev, stream)

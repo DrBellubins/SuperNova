@@ -23,10 +23,10 @@
 //! per speculation cycle is not one row per accepted token, and the two lengths differ by
 //! construction.
 //!
-//! The h input (`h_hidden`) is the trunk's pre-head hidden state for the newest accepted token —
-//! "the trunk's pre-head hidden state" per §2.8 — staged by the driver into `slots.h` before this
-//! program runs. `hnorm` is applied here, so the trunk's `output_norm` is *not* applied twice: the
-//! value handed over is `cur`, not the normed vector the LM head reads.
+//! The h input (`h_hidden`) is the trunk's **normed** pre-head vector for the newest accepted
+//! token: the reference's `t_h_nextn` is `build_norm(cur, output_norm)` and `graph_mtp` applies
+//! `hnorm` on top of that, so the value handed over is the same vector the trunk's LM head reads
+//! (see `Engine::handoff_hidden`). `hnorm` is applied here, on top of `output_norm` — not instead of it.
 
 use sn_core::error::Result;
 use sn_core::plan::Plan;
@@ -95,9 +95,10 @@ pub fn compile_mtp(
 
     // ---- the front end: enorm(tok_embd) ; hnorm(h_hidden) -> eh_proj ------------------
     // The concatenation is an addressing fact, not a copy: each norm writes its own half of
-    // `slots.concat`, in the order §2.8 gives (e then h), which is the order `eh_proj`'s 8192-wide
-    // input expects. Getting that backwards is a plausible-looking draft with a low acceptance rate,
-    // not an error — which is why the acceptance rate is one of this phase's reported numbers.
+    // `slots.concat`, in the order the reference builds it (`ggml_concat(e_norm, h_norm, 0)` in
+    // `graph_mtp`), which is the order `eh_proj`'s 8192-wide input expects. Getting that backwards is
+    // a plausible-looking draft with a low acceptance rate, not an error — which is why the acceptance
+    // rate is one of this phase's reported numbers.
     let (emb_off, emb_ty) = weights("token_embd.weight")?;
     b.push(
         "mtp embd row",
