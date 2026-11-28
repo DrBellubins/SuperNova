@@ -203,20 +203,36 @@ __device__ __forceinline__ void sn_q4k_sc_min(const unsigned char* s, int j, flo
 /// `wr` is the base of the row, `in_row` the caller's index inside its row group, `red` the
 /// workgroup's reduce scratch. Every thread of a row group must call it: the norm scale and the
 /// row reduce both use `__syncthreads`.
-__device__ __forceinline__ float sn_q4k_row_dot(const unsigned char* __restrict__ wr, const float* __restrict__ x,
-                                                int k, const float* __restrict__ norm_w, float eps, int warps_per_row,
-                                                int in_row, float* red) {
+/// Q4_K's row dot for **T token rows of activations at once**. The weight loads, the scale/min
+/// decode and the super-block walk exist once; only the activation loads and the multiply-adds are
+/// per token. That is the primitive Phase 9's verify step needs: two or three tokens sharing one
+/// pass over the 8.8 GB of weights is the difference between a speculative step costing T tokens'
+/// bandwidth and costing one (`Docs/design-plan.md` §5: past 25 t/s the only lever is *fewer weight
+/// reads per emitted token*).
+///
+/// `acc[0..T]` comes back **unreduced** (a per-lane partial): the caller reduces T times, because
+/// `sn_row_group_sum` uses the workgroup's shared scratch. Bit-identity per token is deliberate:
+/// the token loop is *inside* the super-block loop and `s0/s1/a0/a1` are reset per (block, token)
+/// exactly as in the T = 1 body, so `acc[t]` is the same sum in the same order as the single-row
+/// kernel's - which is what lets a speculative verify leave the non-speculative tokens unchanged.
+template <int T>
+__device__ __forceinline__ void sn_q4k_row_dot_n(const unsigned char* __restrict__ wr, const float* __restrict__ x,
+                                                 long xs, int k, const float* __restrict__ norm_w, float eps,
+                                                 int warps_per_row, int in_row, float* red, float* acc) {
     const int lane = in_row & 31;
     const int wpr_idx = in_row >> 5;
 
-    const float scale = norm_w ? sn_norm_scale(x, k, eps) : 1.0f;
+    float scale[T];
+#pragma unroll
+    for (int t = 0; t < T; t++) {
+        scale[t] = norm_w ? sn_norm_scale(x + (long)t * xs, k, eps) : 1.0f;
+    }
 
     const int nb = k / SN_QK_K;
 
     const int p = (lane >> 1) & 3;   // sub-block pair inside this super-block
     const int h = lane & 1;          // which 16 bytes of the pair's 32
     const int sb = lane >> 3;        // which of the four super-blocks this wavefront covers
-    float acc = 0.0f;
 
     // `warps_per_row` wavefronts split the super-blocks of one row; each takes every
     // `warps_per_row`-th group of four.
@@ -239,39 +255,53 @@ __device__ __forceinline__ float sn_q4k_row_dot(const unsigned char* __restrict_
         // 32j..32j+31, so the x range differs by 32 even though the weight bytes do not.
         const int e0 = b * SN_QK_K + 64 * p + 16 * h;
         const int e1 = e0 + SN_QK_K / 8;
-        float s0 = 0.0f, s1 = 0.0f, a0 = 0.0f, a1 = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 4; i++) {
-            const unsigned int qw = q[i];
-            // Both activation vectors come in `float4`s. `x` and `norm_w` are 16-byte aligned (the
-            // arena hands out 256-byte-aligned slots) and `e0`/`e1` are multiples of four, so the
-            // casts are legal; adding the four elements in register order keeps the sum fixed.
-            const SnF4 xa = reinterpret_cast<const SnF4*>(x + e0)[i];
-            const SnF4 xb = reinterpret_cast<const SnF4*>(x + e1)[i];
-            float wa[4], wb[4];
-            if (norm_w) {
-                const SnF4 na = reinterpret_cast<const SnF4*>(norm_w + e0)[i];
-                const SnF4 nb = reinterpret_cast<const SnF4*>(norm_w + e1)[i];
-                // x * rsqrt(mean(x^2)+eps) * norm_w, the same value `sn_xv` computes elementwise.
-                wa[0] = xa.x * scale * na.x; wa[1] = xa.y * scale * na.y;
-                wa[2] = xa.z * scale * na.z; wa[3] = xa.w * scale * na.w;
-                wb[0] = xb.x * scale * nb.x; wb[1] = xb.y * scale * nb.y;
-                wb[2] = xb.z * scale * nb.z; wb[3] = xb.w * scale * nb.w;
-            } else {
-                wa[0] = xa.x * scale; wa[1] = xa.y * scale; wa[2] = xa.z * scale; wa[3] = xa.w * scale;
-                wb[0] = xb.x * scale; wb[1] = xb.y * scale; wb[2] = xb.z * scale; wb[3] = xb.w * scale;
+        for (int t = 0; t < T; t++) {
+            const float* xt = x + (long)t * xs;
+            const float sc = scale[t];
+            float s0 = 0.0f, s1 = 0.0f, a0 = 0.0f, a1 = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const unsigned int qw = q[i];
+                // Both activation vectors come in `float4`s. `x` and `norm_w` are 16-byte aligned (the
+                // arena hands out 256-byte-aligned slots, and a token stride is a whole feature width,
+                // a multiple of four) and `e0`/`e1` are multiples of four, so the casts are legal;
+                // adding the four elements in register order keeps the sum fixed.
+                const SnF4 xa = reinterpret_cast<const SnF4*>(xt + e0)[i];
+                const SnF4 xb = reinterpret_cast<const SnF4*>(xt + e1)[i];
+                float wa[4], wb[4];
+                if (norm_w) {
+                    const SnF4 na = reinterpret_cast<const SnF4*>(norm_w + e0)[i];
+                    const SnF4 nb = reinterpret_cast<const SnF4*>(norm_w + e1)[i];
+                    // x * rsqrt(mean(x^2)+eps) * norm_w, the same value `sn_xv` computes elementwise.
+                    wa[0] = xa.x * sc * na.x; wa[1] = xa.y * sc * na.y;
+                    wa[2] = xa.z * sc * na.z; wa[3] = xa.w * sc * na.w;
+                    wb[0] = xb.x * sc * nb.x; wb[1] = xb.y * sc * nb.y;
+                    wb[2] = xb.z * sc * nb.z; wb[3] = xb.w * sc * nb.w;
+                } else {
+                    wa[0] = xa.x * sc; wa[1] = xa.y * sc; wa[2] = xa.z * sc; wa[3] = xa.w * sc;
+                    wb[0] = xb.x * sc; wb[1] = xb.y * sc; wb[2] = xb.z * sc; wb[3] = xb.w * sc;
+                }
+                s0 += wa[0] + wa[1] + wa[2] + wa[3];
+                s1 += wb[0] + wb[1] + wb[2] + wb[3];
+                a0 += (float)((qw >> 0) & 0xFu) * wa[0] + (float)((qw >> 8) & 0xFu) * wa[1] +
+                      (float)((qw >> 16) & 0xFu) * wa[2] + (float)((qw >> 24) & 0xFu) * wa[3];
+                a1 += (float)((qw >> 4) & 0xFu) * wb[0] + (float)((qw >> 12) & 0xFu) * wb[1] +
+                      (float)((qw >> 20) & 0xFu) * wb[2] + (float)((qw >> 28) & 0xFu) * wb[3];
             }
-            s0 += wa[0] + wa[1] + wa[2] + wa[3];
-            s1 += wb[0] + wb[1] + wb[2] + wb[3];
-            a0 += (float)((qw >> 0) & 0xFu) * wa[0] + (float)((qw >> 8) & 0xFu) * wa[1] +
-                  (float)((qw >> 16) & 0xFu) * wa[2] + (float)((qw >> 24) & 0xFu) * wa[3];
-            a1 += (float)((qw >> 4) & 0xFu) * wb[0] + (float)((qw >> 12) & 0xFu) * wb[1] +
-                  (float)((qw >> 20) & 0xFu) * wb[2] + (float)((qw >> 28) & 0xFu) * wb[3];
+            acc[t] += ds0 * a0 - dm0 * s0;
+            acc[t] += ds1 * a1 - dm1 * s1;
         }
-        acc += ds0 * a0 - dm0 * s0;
-        acc += ds1 * a1 - dm1 * s1;
     }
+}
 
+/// The single-row form every Phase 5 check is written against: the T = 1 instantiation of the
+/// template above plus the reduce, so the dequantise/dot code still exists once.
+__device__ __forceinline__ float sn_q4k_row_dot(const unsigned char* __restrict__ wr, const float* __restrict__ x,
+                                                int k, const float* __restrict__ norm_w, float eps, int warps_per_row,
+                                                int in_row, float* red) {
+    float acc = 0.0f;
+    sn_q4k_row_dot_n<1>(wr, x, 0, k, norm_w, eps, warps_per_row, in_row, red, &acc);
     return sn_row_group_sum(acc, red, warps_per_row);
 }
 
@@ -344,23 +374,23 @@ extern "C" __global__ void sn_gemv_q4_k_pair(const unsigned char* __restrict__ W
 /// no per-element dequantise-and-multiply, and one `d * sc` multiply covers 16 values.
 ///
 /// Determinism: fixed per-lane order, fixed two-stage reduce, no atomics.
-extern "C" __global__ void sn_gemv_q6_k(const unsigned char* __restrict__ W, const float* __restrict__ x,
-                                        float* __restrict__ y, int k, int n, const float* __restrict__ norm_w,
-                                        float eps, int warps_per_row) {
-    __shared__ float red[SN_GEMV_BLOCK];
-    const int threads_per_row = 32 * warps_per_row;
-    const int rows_per_wg = SN_GEMV_BLOCK / threads_per_row;
-    const int row = (int)blockIdx.x * rows_per_wg + (int)threadIdx.x / threads_per_row;
-    if (row >= n) return;
-
-    const int in_row = (int)threadIdx.x % threads_per_row;
+/// The Q6_K row dot, split out of `sn_gemv_q6_k` the same way `sn_q4k_row_dot_n` is, for the same
+/// reason: `sn_gemv_q6_k_rows` must not own a second copy of this format. Same contract: the weight
+/// side is loaded once, the activation side is per token, and `acc[0..T]` comes back unreduced.
+template <int T>
+__device__ __forceinline__ void sn_q6k_row_dot_n(const unsigned char* __restrict__ wr, const float* __restrict__ x,
+                                                 long xs, int k, const float* __restrict__ norm_w, float eps,
+                                                 int warps_per_row, int in_row, float* red, float* acc) {
     const int lane = in_row & 31;
     const int wpr_idx = in_row >> 5;
 
-    const float scale = norm_w ? sn_norm_scale(x, k, eps) : 1.0f;
+    float scale[T];
+#pragma unroll
+    for (int t = 0; t < T; t++) {
+        scale[t] = norm_w ? sn_norm_scale(x + (long)t * xs, k, eps) : 1.0f;
+    }
 
     const int nb = k / SN_QK_K;
-    const unsigned char* wr = W + (size_t)row * (size_t)(nb * SN_Q6K_STRIDE);
 
     const int sb = lane >> 3;              // which of the four super-blocks this wavefront covers
     const int m = lane & 7;               // which uint4 of ql (8 * 16 B = 128 B)
@@ -371,7 +401,6 @@ extern "C" __global__ void sn_gemv_q6_k(const unsigned char* __restrict__ W, con
     const int sh = 2 * ((m & 3) >> 1);    // low-nibble bit shift; +4 for the high nibbles
     const int e_off = 128 * hb + 16 * (m & 3);
 
-    float acc = 0.0f;
     for (int b0 = wpr_idx * 4; b0 < nb; b0 += warps_per_row * 4) {
         const int b = b0 + sb;
         if (b >= nb) continue;
@@ -384,46 +413,122 @@ extern "C" __global__ void sn_gemv_q6_k(const unsigned char* __restrict__ W, con
 
         const int e0 = b * SN_QK_K + e_off;      // low nibbles: 16 consecutive elements
         const int e1 = e0 + 64;                  // high nibbles: the next 16
-        float sx_lo = 0.0f, sn_lo = 0.0f, sh_lo = 0.0f;
-        float sx_hi = 0.0f, sn_hi = 0.0f, sh_hi = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 4; i++) {
-            // e0/e1 are multiples of 16, so these are aligned float4 loads (the arena hands out
-            // 256-byte-aligned slots).
-            const SnF4 xa = reinterpret_cast<const SnF4*>(x + e0)[i];
-            const SnF4 xb = reinterpret_cast<const SnF4*>(x + e1)[i];
-            float wa[4], wb[4];
-            if (norm_w) {
-                const SnF4 na = reinterpret_cast<const SnF4*>(norm_w + e0)[i];
-                const SnF4 nb2 = reinterpret_cast<const SnF4*>(norm_w + e1)[i];
-                wa[0] = xa.x * scale * na.x; wa[1] = xa.y * scale * na.y;
-                wa[2] = xa.z * scale * na.z; wa[3] = xa.w * scale * na.w;
-                wb[0] = xb.x * scale * nb2.x; wb[1] = xb.y * scale * nb2.y;
-                wb[2] = xb.z * scale * nb2.z; wb[3] = xb.w * scale * nb2.w;
-            } else {
-                wa[0] = xa.x * scale; wa[1] = xa.y * scale; wa[2] = xa.z * scale; wa[3] = xa.w * scale;
-                wb[0] = xb.x * scale; wb[1] = xb.y * scale; wb[2] = xb.z * scale; wb[3] = xb.w * scale;
-            }
-            const unsigned int qw = q[i];   // bytes 4i..4i+3, i.e. elements j = 4i..4i+3
-            const unsigned int qb = qh[i];  // the same elements' top-two-bits bytes
-            sx_lo += wa[0] + wa[1] + wa[2] + wa[3];
-            sx_hi += wb[0] + wb[1] + wb[2] + wb[3];
+        for (int t = 0; t < T; t++) {
+            const float* xt = x + (long)t * xs;
+            const float sc = scale[t];
+            float sx_lo = 0.0f, sn_lo = 0.0f, sh_lo = 0.0f;
+            float sx_hi = 0.0f, sn_hi = 0.0f, sh_hi = 0.0f;
 #pragma unroll
-            for (int t = 0; t < 4; t++) {
-                const unsigned int s = 8u * (unsigned)t;
-                sn_lo += (float)((qw >> s) & 0xFu) * wa[t];
-                sh_lo += (float)((qb >> (s + (unsigned)sh)) & 0x3u) * wa[t];
-                sn_hi += (float)((qw >> (s + 4u)) & 0xFu) * wb[t];
-                sh_hi += (float)((qb >> (s + 4u + (unsigned)sh)) & 0x3u) * wb[t];
+            for (int i = 0; i < 4; i++) {
+                // e0/e1 are multiples of 16, so these are aligned float4 loads (the arena hands out
+                // 256-byte-aligned slots).
+                const SnF4 xa = reinterpret_cast<const SnF4*>(xt + e0)[i];
+                const SnF4 xb = reinterpret_cast<const SnF4*>(xt + e1)[i];
+                float wa[4], wb[4];
+                if (norm_w) {
+                    const SnF4 na = reinterpret_cast<const SnF4*>(norm_w + e0)[i];
+                    const SnF4 nb2 = reinterpret_cast<const SnF4*>(norm_w + e1)[i];
+                    wa[0] = xa.x * sc * na.x; wa[1] = xa.y * sc * na.y;
+                    wa[2] = xa.z * sc * na.z; wa[3] = xa.w * sc * na.w;
+                    wb[0] = xb.x * sc * nb2.x; wb[1] = xb.y * sc * nb2.y;
+                    wb[2] = xb.z * sc * nb2.z; wb[3] = xb.w * sc * nb2.w;
+                } else {
+                    wa[0] = xa.x * sc; wa[1] = xa.y * sc; wa[2] = xa.z * sc; wa[3] = xa.w * sc;
+                    wb[0] = xb.x * sc; wb[1] = xb.y * sc; wb[2] = xb.z * sc; wb[3] = xb.w * sc;
+                }
+                const unsigned int qw = q[i];   // bytes 4i..4i+3, i.e. elements j = 4i..4i+3
+                const unsigned int qb = qh[i];  // the same elements' top-two-bits bytes
+                sx_lo += wa[0] + wa[1] + wa[2] + wa[3];
+                sx_hi += wb[0] + wb[1] + wb[2] + wb[3];
+#pragma unroll
+                for (int u = 0; u < 4; u++) {
+                    const unsigned int sp = 8u * (unsigned)u;
+                    sn_lo += (float)((qw >> sp) & 0xFu) * wa[u];
+                    sh_lo += (float)((qb >> (sp + (unsigned)sh)) & 0x3u) * wa[u];
+                    sn_hi += (float)((qw >> (sp + 4u)) & 0xFu) * wb[u];
+                    sh_hi += (float)((qb >> (sp + 4u + (unsigned)sh)) & 0x3u) * wb[u];
+                }
             }
+            // value = (hi << 4) | nib, signed-biased by 32.
+            acc[t] += d * sc_lo * (16.0f * sh_lo + sn_lo - 32.0f * sx_lo);
+            acc[t] += d * sc_hi * (16.0f * sh_hi + sn_hi - 32.0f * sx_hi);
         }
-        // value = (hi << 4) | nib, signed-biased by 32.
-        acc += d * sc_lo * (16.0f * sh_lo + sn_lo - 32.0f * sx_lo);
-        acc += d * sc_hi * (16.0f * sh_hi + sn_hi - 32.0f * sx_hi);
+    }
+}
+
+extern "C" __global__ void sn_gemv_q6_k(const unsigned char* __restrict__ W, const float* __restrict__ x,
+                                        float* __restrict__ y, int k, int n, const float* __restrict__ norm_w,
+                                        float eps, int warps_per_row) {
+    __shared__ float red[SN_GEMV_BLOCK];
+    const int threads_per_row = 32 * warps_per_row;
+    const int rows_per_wg = SN_GEMV_BLOCK / threads_per_row;
+    const int row = (int)blockIdx.x * rows_per_wg + (int)threadIdx.x / threads_per_row;
+    if (row >= n) return;
+
+    const int in_row = (int)threadIdx.x % threads_per_row;
+    float acc[1] = {0.0f};
+    sn_q6k_row_dot_n<1>(W + (size_t)row * (size_t)((k / SN_QK_K) * SN_Q6K_STRIDE), x, 0, k, norm_w, eps,
+                        warps_per_row, in_row, red, acc);
+    acc[0] = sn_row_group_sum(acc[0], red, warps_per_row);
+    if (((in_row >> 5) == 0) && ((threadIdx.x & 31) == 0)) y[row] = acc[0];
+}
+
+/// The f32 row dot, same split as the two quantised ones (`sn_norm_scale` stays outside the loop,
+/// the scale multiplies the finished sum once, and `acc[0..T]` comes back unreduced).
+template <int T>
+__device__ __forceinline__ void sn_f32_row_dot_n(const float* __restrict__ W, const float* __restrict__ x,
+                                                 long xs, int k, const float* __restrict__ norm_w, float eps,
+                                                 int warps_per_row, int in_row, float* acc) {
+    const int threads_per_row = 32 * warps_per_row;
+    const int lane = in_row & 31;
+    const int wpr_idx = in_row >> 5;
+
+    float scale[T];
+#pragma unroll
+    for (int t = 0; t < T; t++) {
+        scale[t] = norm_w ? sn_norm_scale(x + (long)t * xs, k, eps) : 1.0f;
     }
 
-    acc = sn_row_group_sum(acc, red, warps_per_row);
-    if (wpr_idx == 0 && (threadIdx.x & 31) == 0) y[row] = acc;
+    const int kq = k / 4;
+    // `xs` is a whole feature width, so if row 0 is 16-byte aligned every row is.
+    if (((k & 3) == 0) && (((uintptr_t)W + (size_t)0u) & 15u) == 0 && (((uintptr_t)x) & 15u) == 0 && (xs & 3) == 0) {
+        const float4* wr = reinterpret_cast<const float4*>(W);
+        const float4* w4 = norm_w ? reinterpret_cast<const float4*>(norm_w) : nullptr;
+        for (int i = wpr_idx * 32 + lane; i < kq; i += threads_per_row) {
+            const float4 w = wr[i];
+#pragma unroll
+            for (int t = 0; t < T; t++) {
+                const float4* x4 = reinterpret_cast<const float4*>(x + (long)t * xs);
+                const float4 v = x4[i];
+                float a = 0.0f;
+                if (w4) {
+                    const float4 nw = w4[i];
+                    a = w.x * v.x * nw.x + w.y * v.y * nw.y + w.z * v.z * nw.z + w.w * v.w * nw.w;
+                } else {
+                    a = w.x * v.x + w.y * v.y + w.z * v.z + w.w * v.w;
+                }
+                acc[t] += a;
+            }
+        }
+    } else {
+        // A shape this engine does not have (every weight here is 256-aligned in k, and every
+        // arena offset is 256-byte aligned), kept so the kernel is correct rather than fast-but-
+        // sometimes-wrong: `gemm::pick` refuses to launch it, and `check::gemm_checks` never hits it.
+        const float* wr = W;
+        for (int i = wpr_idx * 32 + lane; i < k; i += threads_per_row) {
+#pragma unroll
+            for (int t = 0; t < T; t++) {
+                const float* xt = x + (long)t * xs;
+                acc[t] += wr[i] * (norm_w ? xt[i] * norm_w[i] : xt[i]);
+            }
+        }
+    }
+    // `scale` is a common factor of every term, so it goes on the sum once.
+#pragma unroll
+    for (int t = 0; t < T; t++) {
+        acc[t] *= scale[t];
+    }
 }
 
 extern "C" __global__ void sn_gemv_f32(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y,
@@ -436,41 +541,108 @@ extern "C" __global__ void sn_gemv_f32(const float* __restrict__ W, const float*
     if (row >= n) return;
 
     const int in_row = (int)threadIdx.x % threads_per_row;
-    const int lane = in_row & 31;
-    const int wpr_idx = in_row >> 5;
+    float acc[1] = {0.0f};
+    sn_f32_row_dot_n<1>(W + (size_t)row * (size_t)k, x, 0, k, norm_w, eps, warps_per_row, in_row, acc);
+    acc[0] = sn_row_group_sum(acc[0], red, warps_per_row);
+    if (((in_row >> 5) == 0) && ((threadIdx.x & 31) == 0)) y[row] = acc[0];
+}
 
-    const float scale = norm_w ? sn_norm_scale(x, k, eps) : 1.0f;
+// ---------------------------------------------------------------------------------------------
+// gemv over **several token rows at once**: Phase 9's speculative verify.
+//
+// A decode step reads 8.8 GB of weights for one token; verifying `T` candidate tokens with `T`
+// separate steps reads it `T` times and buys nothing. The kernels below keep the streaming shape
+// that made the Phase 7 GEMV reach 200-230 GB/s (one wavefront per row group, weights streamed, no
+// shared-memory tiling, a fixed reduce) and add `T` activation streams to it, which is why they sit
+// next to the row dots rather than next to the tiled GEMM: for `T` of 2-4 the tiled kernel is the
+// wrong tool (its tiles are 64 tokens wide, and its weight-side fill is one value per index -
+// `Docs/bench.md` §3.4), while the GEMV's cost per weight byte is unchanged.
+//
+// `xstride`/`ystride` are in **floats**, token-major, exactly the convention the chunk program and
+// `sn_gemm_*` already use. `T <= 4` is what a draft chain can ask for; anything else returns
+// without writing, because a silently skipped launch is a wrong number (see `sn_argmax_rows_f32`).
+// ---------------------------------------------------------------------------------------------
 
-    const int kq = k / 4;
-    float acc = 0.0f;
-    if (((k & 3) == 0) && (((uintptr_t)W + (size_t)row * (size_t)k * 4u) & 15u) == 0 && (((uintptr_t)x) & 15u) == 0) {
-        const float4* wr = reinterpret_cast<const float4*>(W + (size_t)row * (size_t)k);
-        const float4* x4 = reinterpret_cast<const float4*>(x);
-        const float4* w4 = norm_w ? reinterpret_cast<const float4*>(norm_w) : nullptr;
-        for (int i = wpr_idx * 32 + lane; i < kq; i += threads_per_row) {
-            const float4 w = wr[i];
-            const float4 v = x4[i];
-            if (w4) {
-                const float4 nw = w4[i];
-                acc += w.x * v.x * nw.x + w.y * v.y * nw.y + w.z * v.z * nw.z + w.w * v.w * nw.w;
-            } else {
-                acc += w.x * v.x + w.y * v.y + w.z * v.z + w.w * v.w;
-            }
-        }
-    } else {
-        // A shape this engine does not have (every weight here is 256-aligned in k, and every
-        // arena offset is 256-byte aligned), kept so the kernel is correct rather than fast-but-
-        // sometimes-wrong: `gemm::pick` refuses to launch it, and `check::gemm_checks` never hits it.
-        const float* wr = W + (size_t)row * (size_t)k;
-        for (int i = wpr_idx * 32 + lane; i < k; i += threads_per_row) {
-            acc += wr[i] * (norm_w ? x[i] * norm_w[i] : x[i]);
-        }
+#define SN_ROWS_MAX 4
+
+extern "C" __global__ void sn_gemv_q4_k_rows(const unsigned char* __restrict__ W, const float* __restrict__ x,
+                                             float* __restrict__ y, int k, int n, int T, long xstride, long ystride,
+                                             int warps_per_row) {
+    __shared__ float red[SN_GEMV_BLOCK];
+    if (T < 1 || T > SN_ROWS_MAX) return;
+    const int threads_per_row = 32 * warps_per_row;
+    const int rows_per_wg = SN_GEMV_BLOCK / threads_per_row;
+    const int row = (int)blockIdx.x * rows_per_wg + (int)threadIdx.x / threads_per_row;
+    if (row >= n) return;
+    const int in_row = (int)threadIdx.x % threads_per_row;
+    float acc[SN_ROWS_MAX];
+#pragma unroll
+    for (int t = 0; t < SN_ROWS_MAX; t++) acc[t] = 0.0f;
+    const unsigned char* wr = W + (size_t)row * (size_t)((k / SN_QK_K) * SN_Q4K_BLOCK);
+    // One instantiation per token count, so the per-token accumulator arrays stay register-sized
+    // and the arithmetic order per token is the single-row one (bit-identical, which is the gate).
+    switch (T) {
+        case 1: sn_q4k_row_dot_n<1>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc); break;
+        case 2: sn_q4k_row_dot_n<2>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc); break;
+        case 3: sn_q4k_row_dot_n<3>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc); break;
+        default: sn_q4k_row_dot_n<4>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc); break;
     }
-    // `scale` is a common factor of every term, so it goes on the sum once.
-    acc *= scale;
+    for (int t = 0; t < T; t++) {
+        const float v = sn_row_group_sum(acc[t], red, warps_per_row);
+        if (((in_row >> 5) == 0) && ((threadIdx.x & 31) == 0)) y[(size_t)t * (size_t)ystride + row] = v;
+    }
+}
 
-    acc = sn_row_group_sum(acc, red, warps_per_row);
-    if (wpr_idx == 0 && (threadIdx.x & 31) == 0) y[row] = acc;
+extern "C" __global__ void sn_gemv_q6_k_rows(const unsigned char* __restrict__ W, const float* __restrict__ x,
+                                             float* __restrict__ y, int k, int n, int T, long xstride, long ystride,
+                                             int warps_per_row) {
+    __shared__ float red[SN_GEMV_BLOCK];
+    if (T < 1 || T > SN_ROWS_MAX) return;
+    const int threads_per_row = 32 * warps_per_row;
+    const int rows_per_wg = SN_GEMV_BLOCK / threads_per_row;
+    const int row = (int)blockIdx.x * rows_per_wg + (int)threadIdx.x / threads_per_row;
+    if (row >= n) return;
+    const int in_row = (int)threadIdx.x % threads_per_row;
+    float acc[SN_ROWS_MAX];
+#pragma unroll
+    for (int t = 0; t < SN_ROWS_MAX; t++) acc[t] = 0.0f;
+    const unsigned char* wr = W + (size_t)row * (size_t)((k / SN_QK_K) * SN_Q6K_STRIDE);
+    switch (T) {
+        case 1: sn_q6k_row_dot_n<1>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc); break;
+        case 2: sn_q6k_row_dot_n<2>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc); break;
+        case 3: sn_q6k_row_dot_n<3>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc); break;
+        default: sn_q6k_row_dot_n<4>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc); break;
+    }
+    for (int t = 0; t < T; t++) {
+        const float v = sn_row_group_sum(acc[t], red, warps_per_row);
+        if (((in_row >> 5) == 0) && ((threadIdx.x & 31) == 0)) y[(size_t)t * (size_t)ystride + row] = v;
+    }
+}
+
+extern "C" __global__ void sn_gemv_f32_rows(const float* __restrict__ W, const float* __restrict__ x,
+                                            float* __restrict__ y, int k, int n, int T, long xstride, long ystride,
+                                            int warps_per_row) {
+    __shared__ float red[SN_GEMV_BLOCK];
+    if (T < 1 || T > SN_ROWS_MAX) return;
+    const int threads_per_row = 32 * warps_per_row;
+    const int rows_per_wg = SN_GEMV_BLOCK / threads_per_row;
+    const int row = (int)blockIdx.x * rows_per_wg + (int)threadIdx.x / threads_per_row;
+    if (row >= n) return;
+    const int in_row = (int)threadIdx.x % threads_per_row;
+    float acc[SN_ROWS_MAX];
+#pragma unroll
+    for (int t = 0; t < SN_ROWS_MAX; t++) acc[t] = 0.0f;
+    const float* wr = W + (size_t)row * (size_t)k;
+    switch (T) {
+        case 1: sn_f32_row_dot_n<1>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, acc); break;
+        case 2: sn_f32_row_dot_n<2>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, acc); break;
+        case 3: sn_f32_row_dot_n<3>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, acc); break;
+        default: sn_f32_row_dot_n<4>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, acc); break;
+    }
+    for (int t = 0; t < T; t++) {
+        const float v = sn_row_group_sum(acc[t], red, warps_per_row);
+        if (((in_row >> 5) == 0) && ((threadIdx.x & 31) == 0)) y[(size_t)t * (size_t)ystride + row] = v;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

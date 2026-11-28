@@ -284,11 +284,14 @@ fn cmd_gpu(positional: &[String], opt_val: &impl Fn(&str) -> Option<String>) -> 
         Some("route") => gpu::cmd_route(positional, opt_val),
         Some("gemm") => gpu::cmd_gemm(opt_val, false),
         Some("phase6") => gpu::cmd_phase6(opt_val),
+        Some("prefill") => gpu::cmd_prefill(opt_val),
+        Some("pfstages") => gpu::cmd_pfstages(positional, opt_val),
         Some("stages") => gpu::cmd_stages(positional, opt_val),
         _ => Ok("sn gpu kernels
 sn gpu route --model <gguf> --dump <dir> [--execs 4-11]
 sn gpu gemm  --model <gguf>
 sn gpu phase6 --model <gguf>
+-sn gpu prefill --model <gguf>
 sn gpu stages --model <gguf> --golden <id> [--step N]
 ".into()),
     }

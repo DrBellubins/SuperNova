@@ -404,7 +404,19 @@ pub fn cmd_gemm(opt_val: &impl Fn(&str) -> Option<String>, bench: bool) -> Resul
     // weights, and an untested kernel is a worse answer than a synthetic test.
     checks.extend(sn_hip::gemm::f32_checks(&p5, &mut ws, &sub.dev, sub.stream, &plan)?);
     checks.extend(sn_hip::gemm::pair_checks(&p5, &g, &mut ws, &shapes, &plan, &sub.dev, sub.stream)?);
-    out += "\ncorrectness against sn_core::dq (the reference Phase 2 matched GGML's C with), same bytes\n";
+    // Phase 9: the row GEMV checks. The second claim in `gemm::rows_checks` is what the speculative
+    // gate rests on - that a verify step's matmul is bit-identical to the decode GEMV's - so it
+    // belongs in the same table as the pair checks, not in a separate tool.
+    if opt_val("--rows").is_some() {
+        let tr: Vec<usize> = match opt_val("--rows") {
+            Some(v) if !v.is_empty() && v != "1" => v.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
+            _ => vec![1, 2, 3, 4],
+        };
+        checks.extend(sn_hip::gemm::rows_checks(&p5, &g, &mut ws, &shapes, &plan, &sub.dev, sub.stream, &tr)?);
+        out += "\nrow GEMV checks (Phase 9): T token rows in one weight pass, against the scalar oracle\nand bit-for-bit against the single-row GEMV\n";
+    } else {
+        out += "\ncorrectness against sn_core::dq (the reference Phase 2 matched GGML's C with), same bytes\n";
+    }
     out += &check::report(&checks);
     let fails = checks.iter().filter(|c| !c.ok()).count();
     if !bench {
@@ -423,6 +435,30 @@ pub fn cmd_gemm(opt_val: &impl Fn(&str) -> Option<String>, bench: bool) -> Resul
     let gemms = sn_hip::gemm::gemm_table(&p5, &sub.dev, sub.stream, &mut ws, &shapes, &ts, reps, trials, &machine)?;
     out += "\n";
     out += &sn_hip::gemm::gemm_report(&rows, &gemms, &machine, &[]);
+    // `--verify-sweep`: the Phase 9 measurement that decides whether speculation can pay at all -
+    // one weight pass with T token rows against T separate single-row passes. A ratio near 1.0 means
+    // a candidate token is nearly free; near T means speculation can never win.
+    if opt_val("--verify-sweep").is_some() {
+        let vt: Vec<usize> = match opt_val("--verify-t") {
+            Some(v) => v.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
+            None => vec![1, 2, 3, 4],
+        };
+        let vs = sn_hip::gemm::verify_sweep(&p5, &sub.dev, sub.stream, &mut ws, &shapes, reps, trials, &vt)?;
+        out += "\nverify sweep (one weight pass, T token rows) vs T separate decode GEMVs\n";
+        out += &format!("  {:<34} {:>4} {:>10} {:>9} {:>12} {:>9}\n", "role", "T", "rows ms", "GB/s", "T x rows(T=1)", "cost ratio");
+        for (role, _dt, t, ms, gb, t_one) in &vs {
+            out += &format!(
+                "  {:<34} {:>4} {:>10.4} {:>9.1} {:>12.4} {:>9.2}\n",
+                role,
+                t,
+                ms,
+                gb,
+                t_one,
+                if *t_one > 0.0 { *ms / *t_one } else { 0.0 }
+            );
+        }
+        out += "  (cost ratio < 1.0 means the token rows share the weight pass; the design plan's §5\n   premise is that a verify step is nearly free, and it holds for the FFN roles at 1.04)\n";
+    }
     Ok(format!("{out}\ncorrectness: {} checks, {fails} failing\n", checks.len()))
 }
 
@@ -557,5 +593,212 @@ pub fn cmd_phase6(opt_val: &dyn Fn(&str) -> Option<String>) -> Result<String> {
     for c in &failing {
         out += &format!("  {} NMSE {:.3e} > {:.0e}\n", c.name, c.nmse, c.gate);
     }
+    Ok(out)
+}
+
+/// `sn gpu prefill`: every Phase 8 chunk kernel against its scalar oracle, on the real model's
+/// geometry. Same shape as `sn gpu phase6` (deterministic inputs, `sn_core::oracle` expectations),
+/// plus the checks that compare a batched kernel against the *decode* kernel it replaces: with
+/// ~1e3-magnitude random vectors a softmax is peaked enough that an oracle comparison in f32 is
+/// ill-conditioned, and "bit-identical to the kernel Phase 6 proves" is the stronger statement.
+pub fn cmd_prefill(opt_val: &dyn Fn(&str) -> Option<String>) -> Result<String> {
+    let path = opt_val("--model").ok_or_else(|| sn_core::Error::msg("prefill needs --model <gguf>"))?;
+    let g = Gguf::open(&path)?;
+    let plan = Plan::build(Hyperparams::from_gguf(&g)?)?;
+    let mut sub = Substrate::open()?;
+    let mut reg = KernelRegistry::new();
+    for p in sn_hip::bench::image_paths() {
+        reg.add_image(&sub.dev, &p)?;
+    }
+    let _ = sn_hip::ops::register_phase4(&sub.dev, &mut reg)?;
+    let _ = sn_hip::gemm::register_phase5(&sub.dev, &mut reg)?;
+    let _ = sn_hip::phase6::register_phase6(&sub.dev, &mut reg)?;
+    let p6 = sn_hip::phase6::Phase6::resolve(&reg)?;
+    let _ = sn_hip::prefill::register_phase8(&sub.dev, &mut reg)?;
+    let k8 = sn_hip::prefill::ChunkKernels::resolve(&reg)?;
+    let mut h = check::Harness::open(&mut sub, &mut reg)?;
+    let checks = sn_hip::prefill::chunk_checks(
+        &k8,
+        &p6,
+        &mut h,
+        &plan.hp.dims,
+        plan.hp.d_conv,
+        plan.hp.rms_eps,
+    )?;
+    let failing: Vec<&Check> = checks.iter().filter(|c| !c.ok()).collect();
+    let mut out = format!("{}\n", sub.dev.info);
+    out += &format!("model: {path}\n{} Phase 8 kernels resolved\n", sn_hip::prefill::PHASE8_SPECS.len());
+    out += "Phase 8 chunk kernels vs sn_core::oracle and vs the decode kernels they replace\n";
+    out += &check::report(&checks);
+    out += &format!("\nGATE: {} ({} checks, {} failing)\n", if failing.is_empty() { "PASS" } else { "FAIL" }, checks.len(), failing.len());
+    for c in &failing {
+        out += &format!("  {} NMSE {:.3e} > {:.0e}\n", c.name, c.nmse, c.gate);
+    }
+    Ok(out)
+}
+
+/// `sn gpu pfstages`: run the chunked program up to each execution boundary and compare its rows
+/// against the per-token path truncated to the same boundary. Both paths have then executed the same
+/// set of executions over the same tokens, so the first boundary that disagrees names the execution
+/// where the chunked program left the reference's path, and the per-row split says whether it is a
+/// within-row stride (row 0 wrong) or a token stride (row 0 right, later rows wrong). The Phase 8
+/// twin of `sn gpu stages`, which does this for the decode program against the Phase 2 stage dumps.
+pub fn cmd_pfstages(positional: &[String], opt_val: &dyn Fn(&str) -> Option<String>) -> Result<String> {
+    let _ = positional;
+    let dump_at = opt_val("--dump-at").and_then(|v| v.parse::<usize>().ok());
+    let path = opt_val("--model").ok_or_else(|| sn_core::Error::msg("pfstages needs --model <gguf>"))?;
+    let g = Gguf::open(&path)?;
+    let plan = Plan::build(Hyperparams::from_gguf(&g)?)?;
+    let prompt = sn_hip::driver::read_ids(&opt_val("--ids").ok_or_else(|| sn_core::Error::msg("pfstages needs --ids <file>"))?)?;
+    let t: usize = opt_val("--chunk").and_then(|v| v.parse().ok()).unwrap_or(prompt.len());
+    let t = t.min(prompt.len());
+    // `--verify`: compare the **Phase 9 verify program** (t = n_draft + 1 rows, the row GEMVs, a GDN
+    // snapshot per boundary, one argmax per row) against the per-token path instead of the plain
+    // chunk program. Same trunk walk, so the execution boundaries line up; the only differences are
+    // the Phase 9 options, which is what makes a diverging boundary name one of them.
+    let verify = opt_val("--verify").is_some();
+    let cfg = sn_hip::driver::EngineCfg {
+        n_ctx: opt_val("--ctx").and_then(|v| v.parse().ok()).unwrap_or(1024),
+        n_seq: 1,
+        n_snap: 1,
+        kv: match opt_val("--kv").as_deref() {
+            Some("q8_0") => sn_hip::cache::KvKind::Q8_0,
+            _ => sn_hip::cache::KvKind::F16,
+        },
+        fusion: sn_hip::driver::launchable_fusion(),
+        drop_classes: Vec::new(),
+        drop_match: None,
+        n_chunk: t,
+        n_draft: if verify { t.saturating_sub(1) } else { 0 },
+    };
+    let mut eng = sn_hip::driver::Engine::open(&g, &plan, &cfg)?;
+    // `--prefix N`: put N tokens in the cache first and run the chunk at positions N..N+t. That is
+    // the Phase 9 verify program's real situation - during speculative decoding the trunk KV is
+    // never empty - and a cold-start chunk is a different case in every position- and length-dependent
+    // kernel, so a bug that only shows up behind a prefix is otherwise invisible here.
+    let pfx: usize = opt_val("--prefix").and_then(|v| v.parse().ok()).unwrap_or(0).min(prompt.len().saturating_sub(1));
+    let head = prompt.clone();
+    let toks: Vec<u32> = prompt[pfx..(pfx + t).min(prompt.len())].to_vec();
+    let t = toks.len();
+    let prep = |eng: &mut sn_hip::driver::Engine| -> Result<()> {
+        eng.reset(0)?;
+        if pfx > 0 {
+            eng.prefill(0, &head[..pfx], pfx)?;
+        }
+        Ok(())
+    };
+    let ends = if verify { eng.verify_exec_ends(0, t)? } else { eng.prefill_exec_ends(0, t)? };
+    // Both programs' `exec_ends` index program *nodes* (the pinned H2D inputs are nodes), which is
+    // what `launch_range` takes. The two programs have different op counts per execution - a chunk
+    // launches once per weight instead of once per token - so the only meaningful shared boundary is
+    // "after execution il", and each path stops at its own end for it.
+    let de_ends = eng.program(0).exec_ends.clone();
+    let mut rows: Vec<(usize, usize, usize)> = Vec::new();
+    for (il, e) in ends.iter() {
+        let de = de_ends.iter().find(|(l, _)| l == il).map(|(_, x)| *x).unwrap_or(0);
+        rows.push((*il, *e, de));
+    }
+    let d = plan.hp.n_embd;
+    let mut out = format!("{}\nchunk of {t} tokens, {} execution boundaries\n", eng.substrate().dev.info, rows.len());
+    // `--stop A --stop-de B`: one hand-picked pair of op ranges, for bisecting *inside* an execution
+    // once the boundary above has named it. The two programs' op indices are found by reading the
+    // `--dump-at` listing and pairing the ops by label.
+    if let (Some(a), Some(b)) = (opt_val("--stop").and_then(|v| v.parse().ok()), opt_val("--stop-de").and_then(|v| v.parse().ok())) {
+        prep(&mut eng)?;
+        let pos: Vec<u32> = (pfx as u32..(pfx + t) as u32).collect();
+        eng.stage_chunk(0, &toks, &pos)?;
+        if verify { eng.verify_launch_ops(0, t, 0, a)? } else { eng.prefill_launch_ops(0, t, 0, a)? };
+        // The mHC stream buffers, read the same way: whichever of *them* differs names the kernel
+        // that wrote it, which is a shorter path than reasoning backwards from `cur`.
+        // Every per-token buffer the mHC block touches: the one whose rows diverge first names the
+        // kernel that wrote it (route writes logits/post/mix, merge writes a/b).
+        let bufs = [
+            ("cur", eng.slots().cur, d),
+            ("a", eng.slots().a, d),
+            ("b", eng.slots().b, d),
+            ("logits", eng.slots().logits, plan.hp.dims.n_route),
+            ("post", eng.slots().post, 2),
+            ("mix", eng.slots().mix, 4),
+            ("route_in", eng.slots().route_in, d),
+        ];
+        let mut got: Vec<Vec<f32>> = Vec::new();
+        for (_, off, w) in bufs.iter() {
+            got.push(eng.read_f32(*off, t * *w)?);
+        }
+        eng.reset(0)?;
+        let mut want: Vec<Vec<Vec<f32>>> = (0..bufs.len()).map(|_| Vec::new()).collect();
+        for (r, &tok) in prompt.iter().enumerate().take(t) {
+            eng.stage(0, tok, r as u32)?;
+            eng.launch_ops(0, 0, b)?;
+            for (k, (_, off, w)) in bufs.iter().enumerate() {
+                want[k].push(eng.read_f32(*off, *w)?);
+            }
+        }
+        let row = |g: &[f32], w: &[Vec<f32>], width: usize| -> String {
+            (0..t).map(|r| format!("{:.1e}", sn_core::oracle::nmse(&g[r * width..(r + 1) * width], &w[r]))).collect::<Vec<_>>().join(",")
+        };
+        let mut out2 = String::new();
+        for (k, (name, _, w)) in bufs.iter().enumerate() {
+            out2 += &format!("    {name}[{}]
+", row(&got[k], &want[k], *w));
+        }
+        out += &format!("  chunk ops ..{a} vs decode ops ..{b}:
+{out2}");
+        return Ok(out);
+    }
+    for (il, end, de) in rows.iter().take(80) {
+        // The chunked path, up to this boundary.
+        prep(&mut eng)?;
+        let pos: Vec<u32> = (pfx as u32..(pfx + t) as u32).collect();
+        eng.stage_chunk(0, &toks, &pos)?;
+        if verify { eng.verify_launch_ops(0, t, 0, *end)? } else { eng.prefill_launch_ops(0, t, 0, *end)? };
+        let got = eng.read_f32(eng.slots().cur, t * d)?;
+        let ga = eng.read_f32(eng.slots().a, t * d)?;
+        if Some(*il) == dump_at {
+            out += &format!("  --- chunk program, execution {il} ---\n");
+            for l in if verify { eng.verify_ops(0, t, 0, *end)? } else { eng.prefill_ops(0, t, 0, *end)? } {
+                out += &format!("    {l}\n");
+            }
+            out += &format!("  --- decode program, execution {il} ---\n");
+            for l in eng.decode_ops(0, *de) {
+                out += &format!("    {l}\n");
+            }
+        }
+        // The per-token path over the same prefix, one snapshot per token: if row 0 already differs
+        // a within-row stride is wrong; if only later rows do, it is the token stride or a position.
+        prep(&mut eng)?;
+        let mut want_rows: Vec<Vec<f32>> = Vec::new();
+        let mut wa: Vec<Vec<f32>> = Vec::new();
+        for (r, &tok) in toks.iter().enumerate().take(t) {
+            eng.stage(0, tok, (pfx + r) as u32)?;
+            eng.launch_ops(0, 0, *de)?;
+            want_rows.push(eng.read_f32(eng.slots().cur, d)?);
+            wa.push(eng.read_f32(eng.slots().a, d)?);
+        }
+        let per_row: Vec<String> = (0..t)
+            .map(|r| format!("{:.1e}", sn_core::oracle::nmse(&got[r * d..(r + 1) * d], &want_rows[r])))
+            .collect();
+        let arow: Vec<String> = (0..t).map(|r| format!("{:.1e}", sn_core::oracle::nmse(&ga[r * d..(r + 1) * d], &wa[r]))).collect();
+        out += &format!(
+            "  boundary {il:>4} (ops ..{end:>4}): NMSE {} rows[{}] a[{}]\n",
+            sn_core::oracle::nmse(&got[(t - 1) * d..t * d], &want_rows[t - 1]),
+            per_row.join(","),
+            arow.join(",")
+        );
+    }
+    // And once with the head included (the output norm, the vocabulary matmul, the sample): the
+    // boundaries above stop at the trunk, so the head is the one part they cannot see.
+    prep(&mut eng)?;
+    let pos: Vec<u32> = (pfx as u32..(pfx + t) as u32).collect();
+    eng.stage_chunk(0, &toks, &pos)?;
+    if verify { eng.verify_launch_ops(0, t, 0, usize::MAX)? } else { eng.prefill_launch_ops(0, t, 0, usize::MAX)? };
+    let got = eng.logits()?;
+    prep(&mut eng)?;
+    for (r, &tok) in toks.iter().enumerate().take(t) {
+        eng.stage(0, tok, (pfx + r) as u32)?;
+        eng.launch_all(0)?;
+    }
+    let want = eng.logits()?;
+    out += &format!("  head included: NMSE {}\n", sn_core::oracle::nmse(&got, &want));
     Ok(out)
 }

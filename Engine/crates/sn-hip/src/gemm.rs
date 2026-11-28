@@ -245,6 +245,13 @@ pub fn gemv_grid(n: usize, warps_per_row: usize) -> [u32; 3] {
     [((n as u64).div_ceil(rows_per_wg as u64)).clamp(1, u32::MAX as u64) as u32, 1, 1]
 }
 
+/// The tiled GEMM's grid: one workgroup per (64 weight rows x 64 tokens) output tile, which is
+/// `phase5.hip`'s `SN_RT` x `SN_TT`. `T` is the number of tokens in the activation matrix, so a
+/// prefill chunk of 512 tokens is 8 columns of tiles - the reuse the Phase 8 fast path is about.
+pub fn gemm_grid(n: usize, t: usize) -> [u32; 3] {
+    [(n.div_ceil(64)) as u32, (t.div_ceil(64)) as u32, 1]
+}
+
 /// The GEMV/GEMM switch. `T == 1` is decode: no reuse, so the only possible kernel is the
 /// streaming GEMV. `T >= 8` is prefill, where one weight byte is worth `T` multiply-adds and the
 /// tiled kernel wins. Between them the tiled kernel's tiles are mostly empty, so the GEMV is
@@ -296,6 +303,10 @@ pub struct Phase5 {
     pub gemv_q6_k: Kernel,
     /// `ffn_gate` + `ffn_up` in one launch (Phase 7's `gemv_multi_gate_up`).
     pub gemv_q4_k_pair: Kernel,
+    /// One weight pass, `T` token rows (Phase 9's speculative verify).
+    pub gemv_q4_k_rows: Kernel,
+    pub gemv_q6_k_rows: Kernel,
+    pub gemv_f32_rows: Kernel,
     pub gemv_f32: Kernel,
     pub gemm_q4_k: Kernel,
     pub gemm_q6_k: Kernel,
@@ -309,6 +320,9 @@ pub const PHASE5_SPECS: &[(&str, &str)] = &[
     ("gemv_q4_k", "sn_gemv_q4_k"),
     ("gemv_q6_k", "sn_gemv_q6_k"),
     ("gemv_q4_k_pair", "sn_gemv_q4_k_pair"),
+    ("gemv_q4_k_rows", "sn_gemv_q4_k_rows"),
+    ("gemv_q6_k_rows", "sn_gemv_q6_k_rows"),
+    ("gemv_f32_rows", "sn_gemv_f32_rows"),
     ("gemv_f32", "sn_gemv_f32"),
     ("gemm_q4_k", "sn_gemm_q4_k"),
     ("gemm_q6_k", "sn_gemm_q6_k"),
@@ -354,6 +368,9 @@ impl Phase5 {
             gemv_q4_k: g("gemv_q4_k")?,
             gemv_q6_k: g("gemv_q6_k")?,
             gemv_q4_k_pair: g("gemv_q4_k_pair")?,
+            gemv_q4_k_rows: g("gemv_q4_k_rows")?,
+            gemv_q6_k_rows: g("gemv_q6_k_rows")?,
+            gemv_f32_rows: g("gemv_f32_rows")?,
             gemv_f32: g("gemv_f32")?,
             gemm_q4_k: g("gemm_q4_k")?,
             gemm_q6_k: g("gemm_q6_k")?,
@@ -380,6 +397,174 @@ impl Phase5 {
             other => Err(Error::msg(format!("no GEMM kernel for {other} (this checkpoint stores Q4_K, Q6_K and f32)"))),
         }
     }
+
+    /// The multi-token-row GEMV for a weight type (Phase 9).
+    pub fn gemv_rows_for(&self, d: DType) -> Result<&Kernel> {
+        match d {
+            DType::Q4K => Ok(&self.gemv_q4_k_rows),
+            DType::Q6K => Ok(&self.gemv_q6_k_rows),
+            DType::F32 => Ok(&self.gemv_f32_rows),
+            other => Err(Error::msg(format!("no multi-row GEMV kernel for {other}"))),
+        }
+    }
+}
+
+/// A multi-row GEMV launch: the decode GEMV ABI plus the token count and the two token strides
+/// **in floats**. There is no folded pre-norm here by design - `driver::launchable_fusion` turned
+/// that fusion off on measurement, and a fold would have to redo the norm reduction per token.
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_rows_args(
+    w: u64,
+    x: u64,
+    y: u64,
+    k: usize,
+    n: usize,
+    t: usize,
+    xstride: usize,
+    ystride: usize,
+    warps_per_row: usize,
+) -> Vec<Arg> {
+    vec![
+        Arg::Ptr(w),
+        Arg::Ptr(x),
+        Arg::Ptr(y),
+        Arg::I32(k as i32),
+        Arg::I32(n as i32),
+        Arg::I32(t as i32),
+        Arg::U64(xstride as u64),
+        Arg::U64(ystride as u64),
+        Arg::I32(warps_per_row as i32),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_rows_program(
+    k: &Kernel,
+    w: u64,
+    x: u64,
+    y: u64,
+    kdim: usize,
+    n: usize,
+    t: usize,
+    warps_per_row: usize,
+    dev: &crate::hip::Device,
+) -> Result<Program> {
+    let mut b = ProgramBuilder::new(dev);
+    b.kernel(
+        &format!("gemv rows {n}x{kdim}x{t}"),
+        k,
+        gemv_grid(n, warps_per_row),
+        0,
+        &gemv_rows_args(w, x, y, kdim, n, t, kdim, n, warps_per_row),
+    )?;
+    Ok(b.finish())
+}
+
+/// The multi-row GEMV checks (design-plan P4 for the Phase 9 kernels).
+///
+/// Two claims, and the second is the one the speculative gate rests on:
+///
+/// 1. the rows kernel computes `W x_t` for every token row, against the scalar `dq` oracle;
+/// 2. it computes it **bit for bit** as the single-row GEMV, because the token loop sits inside the
+///    super-block loop and the per-token accumulation order is unchanged. If a verify step is going
+///    to be judged by "the output is identical to non-speculative decoding", the matmul that produced
+///    it has to be the same arithmetic - and a 3e-8 NMSE would be indistinguishable from a rollback
+///    bug in the only place that matters.
+#[allow(clippy::too_many_arguments)] // (registry, gguf, slab, shapes, plan, device, stream, token_rows)
+pub fn rows_checks(
+    p5: &Phase5,
+    g: &Gguf,
+    ws: &mut WeightSlab,
+    shapes: &[Shape],
+    plan: &Plan,
+    dev: &crate::hip::Device,
+    stream: *mut c_void,
+    token_rows: &[usize],
+) -> Result<Vec<Check>> {
+    ws.rewind();
+    let mut out = Vec::new();
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    // One shape per weight class: the row mapping is the same code for every (n, k), and the pair
+    // check above already covers "two matrices, one launch".
+    for want in ["q4_k", "q6_k", "f32"] {
+        let s = match shapes.iter().find(|s| s.type_name == want && s.role != "blk.N.nextn.eh_proj.weight") {
+            Some(s) => s,
+            None => continue,
+        };
+        let si = shapes.iter().position(|x| std::ptr::eq(x, s)).unwrap();
+        for &t in token_rows {
+            if !(2..=4).contains(&t) {
+                continue;
+            }
+            eprintln!("  checking {want} rows x{t} ({}) ...", s.role);
+            // T distinct token rows, token-major, exactly the arena layout the chunk program uses.
+            let mut x = Vec::with_capacity(s.k * t);
+            for tt in 0..t {
+                let mut r = activation(3100 + tt as u64 * 977 + s.n as u64, s.k);
+                r.resize(s.k, 0.0);
+                x.append(&mut r);
+            }
+            let xoff = ws.alloc(s.k * t * 4)?;
+            let yoff = ws.alloc(s.n * t * 4)?;
+            ws.put_f32(xoff, &x)?;
+            let wpr = pick_warps(s.n, s.k, PICK_CUS);
+            let rows = match want {
+                "q4_k" => &p5.gemv_q4_k_rows,
+                "q6_k" => &p5.gemv_q6_k_rows,
+                _ => &p5.gemv_f32_rows,
+            };
+            let p = gemv_rows_program(rows, ws.slab.addr() + ws.offsets[si] as u64, ws.saddr(xoff), ws.saddr(yoff), s.k, s.n, t, wpr, dev)?;
+            p.launch(dev, stream)?;
+            crate::hip::check("rows check sync", dev.api.hipStreamSynchronize.unwrap()(stream), &dev.api)?;
+            let got = ws.get_f32(yoff, s.n * t)?;
+            let m = Mat::by_name(g, &s.tensor)?;
+            let solo = p5.gemv_for(match want {
+                "q4_k" => DType::Q4K,
+                "q6_k" => DType::Q6K,
+                _ => DType::F32,
+            })?;
+            let mut bad_oracle = 0usize;
+            let mut bad_bit = 0usize;
+            let mut worst_o = 0f32;
+            let mut worst_b = 0f32;
+            for tt in 0..t {
+                let mut want_v = vec![0f32; s.n];
+                m.gemv_par(&x[tt * s.k..(tt + 1) * s.k], &mut want_v, threads);
+                let got_t = &got[tt * s.n..(tt + 1) * s.n];
+                if oracle::nmse(got_t, &want_v) > 1e-4 {
+                    bad_oracle += 1;
+                    worst_o = worst_o.max(oracle::max_abs(got_t, &want_v));
+                }
+                // The same kernel family, one token at a time, into the same-shaped buffer.
+                let ctrl = ws.alloc(s.n * 4)?;
+                let pr = gemv_program(solo, ws.slab.addr() + ws.offsets[si] as u64, ws.saddr(xoff + tt * s.k * 4), ws.saddr(ctrl), s, 0, plan.hp.rms_eps, wpr, dev)?;
+                pr.launch(dev, stream)?;
+                crate::hip::check("rows control sync", dev.api.hipStreamSynchronize.unwrap()(stream), &dev.api)?;
+                let one = ws.get_f32(ctrl, s.n)?;
+                if got_t != one.as_slice() {
+                    bad_bit += 1;
+                    worst_b = worst_b.max(oracle::max_abs(got_t, &one));
+                }
+            }
+            out.push(Check {
+                name: format!("gemv rows {want} x{t} {}", s.key()),
+                against: "sn_core::dq",
+                n: s.n * t,
+                nmse: if bad_oracle == 0 { 0.0 } else { 1.0 },
+                max_abs: worst_o,
+                gate: 0.0,
+            });
+            out.push(Check {
+                name: format!("gemv rows {want} x{t} bit-identical to the single-row GEMV"),
+                against: "single-token GEMV",
+                n: s.n * t,
+                nmse: if bad_bit == 0 { 0.0 } else { 1.0 },
+                max_abs: worst_b,
+                gate: 0.0,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// One GEMV launch, with the decode ABI (`norm_w = 0` means "the norm is another node").
@@ -427,7 +612,7 @@ pub fn gemm_program(k: &Kernel, w: u64, x: u64, y: u64, n: usize, kdim: usize, t
     b.kernel(
         &format!("gemm {n}x{kdim}x{t}"),
         k,
-        [(n.div_ceil(64)) as u32, (t.div_ceil(64)) as u32, 1],
+        gemm_grid(n, t),
         0,
         &[Arg::Ptr(w), Arg::Ptr(x), Arg::Ptr(y), Arg::I32(kdim as i32), Arg::I32(n as i32), Arg::I32(t as i32)],
     )?;
@@ -1037,6 +1222,54 @@ pub fn gemv_sweep(
         });
     }
     Ok(rows)
+}
+
+/// The Phase 9 measurement: **one pass over a weight matrix, `T` token rows of work**.
+///
+/// The design plan's §5 says everything past ~25 t/s is "fewer weight reads per emitted token", and
+/// speculative decoding only pays if that is true of the matmul kernels. This is the table that
+/// answers it before an engine is built on the assumption: for each role, one multi-row GEMV at
+/// `T = 1..4` against `T` separate single-row GEMVs. A ratio near 1 means a verify step costs one
+/// token's bandwidth; a ratio near `T` means speculation cannot win.
+#[allow(clippy::too_many_arguments)] // see `rows_checks` above
+#[allow(clippy::type_complexity)] // (role, type, T, rows ms, GB/s, T x rows(T=1) ms): a table row, not a type
+pub fn verify_sweep(
+    p5: &Phase5,
+    dev: &crate::hip::Device,
+    stream: *mut c_void,
+    ws: &mut WeightSlab,
+    shapes: &[Shape],
+    reps: usize,
+    trials: usize,
+    ts: &[usize],
+) -> Result<Vec<(String, String, usize, f64, f64, f64)>> {
+    let mut out = Vec::new();
+    for (i, s) in shapes.iter().enumerate() {
+        if role_is(s.role, "token_embd.weight") || s.visits == 0 {
+            continue;
+        }
+        ws.rewind();
+        let waddr = ws.slab.addr() + ws.offsets[i] as u64;
+        let tmax = *ts.iter().max().unwrap_or(&4);
+        let xoff = ws.alloc(s.k * tmax * 4)?;
+        let yoff = ws.alloc(s.n * tmax * 4)?;
+        let rows = p5.gemv_rows_for(s.dtype)?;
+        let wpr = pick_warps(s.n, s.k, PICK_CUS);
+        let mut one_ms = 0.0;
+        for &t in ts {
+            if !(1..=4).contains(&t) {
+                continue;
+            }
+            let p = gemv_rows_program(rows, waddr, ws.saddr(xoff), ws.saddr(yoff), s.k, s.n, t, wpr, dev)?;
+            let ms = time_program(dev, stream, &p, reps, trials)?;
+            if t == 1 {
+                one_ms = ms;
+            }
+            let gb_s = if ms > 0.0 { s.bytes as f64 / (ms / 1e3) / 1e9 } else { 0.0 };
+            out.push((s.role.to_string(), s.key(), t, ms, gb_s, one_ms.max(1e-9) * t as f64));
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Debug)]

@@ -21,12 +21,14 @@ use sn_core::plan::Plan;
 
 use crate::arena::Layout;
 use crate::cache::{CacheGeom, CacheLayout, KvKind, Sessions};
-use crate::decode::{self, Bases, CacheArgs, Fusion, ProgramSpec, Slots, PIN_BYTES};
+use crate::decode::{self, Bases, CacheArgs, Fusion, ProgramSpec, Slots};
 use crate::gemm;
 use crate::hip::check;
 use crate::kernels::KernelRegistry;
+use crate::mtp;
 use crate::ops;
 use crate::phase6;
+use crate::prefill::{self, chunk_lengths};
 use crate::program::{Graph, Program, ProgramBuilder};
 use crate::{human, Substrate};
 
@@ -71,10 +73,18 @@ pub struct EngineCfg {
     /// no-profiler answer to "where does a decode step go" (`sn run --drop gemv`), and it is only
     /// ever a measurement tool: a program with a class dropped computes wrong values by construction.
     pub drop_classes: Vec<String>,
-    /// Drop ops whose *label* contains this text (e.g. "gemv output head", "ffn_down"). Same tool
+    /// Drop ops whose *label* contains this text (e.g. "gemm output head", "ffn_down"). Same tool
     /// as `drop_classes` but at tensor granularity: the per-weight cost of a decode step, without a
     /// profiler.
     pub drop_match: Option<String>,
+    /// Largest prefill chunk this engine can run (design-plan §7 Phase 8). It sizes the activation
+    /// arena — every per-token buffer is reserved `n_chunk` times wide — so it is a VRAM decision as
+    /// much as a speed one; `sn run --chunk 0` keeps the per-token prefill loop.
+    pub n_chunk: usize,
+    /// Phase 9: draft this many tokens ahead with the MTP block (0 = no speculative decoding).
+    /// It sizes the GDN snapshot slots (one per draft boundary), the MTP block's KV region, the
+    /// multi-row logits buffer and the verify program, so it is an `open`-time decision like `n_ctx`.
+    pub n_draft: usize,
 }
 
 impl Default for EngineCfg {
@@ -87,6 +97,8 @@ impl Default for EngineCfg {
             fusion: launchable_fusion(),
             drop_classes: Vec::new(),
             drop_match: None,
+            n_chunk: 512,
+            n_draft: 0,
         }
     }
 }
@@ -98,6 +110,21 @@ struct SeqProgram {
     graph: Graph,
 }
 
+/// A captured prefill program for one exact chunk length (Phase 8). Chunk lengths are few — the
+/// configured chunk size and the remainder of a prompt — so caching them is cheaper than making
+/// every grid in the program a worst-case one and computing padding tokens.
+struct PrefillProgram {
+    t: usize,
+    seq: usize,
+    spec: ProgramSpec,
+    program: Program,
+    /// Captured after the first direct launch of this chunk size: the first execution of a program
+    /// is also the first time the device loads that code, and a module load inside a capture is not
+    /// something to find out about on a wrong-number path. So the first chunk of a new size runs
+    /// directly (correct, a little slower on the host) and every later one replays a graph.
+    graph: Option<Graph>,
+}
+
 pub struct Engine {
     sub: Substrate,
     reg: KernelRegistry,
@@ -105,9 +132,31 @@ pub struct Engine {
     slots: Slots,
     sessions: Sessions,
     seqs: Vec<SeqProgram>,
+    pf: Vec<PrefillProgram>,
     vocab: usize,
     n_positions: usize,
     pub weights_len: usize,
+    // What a prefill program needs in order to be compiled later, at the first chunk of that size.
+    plan: Plan,
+    fusion: Fusion,
+    kv: KvKind,
+    bases: Bases,
+    arena_bytes: usize,
+    wmap: std::collections::HashMap<String, (u64, String)>,
+    n_chunk: usize,
+    n_ctx: usize,
+    // ---- Phase 9: the speculative pair ------------------------------------------------
+    /// Draft length (0 = speculation is off; nothing below is built then).
+    n_draft: usize,
+    /// The plan's MTP execution, if the checkpoint has one.
+    mtp_exec: Option<usize>,
+    /// The draft program (one MTP block, `t = 1`) and the verify program (`t = n_draft + 1` with the
+    /// row-GEMVs, a snapshot per boundary and a logits row per position). Both are cached exactly as
+    /// prefill chunks are: per exact token count, graph captured after the first direct run.
+    draft: Option<PrefillProgram>,
+    verify: Vec<PrefillProgram>,
+    /// The live GDN stride, asserted uniform at `open` (see `CacheLayout::gdn_live_stride`).
+    gdn_stride: usize,
 }
 
 impl Engine {
@@ -122,7 +171,9 @@ impl Engine {
         let n4 = ops::register_phase4(&sub.dev, &mut reg)?;
         let n5 = gemm::register_phase5(&sub.dev, &mut reg)?;
         let n6 = phase6::register_phase6(&sub.dev, &mut reg)?;
-        if n4 == 0 || n5 == 0 || n6 == 0 {
+        let n8 = prefill::register_phase8(&sub.dev, &mut reg)?;
+        let n9 = mtp::register_phase9(&sub.dev, &mut reg)?;
+        if n4 == 0 || n5 == 0 || n6 == 0 || n8 == 0 || n9 == 0 {
             return Err(Error::msg("a kernel image registered nothing - run Tools/build-kernels.sh"));
         }
 
@@ -131,12 +182,28 @@ impl Engine {
         // ---- the two arenas ---------------------------------------------------------------
         let mut layout = Layout::new(g.data_start, weights_len);
         let n_positions = cfg.n_ctx;
-        let slots = Slots::reserve(&mut layout.activations, plan, n_positions)?.0;
-        let geom = CacheGeom::from_plan(plan, cfg.n_ctx, cfg.n_seq, cfg.n_snap, cfg.kv);
+        let spec = cfg.n_draft > 0 && plan.execs.iter().any(|e| e.mtp != 0);
+        if cfg.n_draft > 0 && !spec {
+            // Silently turning speculation off would turn "the MTP block is not in this checkpoint"
+            // into "the speculative run is slow", which is the wrong kind of signal.
+            return Err(Error::msg(format!(
+                "--draft {} was asked for but the plan has no MTP block (n_layer_nextn = {}, {} executions, none with mtp != 0)",
+                cfg.n_draft,
+                plan.hp.n_layer_nextn,
+                plan.n_exec()
+            )));
+        }
+        let n_draft = if spec { cfg.n_draft } else { 0 };
+        let mut slots = Slots::reserve_t(&mut layout.activations, plan, n_positions, cfg.n_chunk.max(1))?.0;
+        if n_draft > 0 {
+            // The MTP front end, and a logits row for every position the verify step covers.
+            slots.reserve_spec(&mut layout.activations, plan, n_draft + 1)?;
+        }
+        let geom = CacheGeom::from_plan(plan, cfg.n_ctx, cfg.n_seq, cfg.n_snap.max(n_draft), cfg.kv, n_draft > 0);
         let cache_layout = CacheLayout::reserve(&mut layout.caches, plan, &geom)?;
         let (act_bytes, cache_bytes) = layout.freeze();
         sub.alloc_slabs(&mut layout)?;
-        let _ = (act_bytes, cache_bytes);
+        let _ = cache_bytes;
 
         // ---- the rope table ---------------------------------------------------------------
         // Built once, on the host, with the same code the Phase 2 reference uses (`num::Rope`):
@@ -160,7 +227,7 @@ impl Engine {
         }
 
         // ---- the pinned input slot --------------------------------------------------------
-        let pinned_base = sub.io(PIN_BYTES)?;
+        let pinned_base = sub.io(prefill::pinned_bytes(cfg.n_chunk, cfg.n_seq))?;
 
         // Prime the pinned slot before the first launch. The warm-up and the capture below run the
         // program for real, and an all-zero pinned slot means "cache length 0", which asks the KV
@@ -186,6 +253,15 @@ impl Engine {
         // silent kind of wrong - the head reads a shifted Q6_K matrix and the logits come out NaN
         // (found the same day the repack landed, by `--ref-tokens 1`).
         let wmap = sub.weight_offsets().clone();
+        // The same mapping keyed by **tensor name** as well, so a prefill program can be compiled
+        // later (at the first chunk of a given length) without holding the mmap open.
+        let mut names: std::collections::HashMap<String, (u64, String)> = std::collections::HashMap::new();
+        for t in g.tensors() {
+            names.insert(
+                t.name.clone(),
+                (*wmap.get(&t.offset).unwrap_or(&t.offset), sn_core::qtypes::name(t.ty).to_string()),
+            );
+        }
         let resolve = move |name: &str| -> Result<(u64, String)> {
             let t = g.tensor(name)?;
             Ok((*wmap.get(&t.offset).unwrap_or(&t.offset), sn_core::qtypes::name(t.ty).to_string()))
@@ -198,7 +274,7 @@ impl Engine {
         };
         let mut seqs = Vec::new();
         for seq in 0..cfg.n_seq {
-            let args = CacheArgs { layout: &cache_layout, seq, kind: cfg.kv };
+            let args = CacheArgs { layout: &cache_layout, seq, kind: cfg.kv, mtp: false };
             let spec = decode::compile_with_caches(plan, &slots, bases, layout.activations.total(), cfg.fusion, &resolve, &args)?;
             if spec.pending() != 0 {
                 let mut names: Vec<&str> = spec.ops.iter().filter(|o| o.pending).map(|o| o.kernel.as_str()).collect();
@@ -270,16 +346,53 @@ impl Engine {
         // Undo the warm-up's effect on the caches: every sequence starts empty.
         sub.caches()?.zero(&sub.dev.api)?;
 
+        if std::env::var_os("SN_SNAP_DBG").is_some() {
+            eprintln!("SNAPDBG bases weights {:p} activations {:p} caches {:p}", sub.weights().map(|s| s.ptr()).unwrap_or(std::ptr::null_mut()), sub.activations().map(|s| s.ptr()).unwrap_or(std::ptr::null_mut()), sub.caches().map(|s| s.ptr()).unwrap_or(std::ptr::null_mut()));
+            eprintln!("SNAPDBG ACTUAL caches slab bytes = {} ; layout cache_bytes = {} ; n_snap = {} ; n_seq = {} ; state_bytes = {} conv_bytes = {} gdn_execs = {}", sub.caches().map(|c| c.len()).unwrap_or(0), cache_bytes, geom.n_snap, geom.n_seq, geom.state_bytes(), geom.conv_bytes(), cache_layout.gdn_exec.len());
+            if let (Ok(s0), Ok(c0)) = (cache_layout.snapshot_state(geom.n_seq - 1, geom.n_snap - 1), cache_layout.snapshot_conv(geom.n_seq - 1, geom.n_snap - 1)) {
+                eprintln!("SNAPDBG last snapshot seq {} slot {} state {} conv {} end {}", geom.n_seq - 1, geom.n_snap - 1, s0, c0, c0 + geom.conv_bytes() * cache_layout.gdn_exec.len());
+            }
+        }
+        // The rollback copy is one launch per region kind, which is only true if the live GDN
+        // regions are uniformly strided. Assert it against the reserved offsets rather than trusting
+        // the reservation order.
+        let gdn_stride = {
+            let s = cache_layout.gdn_live_stride()?;
+                if cache_layout.gdn_exec.len() > 1 {
+                    let a = cache_layout.state(cache_layout.gdn_exec[0], 0)?;
+                    let b = cache_layout.state(cache_layout.gdn_exec[1], 0)?;
+                    if b - a != s {
+                        return Err(Error::msg(format!(
+                            "GDN state regions are not uniformly strided ({a}, {b}, stride {s}) - the rollback copy cannot address them in one launch"
+                        )));
+                    }
+                }
+            s
+        };
         Ok(Engine {
             sub,
             reg,
             cache_layout,
             slots,
-            sessions: Sessions::new(cfg.n_seq, cfg.n_snap),
+            sessions: Sessions::new(cfg.n_seq, cfg.n_snap.max(n_draft)),
             seqs,
+            pf: Vec::new(),
             vocab: plan.hp.vocab,
             n_positions,
             weights_len,
+            plan: plan.clone(),
+            fusion: cfg.fusion,
+            kv: cfg.kv,
+            bases,
+            arena_bytes: act_bytes,
+            wmap: names,
+            n_chunk: cfg.n_chunk,
+            n_ctx: geom.n_ctx,
+            n_draft,
+            mtp_exec: if n_draft > 0 { plan.execs.iter().position(|e| e.mtp != 0) } else { None },
+            draft: None,
+            verify: Vec::new(),
+            gdn_stride,
         })
     }
 
@@ -328,6 +441,214 @@ impl Engine {
         self.stage(seq, token, pos)?;
         self.seqs[seq].graph.replay(&self.sub.dev, self.sub.stream)?;
         self.sub.sync()
+    }
+
+    /// The compiled prefill program for one chunk length, if this engine has built one. Its op list
+    /// is the Phase 8 answer to "what does a chunk cost": the same `ProgramSpec` report as decode,
+    /// with the token dimension folded into each launch.
+    pub fn prefill_spec(&self, seq: usize, t: usize) -> Option<&ProgramSpec> {
+        self.pf.iter().find(|p| p.seq == seq && p.t == t).map(|p| &p.spec)
+    }
+
+    /// Run ops `from..to` of the prefill program for a chunk, without the graph, and stop. Used by
+    /// the prefill stage bisect: "the chunked forward is wrong, which execution is wrong" needs the
+    /// same pause-anywhere property the decode stage bisect has.
+    pub fn prefill_launch_ops(&mut self, seq: usize, t: usize, from: usize, to: usize) -> Result<()> {
+        self.build_prefill(seq, t)?;
+        let i = self.pf.iter().position(|p| p.seq == seq && p.t == t).unwrap();
+        self.pf[i].program.launch_range(&self.sub.dev, self.sub.stream, from, to)?;
+        self.sub.sync()
+    }
+
+    /// The chunk program's ops as text, for `sn gpu pfstages --dump`: bisecting a wrong chunk means
+    /// reading the arguments the chunk program actually emits against the ones the decode program
+    /// emits, and the two are only comparable on screen.
+    /// Phase 9: the same three views of the **verify** program that `prefill_*` gives of the chunk
+    /// program, for `sn gpu pfstages --verify`. The two programs share the trunk walk, so the
+    /// boundaries line up by execution id, and the only differences between them are the three
+    /// Phase 9 options - which is exactly what makes the comparison useful: a boundary where the
+    /// verify program leaves the per-token reference names one of those options.
+    fn verify_idx(&mut self, seq: usize, t: usize) -> Result<usize> {
+        self.spec_programs(seq)?;
+        match self.verify.iter().position(|p| p.seq == seq && p.t == t) {
+            Some(i) => Ok(i),
+            None => Err(Error::msg(format!(
+                "no verify program for seq {seq} at t = {t}; this engine was opened with n_draft = {}, so verify runs t = {}",
+                self.n_draft,
+                self.n_draft + 1
+            ))),
+        }
+    }
+
+    pub fn verify_exec_ends(&mut self, seq: usize, t: usize) -> Result<Vec<(usize, usize)>> {
+        let i = self.verify_idx(seq, t)?;
+        Ok(self.verify[i].spec.exec_ends.clone())
+    }
+
+    pub fn verify_launch_ops(&mut self, seq: usize, t: usize, from: usize, to: usize) -> Result<()> {
+        let i = self.verify_idx(seq, t)?;
+        self.verify[i].program.launch_range(&self.sub.dev, self.sub.stream, from, to)?;
+        self.sub.sync()
+    }
+
+    pub fn verify_ops(&mut self, seq: usize, t: usize, from: usize, to: usize) -> Result<Vec<String>> {
+        let i = self.verify_idx(seq, t)?;
+        let p = &self.verify[i].program;
+        let to = to.min(p.ops().len());
+        Ok(p.ops()[from..to].iter().map(|o| o.describe()).collect())
+    }
+
+    pub fn prefill_ops(&mut self, seq: usize, t: usize, from: usize, to: usize) -> Result<Vec<String>> {
+        self.build_prefill(seq, t)?;
+        let i = self.pf.iter().position(|p| p.seq == seq && p.t == t).unwrap();
+        let p = &self.pf[i].program;
+        let to = to.min(p.ops().len());
+        Ok(p.ops()[from..to].iter().map(|o| o.describe()).collect())
+    }
+
+    /// The decode program's ops as text, for the same comparison as `prefill_ops`.
+    pub fn decode_ops(&self, seq: usize, to: usize) -> Vec<String> {
+        let p = &self.seqs[seq].program;
+        let to = to.min(p.ops().len());
+        p.ops()[..to].iter().map(|o| o.describe()).collect()
+    }
+
+    /// `(execution, exclusive op end)` for a chunk program, building it if needed.
+    pub fn prefill_exec_ends(&mut self, seq: usize, t: usize) -> Result<Vec<(usize, usize)>> {
+        self.build_prefill(seq, t)?;
+        let i = self.pf.iter().position(|p| p.seq == seq && p.t == t).unwrap();
+        Ok(self.pf[i].spec.exec_ends.clone())
+    }
+
+    /// Prefill a chunk of exactly `t` tokens: stage it, run it, and — the first time this size is
+    /// seen — capture its graph for the next one.
+    fn prefill_chunk(&mut self, seq: usize, ids: &[u32], positions: &[u32]) -> Result<()> {
+        let t = ids.len();
+        self.stage_chunk(seq, ids, positions)?;
+        let idx = match self.pf.iter().position(|p| p.t == t && p.seq == seq) {
+            Some(i) => i,
+            None => {
+                self.build_prefill(seq, t)?;
+                self.pf.len() - 1
+            }
+        };
+        if let Some(g) = &self.pf[idx].graph {
+            g.replay(&self.sub.dev, self.sub.stream)?;
+        } else {
+            self.pf[idx].program.launch(&self.sub.dev, self.sub.stream)?;
+            // Warm now, useful from the next chunk of this size on.
+            self.sub.sync()?;
+            let stream = self.sub.new_stream()?;
+            let g = Graph::capture(&self.sub.dev, stream, &self.pf[idx].program);
+            self.sub.destroy_stream(stream);
+            self.pf[idx].graph = Some(g?);
+        }
+        self.sub.sync()
+    }
+
+    /// Compile the program for a chunk of `t` tokens and build it. Graphs are per **exact** chunk
+    /// length, so every grid is sized for the tokens it runs and no launch computes a padding token
+    /// or reads a cache row that was never written.
+    fn build_prefill(&mut self, seq: usize, t: usize) -> Result<()> {
+        if t == 0 || t > self.n_chunk {
+            return Err(Error::msg(format!(
+                "a chunk of {t} tokens needs an engine built with n_chunk >= {t} (this one has {})",
+                self.n_chunk
+            )));
+        }
+        let bases = self.bases;
+        let arena = self.arena_bytes;
+        let fusion = self.fusion;
+        let resolve = |name: &str| -> Result<(u64, String)> {
+            self.wmap.get(name).cloned().ok_or_else(|| Error::msg(format!("{name}: not in the loaded model")))
+        };
+        let spec = {
+            let args = CacheArgs { layout: &self.cache_layout, seq, kind: self.kv, mtp: false };
+            prefill::compile_chunk(&self.plan, &self.slots, bases, arena, fusion, &resolve, &args, t)?
+        };
+        if spec.pending() != 0 {
+            let mut names: Vec<&str> = spec.ops.iter().filter(|o| o.pending).map(|o| o.kernel.as_str()).collect();
+            names.sort();
+            names.dedup();
+            return Err(Error::msg(format!(
+                "the prefill program still has {} pending launches: {:?}",
+                spec.pending(),
+                names
+            )));
+        }
+        let mut b = ProgramBuilder::new(&self.sub.dev);
+        spec.build(&self.reg, &mut b, true)?;
+        let program = b.finish();
+        self.pf.push(PrefillProgram { t, seq, spec, program, graph: None });
+        Ok(())
+    }
+
+    /// Stage one chunk into pinned memory: its token ids, its positions, and the meta rows. The
+    /// sequence's length advances by the whole chunk before anything launches, because the graph
+    /// derives *every* row index of the chunk from the device-side length (`len - T + t`).
+    pub fn stage_chunk(&mut self, seq: usize, ids: &[u32], positions: &[u32]) -> Result<()> {
+        let t = ids.len();
+        if t != positions.len() {
+            return Err(Error::msg(format!("stage_chunk: {t} ids but {} positions", positions.len())));
+        }
+        if t == 0 {
+            return Err(Error::msg("stage_chunk: an empty chunk"));
+        }
+        if self.sessions.len(seq) + t > self.n_ctx {
+            return Err(Error::msg(format!(
+                "a chunk of {t} tokens does not fit: sequence {seq} holds {} of {} positions",
+                self.sessions.len(seq),
+                self.n_ctx
+            )));
+        }
+        for &p in positions {
+            if p as usize >= self.n_positions {
+                return Err(Error::msg(format!("position {p} is past the {} positions this engine was built for", self.n_positions)));
+            }
+            self.sessions.append(seq, p)?;
+        }
+        let meta = self.sessions.meta_bytes();
+        let pinned = self.sub.io_mut().ok_or_else(|| Error::msg("no pinned input slot"))?;
+        let bytes = pinned.as_mut_bytes();
+        let need = prefill::pinned_bytes(t, self.sessions.n_seq());
+        if bytes.len() < need {
+            return Err(Error::msg(format!(
+                "the pinned slot holds {} bytes; a chunk of {t} tokens needs {need}",
+                bytes.len()
+            )));
+        }
+        for (k, id) in ids.iter().enumerate() {
+            bytes[prefill::PIN_PF_IDS + 4 * k..prefill::PIN_PF_IDS + 4 * k + 4].copy_from_slice(&id.to_le_bytes());
+        }
+        let po = prefill::PIN_PF_IDS + 4 * t;
+        for (k, p) in positions.iter().enumerate() {
+            bytes[po + 4 * k..po + 4 * k + 4].copy_from_slice(&p.to_le_bytes());
+        }
+        bytes[decode::PIN_META..decode::PIN_META + meta.len()].copy_from_slice(&meta);
+        Ok(())
+    }
+
+    /// Prefill a prompt in chunks (design-plan §7 Phase 8), leaving the sequence exactly where the
+    /// decode loop expects to continue: KV rows appended, GDN state current, length advanced, and
+    /// the argmax of the last chunk's final token in the pinned slot.
+    ///
+    /// The host stages chunk `k+1`'s ids and positions while the device is still busy with chunk `k`
+    /// — the staging is a write into memory the device already maps, so there is nothing to overlap
+    /// *with* a copy: the only H2D transfer in a chunked prefill is the graph's own input nodes.
+    pub fn prefill(&mut self, seq: usize, prompt: &[u32], chunk: usize) -> Result<()> {
+        if prompt.is_empty() {
+            return Err(Error::msg("prefill needs at least one prompt token"));
+        }
+        let chunk = chunk.clamp(1, self.n_chunk.max(1));
+        let mut at = 0usize;
+        for &t in &chunk_lengths(prompt.len(), chunk) {
+            let start = self.sessions.last_pos(seq) + 1;
+            let ids = &prompt[at..at + t];
+            let positions: Vec<u32> = (0..t).map(|k| (start + k as i64) as u32).collect();
+            self.prefill_chunk(seq, ids, &positions)?;
+            at += t;
+        }
+        Ok(())
     }
 
     /// Time `steps` graph replays with device events. Nothing else is in the loop: no staging, no
@@ -408,19 +729,45 @@ impl Engine {
 
     /// Prefill, then decode `n_new` tokens greedily. Returns the sampled tokens (excluding the
     /// prompt). `stop_at` samples nothing for prompt tokens but still runs them.
-    pub fn generate(&mut self, seq: usize, prompt: &[u32], n_new: usize, mut on_token: impl FnMut(usize, u32, &[f32])) -> Result<Vec<u32>> {
+    ///
+    /// `chunk == 0` keeps the Phase 6/7 prefill loop (one token per replay), which is the path the
+    /// Phase 8 gate compares against; any other value runs the chunked fast path.
+    /// The plain greedy decode: prefill, then one token per graph replay.
+    ///
+    /// `row_logits` is the opt-in 1 MB read-back described at [`Engine::generate_with`].
+    pub fn generate(&mut self, seq: usize, prompt: &[u32], n_new: usize, chunk: usize, on_token: impl FnMut(usize, u32, &[f32])) -> Result<Vec<u32>> {
+        self.generate_with(seq, prompt, n_new, chunk, false, on_token)
+    }
+
+    pub fn generate_with(&mut self, seq: usize, prompt: &[u32], n_new: usize, chunk: usize, row_logits: bool, mut on_token: impl FnMut(usize, u32, &[f32])) -> Result<Vec<u32>> {
         if prompt.is_empty() {
             return Err(Error::msg("generate needs at least one prompt token"));
         }
         let mut out = Vec::new();
         let mut pos = 0u32;
-        for (t, &tok) in prompt.iter().enumerate() {
-            self.step(seq, tok, pos)?;
-            pos += 1;
-            if t + 1 == prompt.len() {
-                let next = self.sampled()?;
-                out.push(next);
-                on_token(prompt.len(), next, &[]);
+        // Below 8 prompt tokens a chunk program costs more than it saves: building and capturing it
+        // is ~0.4 s per distinct chunk length, which is longer than the whole per-token forward for
+        // a prompt that short (`sn run -m .. -n 4`: 9.4 t/s chunked vs 19.2 t/s not). At 16 tokens
+        // the crossover is already behind us (26 vs 19 t/s measured, `Docs/bench.md` §7.2), so this
+        // guard only exists for the "prompt is one sentence" case. `chunk = 1` is still allowed on
+        // purpose: it runs the chunk program one token at a time, which is how the prefill path is
+        // bisected against the decode path (`sn gpu pfstages`, `--pp-check --chunk 1`).
+        let chunk = if chunk >= 2 && prompt.len() >= 8 { chunk } else { 0 };
+        if chunk >= 1 {
+            self.prefill(seq, prompt, chunk)?;
+            pos = self.sessions.len(seq) as u32;
+            let next = self.sampled()?;
+            out.push(next);
+            on_token(prompt.len(), next, &[]);
+        } else {
+            for (t, &tok) in prompt.iter().enumerate() {
+                self.step(seq, tok, pos)?;
+                pos += 1;
+                if t + 1 == prompt.len() {
+                    let next = self.sampled()?;
+                    out.push(next);
+                    on_token(prompt.len(), next, &[]);
+                }
             }
         }
         let mut cur = *out.last().ok_or_else(|| Error::msg("no token sampled after the prompt"))?;
@@ -435,7 +782,10 @@ impl Engine {
             pos += 1;
             cur = self.sampled()?;
             out.push(cur);
-            on_token(pos as usize, cur, &[]);
+            // `--sp-check` reads the distribution each emitted token came from; the measurement path
+            // passes `row_logits = false` and pays no host traffic (it is a 1 MB read-back).
+            let lg = if row_logits { self.logits()? } else { Vec::new() };
+            on_token(pos as usize, cur, &lg);
         }
         Ok(out)
     }
@@ -521,4 +871,429 @@ impl Engine {
     pub fn n_positions(&self) -> usize {
         self.n_positions
     }
+}
+
+// ==============================================================================================
+// Phase 9 · speculative decoding: draft with the MTP block, verify the whole chain in one pass.
+//
+// The arithmetic that makes this worth building (`Docs/design-plan.md` §5, `Docs/bench.md` §8): a
+// decode step reads 8.8 GB of weights for **one** token. Verifying `K+1` candidate tokens through
+// the trunk reads them **once** (`sn_gemv_*_rows` — one weight pass, `K+1` activation rows), so the
+// marginal cost of a candidate is arithmetic, not bandwidth. With a draft that costs ~1 GB and a
+// verify that costs ~8.8 GB, the step pays iff a meaningful fraction of drafts are accepted — which
+// is why the acceptance rate is a reported number here and not a footnote.
+//
+// What has to be true for it to be *correct*, and where each half lives:
+//
+// * **KV length rollback** — host-side (`cache::Sessions`): the rows past the accepted prefix are
+//   unread, and positions stay monotone.
+// * **GDN state rollback** — device-side, and *inside* the verify program: a chunk of `K+1` tokens
+//   publishes its state at every one of the first `K` boundaries, because the accept test can stop
+//   at any of them and no host-side copy can see a boundary in the middle of a kernel. Rollback is
+//   then two `sn_gdn_copy_f32` launches from the slot that matches the accepted prefix.
+// * **The distribution must not move.** In `Accept::Greedy` that is structural: a draft is kept only
+//   when the model's own argmax at that position *is* the draft, computed by the model's own
+//   forward. `gemm::rows_checks` asserts the matmul that computed it is bit-identical to the
+//   single-token GEMV, and `tests/phase9.rs` asserts the emitted token ids are identical to the
+//   non-speculative run.
+// ==============================================================================================
+
+/// How a draft is accepted (design-plan §7 Phase 9: "greedy + typical-sampling acceptance").
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Accept {
+    /// Keep a draft only if it is exactly the model's own argmax at that position. This is the mode
+    /// the Phase 9 gate ("output bit-identical to non-speculative decoding") is written in, and it
+    /// cannot change the distribution: nothing is ever emitted that the plain greedy path would not
+    /// have emitted at the same position.
+    Greedy,
+    /// Typical acceptance (Levi et al.): keep a draft while its model log-probability lies within
+    /// `tau` standard deviations of the distribution's own entropy-ish centre,
+    /// `|log p(x) - E[log p]| <= tau * Std[log p]`, and fall back to the model's own sample when it
+    /// does not. Costs a logits read-back per verified row (1 MB each), which is why it is opt-in
+    /// and why the greedy number is the one the gate quotes.
+    Typical { tau: f32 },
+}
+
+/// What a speculative run did. Reported by `sn run --draft K` and asserted on by `tests/phase9.rs`:
+/// an acceptance rate near 0 means the MTP program is wired wrong (wrong norm order, wrong concat
+/// order, wrong position), and it is the only signal that catches those without an MTP oracle.
+#[derive(Clone, Debug, Default)]
+pub struct SpecStats {
+    pub cycles: usize,
+    pub drafted: usize,
+    pub accepted: usize,
+    pub rolled_back: usize,
+    /// Longest accepted chain in one cycle, and how often each length happened (`i` = i accepted).
+    pub hist: Vec<usize>,
+}
+
+impl SpecStats {
+    pub fn accept_rate(&self) -> f64 {
+        if self.drafted == 0 {
+            0.0
+        } else {
+            self.accepted as f64 / self.drafted as f64
+        }
+    }
+    /// Tokens emitted per verify step — the number that decides whether speculation paid.
+    pub fn per_cycle(&self) -> f64 {
+        if self.cycles == 0 {
+            0.0
+        } else {
+            (self.accepted + self.cycles) as f64 / self.cycles as f64
+        }
+    }
+}
+
+// (No host-side sampler lives here: with `Accept::Greedy`, and with the typical rule falling back
+// to the model's own argmax, every token is chosen inside the program. The `seed` argument of
+// `generate_spec` is reserved for the sampling accept rules that need one - exact rejection sampling
+// against the draft's own distribution, which is Phase 10's sampler set - and is unused until then.
+// A deterministic sampler that nothing calls is a second sampling implementation waiting to drift.
+
+impl Engine {
+    pub fn n_draft(&self) -> usize {
+        self.n_draft
+    }
+
+    /// Build (and capture after the first direct run) the two Phase 9 programs for one sequence: the
+    /// draft program (one MTP block) and the verify program (`n_draft + 1` tokens). Both are the
+    /// same walks the prefill and decode paths compile, with the Phase 9 options turned on.
+    pub fn spec_programs(&mut self, seq: usize) -> Result<()> {
+        if self.n_draft == 0 {
+            return Err(Error::msg("this engine was opened with n_draft = 0 - no speculative programs"));
+        }
+        let il = self.mtp_exec.ok_or_else(|| Error::msg("the plan has no MTP block to draft with"))?;
+        let t = self.n_draft + 1;
+        if !self.verify.iter().any(|p| p.seq == seq && p.t == t) {
+            let spec = {
+                let args = CacheArgs { layout: &self.cache_layout, seq, kind: self.kv, mtp: false };
+                let resolve = |name: &str| -> Result<(u64, String)> {
+                    self.wmap.get(name).cloned().ok_or_else(|| Error::msg(format!("{name}: not in the loaded model")))
+                };
+                prefill::compile_chunk_opts(
+                    &self.plan,
+                    &self.slots,
+                    self.bases,
+                    self.arena_bytes,
+                    self.fusion,
+                    &resolve,
+                    &args,
+                    prefill::ChunkOpts::verify(t),
+                )?
+            };
+            if spec.pending() != 0 {
+                let mut names: Vec<&str> = spec.ops.iter().filter(|o| o.pending).map(|o| o.kernel.as_str()).collect();
+                names.sort();
+                names.dedup();
+                return Err(Error::msg(format!("the verify program still has {} pending launches: {:?}", spec.pending(), names)));
+            }
+            let mut b = ProgramBuilder::new(&self.sub.dev);
+            spec.build(&self.reg, &mut b, true)?;
+            self.verify.push(PrefillProgram { t, seq, spec, program: b.finish(), graph: None });
+        }
+        if self.draft.is_none() {
+            let spec = {
+                let args = CacheArgs { layout: &self.cache_layout, seq, kind: self.kv, mtp: true };
+                let resolve = |name: &str| -> Result<(u64, String)> {
+                    self.wmap.get(name).cloned().ok_or_else(|| Error::msg(format!("{name}: not in the loaded model")))
+                };
+                mtp::compile_mtp(&self.plan, &self.slots, self.bases, self.arena_bytes, &resolve, &args, il)?
+            };
+            if spec.pending() != 0 {
+                let mut names: Vec<&str> = spec.ops.iter().filter(|o| o.pending).map(|o| o.kernel.as_str()).collect();
+                names.sort();
+                names.dedup();
+                return Err(Error::msg(format!("the draft program still has {} pending launches: {:?}", spec.pending(), names)));
+            }
+            let mut b = ProgramBuilder::new(&self.sub.dev);
+            spec.build(&self.reg, &mut b, true)?;
+            self.draft = Some(PrefillProgram { t: 1, seq, spec, program: b.finish(), graph: None });
+        }
+        Ok(())
+    }
+
+    /// Replay one of the two Phase 9 programs, capturing its graph the second time it is used (the
+    /// same rule prefill chunks follow: the first run of a program is also the first time the device
+    /// loads its code, and a module load inside a capture is not something to discover late).
+    fn replay_spec(&mut self, draft: bool, idx: usize) -> Result<()> {
+        let (program, graph) = if draft {
+            let p = self.draft.as_mut().ok_or_else(|| Error::msg("no draft program"))?;
+            (&mut p.program, &mut p.graph)
+        } else {
+            let p = self.verify.get_mut(idx).ok_or_else(|| Error::msg("no verify program"))?;
+            (&mut p.program, &mut p.graph)
+        };
+        if graph.is_none() {
+            program.launch(&self.sub.dev, self.sub.stream)?;
+            self.sub.sync()?;
+            let stream = self.sub.new_stream()?;
+            let g = Graph::capture(&self.sub.dev, stream, program);
+            self.sub.destroy_stream(stream);
+            *graph = Some(g?);
+        } else {
+            graph.as_ref().unwrap().replay(&self.sub.dev, self.sub.stream)?;
+        }
+        self.sub.sync()
+    }
+
+    /// Stage one draft step: the token id and position the MTP block consumes (row 0 of the chunk
+    /// arrays, the same rows the verify program reads) and the **draft** meta row, whose length is
+    /// the draft block's own cache length.
+    fn stage_draft(&mut self, seq: usize, token: u32, pos: u32) -> Result<()> {
+        self.sessions.append_mtp(seq, pos)?;
+        let meta = self.sessions.mtp_meta_bytes();
+        let p = self.sub.io_mut().ok_or_else(|| Error::msg("no pinned slot"))?;
+        let b = p.as_mut_bytes();
+        b[prefill::PIN_PF_IDS..prefill::PIN_PF_IDS + 4].copy_from_slice(&token.to_le_bytes());
+        b[prefill::PIN_PF_IDS + 4..prefill::PIN_PF_IDS + 8].copy_from_slice(&pos.to_le_bytes());
+        b[decode::PIN_META_MTP..decode::PIN_META_MTP + meta.len()].copy_from_slice(&meta);
+        Ok(())
+    }
+
+    /// The argmax the last verify left in pinned memory for row `r` (row 0 is at `PIN_SAMPLE`).
+    fn sampled_row(&mut self, r: usize) -> Result<u32> {
+        let o = decode::PIN_SAMPLE + 4 * r;
+        let p = self.sub.io_mut().ok_or_else(|| Error::msg("no pinned slot"))?;
+        let b = p.as_mut_bytes();
+        Ok(u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]))
+    }
+
+    /// Hand the MTP block the trunk's pre-head hidden state for a position (§2.8's `h_hidden`): a
+    /// 16 KB device-to-device copy of one row of `cur` into `slots.h`, which is where the draft
+    /// program's `hnorm` reads it. A row, because which row is the newest *accepted* one is a
+    /// host-side fact (the accept test), and the draft program is one captured graph that cannot
+    /// branch on it.
+    fn handoff_hidden(&self, row: usize) -> Result<()> {
+        let d = self.plan.hp.n_embd;
+        let act = self.sub.activations()?;
+        act.copy_dev(&self.sub.dev.api, self.sub.stream, self.slots.h, self.slots.cur + 4 * d * row, 4 * d)
+    }
+
+    /// Roll the GDN state back to the snapshot boundary `slot`: two launches (the state regions, then
+    /// the conv windows), each copying every GDN execution of one sequence in one pass. The
+    /// destination is the slot the verify program wrote at that boundary; the source is the live
+    /// region set. See `CacheLayout::gdn_live_stride` for why one launch per kind is enough.
+    fn restore_gdn(&self, seq: usize, slot: usize) -> Result<()> {
+        let g = self.cache_layout.geom.as_ref().ok_or_else(|| Error::msg("no cache geometry"))?;
+        let n = self.cache_layout.gdn_exec.len();
+        let base = self.cache_layout.state(self.cache_layout.gdn_exec[0], seq)? as u64;
+        let stride = self.gdn_stride / 4; // the kernel strides in f32
+        if std::env::var_os("SN_SPEC_DEBUG").is_some() {
+            let g0 = self.cache_layout.geom.as_ref().unwrap();
+            eprintln!("DBG restore_gdn seq {seq} slot {slot}: n_regions {} state_bytes {} conv_bytes {} live_stride {} (align {})", self.cache_layout.gdn_exec.len(), g0.state_bytes(), g0.conv_bytes(), self.gdn_stride, self.gdn_stride % 16);
+            eprintln!("DBG   src_state {} src_conv {} dst_state {} dst_conv {}", self.cache_layout.state(self.cache_layout.gdn_exec[0], seq).unwrap(), self.cache_layout.conv(self.cache_layout.gdn_exec[0], seq).unwrap(), self.cache_layout.snapshot_state(seq, slot).unwrap(), self.cache_layout.snapshot_conv(seq, slot).unwrap());
+        }
+        let mut b = ProgramBuilder::new(&self.sub.dev);
+        let k = self
+            .reg
+            .find("sn_gdn_copy_f32", &[], crate::kernels::DType::Any)
+            .ok_or_else(|| Error::msg("sn_gdn_copy_f32 is not registered"))?;
+        // One region kind per launch. The snapshot side is contiguous (`words`), the live side is
+        // interleaved state/conv (`gdn_stride`); see `sn_gdn_copy_f32` for why both are needed.
+        let copy = |b: &mut ProgramBuilder, what: &str, src: u64, dst: u64, words: usize, contig_src: bool| -> Result<()> {
+            b.kernel(
+                &format!("gdn restore {what} s{seq}.slot{slot}"),
+                k,
+                ops::grid1d(words / 4),
+                0,
+                &[
+                    crate::program::Arg::Ptr(self.bases.caches + dst),
+                    crate::program::Arg::Ptr(self.bases.caches + src),
+                    crate::program::Arg::U64(words as u64),
+                    crate::program::Arg::I32(n as i32),
+                    crate::program::Arg::U64(if contig_src { words } else { stride } as u64),
+                    crate::program::Arg::U64(if contig_src { stride } else { words } as u64),
+                ],
+            )?;
+            Ok(())
+        };
+        copy(&mut b, "state", self.cache_layout.snapshot_state(seq, slot)? as u64, base, g.state_bytes() / 4, true)?;
+        let cbase = self.cache_layout.conv(self.cache_layout.gdn_exec[0], seq)? as u64;
+        copy(&mut b, "conv", self.cache_layout.snapshot_conv(seq, slot)? as u64, cbase, g.conv_bytes() / 4, true)?;
+        let p = b.finish();
+        p.launch(&self.sub.dev, self.sub.stream)?;
+        self.sub.sync()
+    }
+
+    /// Prefill, then decode `n_new` tokens with the MTP block drafting `n_draft` tokens ahead and one
+    /// trunk pass verifying the whole chain.
+    ///
+    /// Mirrors [`Engine::generate`] in every other respect: same prefill path, same greedy sampling
+    /// inside the programs, same cache invariants. The token ids it returns are the same ids
+    /// `generate` returns at the same seed — that is the gate, and `tests/phase9.rs` checks it
+    /// token-for-token rather than by a similarity score.
+    #[allow(clippy::too_many_arguments)] // (seq, prompt, n_new, chunk, accept, seed, row_logits, on_token)
+    pub fn generate_spec(
+        &mut self,
+        seq: usize,
+        prompt: &[u32],
+        n_new: usize,
+        chunk: usize,
+        accept: Accept,
+        seed: u64,
+        row_logits: bool,
+        mut on_token: impl FnMut(usize, u32, &[f32]),
+    ) -> Result<(Vec<u32>, SpecStats)> {
+        if self.n_draft == 0 {
+            return Err(Error::msg("generate_spec needs an engine opened with n_draft > 0"));
+        }
+        let k = self.n_draft;
+        let t = k + 1;
+        self.spec_programs(seq)?;
+        let mut st = SpecStats { hist: vec![0; k + 1], ..Default::default() };
+
+        // ---- prefill, exactly the Phase 8 path ----------------------------------------
+        self.prefill(seq, prompt, chunk)?;
+        let last_chunk = *chunk_lengths(prompt.len(), chunk.clamp(1, self.n_chunk.max(1))).last().unwrap();
+        let mut out = vec![self.sampled()?];
+        on_token(prompt.len(), out[0], &self.logits()?);
+        // The first draft consumes the trunk hidden of the **last prompt token**, which the prefill
+        // program left in `cur` (its last row). Nothing extra is computed: `h_hidden` is an
+        // intermediate the LM head already had to produce.
+        self.handoff_hidden(last_chunk - 1)?;
+
+        let vocab = self.plan.hp.vocab;
+        let _ = seed; // see the note above `impl Engine`: no host-side sampler in this path yet.
+        let mut emitted = 0usize;
+        while emitted < n_new {
+            let p0 = (self.sessions.last_pos(seq) + 1) as u32; // position of the newest accepted token
+            let l0 = self.sessions.len(seq);
+            // ---- draft: K steps through the MTP block, each fed the previous step's output ----
+            let mut drafts = Vec::with_capacity(k);
+            let mut tok = *out.last().unwrap();
+            let mut pos = p0;
+            for j in 0..k {
+                if pos as usize >= self.n_positions {
+                    break;
+                }
+                if std::env::var_os("SN_SPEC_NODRAFT").is_some() {
+                    // Debug bisect: stage the draft step exactly as the real path does (the MTP KV
+                    // row is appended, the ids and positions are written) but never run the draft
+                    // program, and feed a dummy token. That separates "the verify program is wrong"
+                    // from "the draft program left something behind", and keeps the cache bookkeeping
+                    // identical either way.
+                    self.stage_draft(seq, tok, pos)?;
+                    drafts.push(0);
+                    pos += 1;
+                    continue;
+                }
+                self.stage_draft(seq, tok, pos)?;
+                if std::env::var_os("SN_SPEC_DEBUG").is_some() { eprintln!("DBG cycle {n} draft j={j} pos {pos} l0 {l0} mtp_len {}", self.sessions.mtp_len(seq), n=st.cycles); }
+                self.replay_spec(true, 0)?;
+                let dft = self.sampled()?;
+                drafts.push(dft);
+                // The next draft step's `h_hidden` is the MTP block's own pre-head state (§2.8 as
+                // the reference runs it: the draft chain feeds itself, since the trunk has not seen
+                // this token).
+                self.sub.activations()?.copy_dev(&self.sub.dev.api, self.sub.stream, self.slots.h, self.slots.a, 4 * self.plan.hp.n_embd)?;
+                tok = dft;
+                pos += 1;
+            }
+            let nd = drafts.len();
+            if nd == 0 {
+                return Err(Error::msg(format!("generate_spec: position {p0} is past the context this engine was built for")));
+            }
+            st.drafted += nd;
+            // ---- verify: the newest accepted token plus the drafts, one trunk pass --------------
+            let ids: Vec<u32> = std::iter::once(*out.last().unwrap()).chain(drafts.iter().copied()).collect();
+            let positions: Vec<u32> = (0..ids.len()).map(|i| p0 + i as u32).collect();
+            self.stage_chunk(seq, &ids, &positions)?;
+            // The verify program published a GDN snapshot after token boundaries 0..nd-1. Record what
+            // each means, so `Sessions::restore` is validating real facts and not a hope.
+            for j in 0..nd {
+                self.sessions.note_snapshot(seq, j, l0 + j + 1, (p0 + j as u32) as i64)?;
+            }
+            let vi = self.verify.iter().position(|p| p.seq == seq && p.t == t).unwrap();
+            if std::env::var_os("SN_SPEC_DEBUG").is_some() { eprintln!("DBG cycle {} verify t={t} ids {:?} pos {:?} l0 {l0}", st.cycles, ids, positions); }
+            self.replay_spec(false, vi)?;
+
+            // ---- accept ------------------------------------------------------------------
+            let mut a = 0usize;
+            while a < nd {
+                let model = self.sampled_row(a)?;
+                let dft = drafts[a];
+                let ok = match accept {
+                    Accept::Greedy => model == dft,
+                    Accept::Typical { tau } => {
+                        let lg = self.read_f32(self.slots.vlogits + a * vocab, vocab)?;
+                        typical_accept(&lg, dft as usize, tau)
+                    }
+                };
+                if !ok {
+                    break;
+                }
+                a += 1;
+            }
+            st.cycles += 1;
+            st.accepted += a;
+            st.hist[a] += 1;
+            // ---- rollback ----------------------------------------------------------------
+            // KV length first (host), then the GDN state at the boundary that matches it (device).
+            // Doing it in the other order leaves a state whose length no session claims, which is
+            // exactly the "silently plausible" class of bug Phase 8 named.
+            if std::env::var_os("SN_SPEC_DEBUG").is_some() { eprintln!("DBG cycle {} accepted {a}/{nd} -> rollback {a}", st.cycles); }
+            if a < nd {
+                st.rolled_back += 1;
+                self.sessions.restore(seq, a)?;
+                if std::env::var_os("SN_SPEC_NORESTORE").is_none() { self.restore_gdn(seq, a)?; }
+            }
+            // The draft rows for the rejected drafts describe tokens that are not in the sequence.
+            self.sessions.truncate_mtp(seq, nd - a)?;
+            // The next cycle's first draft needs the trunk hidden of the last accepted token: verify
+            // row `a` is exactly that position.
+            self.handoff_hidden(a)?;
+
+            // The verify row each emitted token came from. Draft `j` is accepted exactly when the
+            // trunk's row `j` - the logits at the position *before* the draft token - picks it, so
+            // row `j` is also the row whose logits the non-speculative path produces at that output
+            // position. Row `j + 1` would be the logits *after* it, which is a different token. `--sp-check` reads them against the non-speculative path's
+            // logits; the measurement path passes `row_logits = false` and pays nothing, because a
+            // 1 MB read-back per emitted token is exactly the host traffic Phase 4 removed.
+            for j in 0..a {
+                let tk = drafts[j];
+                let lg = if row_logits { self.read_f32(self.slots.vlogits + j * vocab, vocab)? } else { Vec::new() };
+                out.push(tk);
+                on_token((p0 + 1 + j as u32) as usize, tk, &lg);
+                emitted += 1;
+            }
+            let next = self.sampled_row(a)?;
+            let lg = if row_logits { self.read_f32(self.slots.vlogits + a * vocab, vocab)? } else { Vec::new() };
+            out.push(next);
+            on_token((p0 + 1 + a as u32) as usize, next, &lg);
+            emitted += 1;
+            if l0 == self.sessions.len(seq) && a == 0 && nd == 0 {
+                return Err(Error::msg("generate_spec made no progress"));
+            }
+        }
+        Ok((out, st))
+    }
+}
+
+/// Typical acceptance for one drafted token: is `d` inside the model distribution's typical set?
+/// `|log p(d) - mean(log p)| <= tau * std(log p)`, with the statistics of the log-softmax taken
+/// directly (no `exp`, so no underflow at 248 k vocabulary rows).
+fn typical_accept(logits: &[f32], d: usize, tau: f32) -> bool {
+    let n = logits.len();
+    if d >= n || n == 0 {
+        return false;
+    }
+    let mut mx = f32::NEG_INFINITY;
+    for &v in logits.iter() {
+        if v > mx {
+            mx = v;
+        }
+    }
+    // mean/std of (logits - max) is the same distribution shifted by a constant, so the standard
+    // deviation is unchanged and the accept test is a difference of log-probabilities anyway.
+    let (mut s, mut s2) = (0f64, 0f64);
+    for &v in logits.iter() {
+        let x = (v - mx) as f64;
+        s += x;
+        s2 += x * x;
+    }
+    let mean = s / n as f64;
+    let var = (s2 / n as f64 - mean * mean).max(0.0);
+    let std = var.sqrt();
+    ((logits[d] - mx) as f64 - mean).abs() <= (tau as f64) * std
 }

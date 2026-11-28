@@ -107,6 +107,9 @@ pub struct CacheGeom {
     /// Snapshot slots per sequence (Phase 9's rollback / MTP mechanism).
     pub n_snap: usize,
     pub kind: KvKind,
+    /// Give the MTP block a KV region of its own (Phase 9). Off, the layout is exactly the
+    /// Phase 6/7/8 one; on, the draft program has somewhere to put the rows its drafts attend to.
+    pub mtp_kv: bool,
     /// Values per KV row (K and V): `n_kv_heads * d_head`.
     pub kv_values: usize,
     /// GDN state per execution: `n_v_heads * d_v * d_k` f32.
@@ -117,13 +120,14 @@ pub struct CacheGeom {
 
 impl CacheGeom {
     /// Read the geometry out of the plan (which read it out of the GGUF).
-    pub fn from_plan(plan: &Plan, n_ctx: usize, n_seq: usize, n_snap: usize, kind: KvKind) -> CacheGeom {
+    pub fn from_plan(plan: &Plan, n_ctx: usize, n_seq: usize, n_snap: usize, kind: KvKind, mtp_kv: bool) -> CacheGeom {
         let dm = &plan.hp.dims;
         CacheGeom {
             n_ctx: n_ctx.max(1),
             n_seq: n_seq.max(1),
             n_snap,
             kind,
+            mtp_kv,
             // `Dims::n_kv` is already the *width* `head_count_kv * key_length` (see its own doc
             // comment); multiplying it by `attn_d_head` again is the trap that made a 512-token
             // region 7 GiB. `attn_n_kv_heads * attn_d_head` is the same number, written out.
@@ -171,6 +175,15 @@ pub struct CacheLayout {
     /// `meta[seq][field]`: `{ len, n_snap, last_pos, generation }` as i32 pairs.
     pub meta: usize,
     pub meta_stride: usize,
+    /// The MTP block's executions, when `CacheGeom::mtp_kv` asked for them (Phase 9). They are in
+    /// `kv_exec` too - the draft block *is* a full attention block (§2.8), so it needs a KV region
+    /// of exactly the trunk shape - but they are named separately so every statement about "the
+    /// trunk's KV executions" stays true.
+    pub mtp_exec: Vec<usize>,
+    /// A second meta block for the draft program: the MTP KV grows **per draft**, not per accepted
+    /// token, so its length is a different number from the trunk's and cannot share a meta row.
+    /// Same four-word shape, different block.
+    pub mtp_meta: usize,
     total: usize,
 }
 
@@ -192,7 +205,10 @@ impl CacheLayout {
         for il in 0..plan.n_exec() {
             let ex = plan.exec(il);
             if ex.mtp != 0 {
-                // The MTP block is a second program (Phase 9); its caches are reserved then.
+                if geom.mtp_kv {
+                    l.mtp_exec.push(il);
+                    l.kv_exec.push(il);
+                }
                 continue;
             }
             if ex.recurrent {
@@ -245,6 +261,7 @@ impl CacheLayout {
         l.pos_table = caches.resolve("kv_pos.s0")?;
         // One contiguous meta block so a single H2D copy can refresh it.
         l.meta = caches.reserve("seq_meta", geom.n_seq * META_WORDS * 4, 256)?;
+        l.mtp_meta = caches.reserve("seq_meta_mtp", geom.n_seq * META_WORDS * 4, 256)?;
         l.total = caches.total();
         Ok(l)
     }
@@ -291,11 +308,62 @@ impl CacheLayout {
         self.row(self.snap_conv.get(seq).map(|v| &v[..]).unwrap_or(&[]), slot, "snapshot conv")
     }
 
+    /// The GDN state / conv region of one execution **inside** one snapshot slot. A verify program
+    /// writes a snapshot at every token boundary it might accept, so it needs the same per-execution
+    /// address it uses for the live state, expressed relative to the slot.
+    pub fn snapshot_state_at(&self, seq: usize, slot: usize, exec: usize) -> Result<usize> {
+        Ok(self.snapshot_state(seq, slot)? + self.gdn_index(exec)? * self.geom()?.state_bytes())
+    }
+
+    pub fn snapshot_conv_at(&self, seq: usize, slot: usize, exec: usize) -> Result<usize> {
+        Ok(self.snapshot_conv(seq, slot)? + self.gdn_index(exec)? * self.geom()?.conv_bytes())
+    }
+
+    /// An execution's position in the per-execution arrays - the offset a snapshot region uses for it
+    /// (`state`/`conv` are keyed by execution, never by physical block).
+    pub fn gdn_index(&self, exec: usize) -> Result<usize> {
+        Self::exec_index(&self.gdn_exec, exec, "GDN snapshot")
+    }
+
+    /// The distance between two snapshot slots' regions: the stride a mid-chunk snapshot writes at.
+    /// Measured from the reservation when there are two slots to measure; with a single slot the
+    /// reservation is still contiguous (`reserve` lays the slots out back to back), and no boundary
+    /// beyond slot 0 can be reached, because `snapshot_state` bounds-checks the slot.
+    pub fn snapshot_state_stride(&self, seq: usize) -> Result<usize> {
+        match self.snap_state.get(seq).filter(|v| v.len() >= 2) {
+            Some(s) => Ok(s[1] - s[0]),
+            None => self.geom().map(|g| g.state_bytes()),
+        }
+    }
+
+    pub fn snapshot_conv_stride(&self, seq: usize) -> Result<usize> {
+        match self.snap_conv.get(seq).filter(|v| v.len() >= 2) {
+            Some(s) => Ok(s[1] - s[0]),
+            None => self.geom().map(|g| g.conv_bytes()),
+        }
+    }
+
     pub fn pos_row(&self, seq: usize) -> Result<usize> {
         if seq >= self.geom()?.n_seq {
             return Err(Error::msg(format!("sequence {seq} is outside a {} sequence layout", self.geom()?.n_seq)));
         }
         Ok(self.pos_table + seq * self.pos_table_stride * 4)
+    }
+
+    pub fn mtp_meta_row(&self, seq: usize) -> Result<usize> {
+        if seq >= self.geom()?.n_seq {
+            return Err(Error::msg(format!("sequence {seq} is outside a {} sequence layout", self.geom()?.n_seq)));
+        }
+        Ok(self.mtp_meta + seq * self.meta_stride * 4)
+    }
+
+    /// The live GDN stride for one sequence (see `snapshot_state_stride`).
+    /// The stride between one sequence's GDN regions across executions in the **live** slab: the
+    /// regions are reserved `[state, conv]` per execution per sequence, uniformly, which is what lets
+    /// one `sn_gdn_copy_f32` launch restore all 42 of them. `Engine::spec_programs` asserts the
+    /// uniformity against the reserved offsets rather than trusting it.
+    pub fn gdn_live_stride(&self) -> Result<usize> {
+        Ok(self.geom()?.state_bytes() + self.geom()?.conv_bytes())
     }
 
     pub fn meta_row(&self, seq: usize) -> Result<usize> {
@@ -397,6 +465,11 @@ pub struct Sessions {
     n_seq: usize,
     len: Vec<usize>,
     last_pos: Vec<i64>,
+    /// The draft program's KV lengths (Phase 9). A separate pair on purpose: the MTP block appends
+    /// one row per speculation cycle, not one per accepted token, so the two numbers differ by
+    /// construction and neither can be derived from the other.
+    mtp_len: Vec<usize>,
+    mtp_last_pos: Vec<i64>,
     snaps: Vec<Vec<Snapshot>>,
     /// Which snapshot slot the sequence is currently rolled back to, if any.
     active: Vec<Option<usize>>,
@@ -409,6 +482,8 @@ impl Sessions {
             n_seq,
             len: vec![0; n_seq],
             last_pos: vec![-1; n_seq],
+            mtp_len: vec![0; n_seq],
+            mtp_last_pos: vec![-1; n_seq],
             snaps: vec![Vec::new(); n_seq],
             active: vec![None; n_seq],
             n_snap,
@@ -420,6 +495,58 @@ impl Sessions {
     }
     pub fn len(&self, seq: usize) -> usize {
         self.len[seq]
+    }
+    pub fn mtp_len(&self, seq: usize) -> usize {
+        self.mtp_len[seq]
+    }
+    pub fn mtp_last_pos(&self, seq: usize) -> i64 {
+        self.mtp_last_pos[seq]
+    }
+
+    /// Append one row to the **draft** cache. Same append-only rule as the trunk's.
+    pub fn append_mtp(&mut self, seq: usize, pos: u32) -> Result<usize> {
+        if seq >= self.n_seq {
+            return Err(Error::msg(format!("sequence {seq} is outside {} sequences", self.n_seq)));
+        }
+        if pos as i64 <= self.mtp_last_pos[seq] {
+            return Err(Error::msg(format!(
+                "sequence {seq}: appending draft position {pos} after {} breaks append-only order",
+                self.mtp_last_pos[seq]
+            )));
+        }
+        self.mtp_len[seq] += 1;
+        self.mtp_last_pos[seq] = pos as i64;
+        Ok(self.mtp_len[seq] - 1)
+    }
+
+    /// Drop the draft rows a rejected speculation cycle wrote. A draft row is keyed by the position of
+    /// the token it was built from, so the rows for an accepted prefix stay valid and only the tail -
+    /// the drafts that were rejected - is released.
+    pub fn truncate_mtp(&mut self, seq: usize, n: usize) -> Result<()> {
+        if n > self.mtp_len[seq] {
+            return Err(Error::msg(format!(
+                "sequence {seq}: cannot drop {n} draft rows from a cache of {}",
+                self.mtp_len[seq]
+            )));
+        }
+        self.mtp_len[seq] -= n;
+        self.mtp_last_pos[seq] -= n as i64;
+        Ok(())
+    }
+
+    /// Register a snapshot the **device** took, at a slot and a cache length the engine knows about.
+    /// Phase 9's snapshots happen inside the verify program (a chunk has to publish a state at every
+    /// boundary it might accept), so `snapshot()` - which copies on the host's behalf - is not the only
+    /// way a slot becomes meaningful. `restore` still validates against these.
+    pub fn note_snapshot(&mut self, seq: usize, slot: usize, len: usize, last_pos: i64) -> Result<Snapshot> {
+        if slot >= self.n_snap {
+            return Err(Error::msg(format!("sequence {seq}: snapshot slot {slot} is outside {} slots", self.n_snap)));
+        }
+        let s = &mut self.snaps[seq];
+        s.retain(|x| x.slot != slot);
+        let sn = Snapshot { slot, len, last_pos: last_pos as u32 };
+        s.push(sn);
+        Ok(sn)
     }
     pub fn is_empty(&self) -> bool {
         self.len.iter().all(|&n| n == 0)
@@ -445,6 +572,8 @@ impl Sessions {
         }
         self.len[seq] = 0;
         self.last_pos[seq] = -1;
+        self.mtp_len[seq] = 0;
+        self.mtp_last_pos[seq] = -1;
         self.snaps[seq].clear();
         self.active[seq] = None;
         Ok(())
@@ -565,6 +694,19 @@ impl Sessions {
         out
     }
 
+    /// The meta rows for the **draft** program: the same four-word shape, read by the draft program's
+    /// kernels from `CacheLayout::mtp_meta_row`.
+    pub fn mtp_meta_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.n_seq * META_WORDS * 4);
+        for s in 0..self.n_seq {
+            let words = [self.mtp_len[s] as i32, 0, self.mtp_last_pos[s] as i32, 0];
+            for w in words {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        out
+    }
+
     pub fn report(&self) -> String {
         let mut s = String::new();
         for seq in 0..self.n_seq {
@@ -597,6 +739,9 @@ mod tests {
             kv_values: 1024,
             state_values: 32 * 128 * 128,
             conv_values: 3 * 8192,
+            // The Phase 9 field: a fixture with no MTP block must lay out exactly what it laid out
+            // before the field existed, which is what this helper is for.
+            mtp_kv: false,
         }
     }
 

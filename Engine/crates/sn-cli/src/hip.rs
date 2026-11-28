@@ -79,11 +79,13 @@ pub fn cmd_bench(positional: &[String], opt_val: impl Fn(&str) -> Option<String>
     match positional.get(1).map(|s| s.as_str()) {
         Some("fusion") => return crate::gpu::cmd_fusion(&opt_val),
         Some("gemm") => return crate::gpu::cmd_gemm(&opt_val, true),
+        Some("pp") | Some("tg") => return crate::run::cmd_bench_pp(positional, &|n| opt_val(n)),
         Some("graph") => {}
         _ => {
             return Ok("sn bench graph  [--ops N] [--reps N] [--steps-per-op K] [--kernels PATH]
                       sn bench fusion [--reps N] [--sweeps N] [--model M]
                       sn bench gemm   [--model M] [--reps N] [--trials N] [--read-mb N] [--gemm-t 8,64,512]
+                      sn bench pp     [--model M] (--golden id | --ids file) [--len N] [--chunks a,b,c] [--tg N]
 ".into())
         }
     }

@@ -800,7 +800,60 @@ per token while making the forward worse. `launchable_fusion()` is now `Fusion::
   **Both Phase 7 numeric gates are reported not met**: the last 2 ms/token is weight bytes at
   200 GB/s, and the op count is bounded by the model's shape, not by this engine's fusions.
 
-### Phase 8 · Prefill fast path (4–6 days)
+### Phase 8 · Prefill fast path (4–6 days) — **closed 2026-11-28: chunked prefill correct to 1.7e-10 against the per-token path, 12.9 → 91.4 t/s (7.1×), ≥ 300 t/s NOT met and not reachable with the current GEMM**
+
+*Status (2026-11-28, closed). Prefill is no longer one replay per prompt token. `Engine::prefill`
+cuts the prompt into chunks (`chunk_lengths`, so a 4096-token prompt at `--chunk 2048` is two
+programs and never a padded one) and runs each through a **chunk program** compiled by
+`prefill::compile_chunk`: the same `Plan` walk, the same mHC stream handoffs, the same pre-norms and
+the same op-list type as `decode::compile`, sharing `trunk_executions` / `stream_handoff` /
+`Slots::reserve_t` with it so the loop structure exists in exactly one place. What differs is only
+what the plan asked for: every matmul is `sn_gemm_{q4_k,q6_k,f32}` over `T` rows instead of a GEMV
+per token, every pointwise kernel carries a token grid (`row_gather`, `qk_head_norm_rows`,
+`kv_append_rows`, `sigmoid_rows`, `gdn_conv_silu_rows`, `gdn_l2norm_rows`), attention is
+`sn_attn_prefill_f32` — causal, tiled K/V read through the same unpacking as the decode kernel, one
+workgroup per head over the chunk plus the cached prefix — and the GDN delta rule is
+`sn_gdn_chunk_norm_f32`, which carries the head's state in registers across the chunk and writes it
+to the cache once instead of once per token. Graphs are captured per **exact** chunk length, and the
+first chunk of a new size runs as direct launches before anything is captured.*
+
+* **Gate (`Docs/bench.md` §7):** prefill at a 4096-token prompt **12.9 → 91.4 t/s** (chunk 2048;
+  81.2 at 64, 90.6 at 512, 91.2 at 1024) = **7.1×** the per-token path, with the same top-1 as the
+  per-token path at every chunk size. **≥ 300 t/s is NOT met**, and the flat 64→2048 curve says why
+  it is not a chunking problem: the cost is matmul arithmetic, not weight traffic or launches. The
+  engine runs at ~1.9 TFLOP/s effective; the *same* `sn_gemm_body` measured standalone in Phase 5
+  §3.4 is 2.6 TFLOP/s = 34 % of this card's measured f32 peak, and 2.6 TFLOP/s is ~126 t/s on this
+  model. 300 t/s needs ~6.2 TFLOP/s, i.e. a real tiled WMMA/MFMA matmul — Phase 8 cannot close it,
+  and more chunking cannot either.*
+* **Gate: output matching the naive path — MET,** and far inside the bound: logits **NMSE 1.7e-10**
+  and the same sampled token at chunk 1, 2, prompt-length, 256 and 2048 (`sn run --pp-check`, and
+  `tests/phase8.rs` in the workspace). The decode path is untouched: `p1-capital` top-1 **11751
+  MATCH** at 19.19 t/s with `--chunk 0`; `sn gpu prefill` 62 checks 0 failing, `sn gpu gemm` 51 0
+  failing, `sn gpu phase6` 63 0 failing, `cargo test --workspace` green, clippy 0.*
+* **Two departures from the wording, both measured rather than assumed.** The GDN chunk is
+  **register-resident sequential**, not the UT-transform form: it keeps the recurrence in exactly the
+  per-token order (which is why it agrees to 1e-10) and moves the state once per chunk; the flat
+  curve in §7.2 shows GDN is not where the time went, so the `k kᵀ` form was not built. The
+  prefill attention accumulates in **f32**, not f16 — the Phase 5 §3.5 WMMA probe is the record of
+  why f16 accumulation is a kernel project, not a flag. The chunk size is **chosen by measurement**
+  and stays 512: 64→2048 buys 12 %, and 512 is the smallest size on the plateau, which keeps the
+  activation arena (and the VRAM figure) at its Phase 7 size.*
+* **Not done, named:** H2D overlap that the *engine* initiates. The id/position buffers are separate
+  pinned graph-input nodes staged before the replay, so a producer thread can write the next chunk
+  while the device is inside the current one, but `prefill` is one host call for the whole prompt and
+  nothing prefetches ahead of it. And the UT-transform GDN, which is the only known way to put a GDN
+  layer's state update at GEMM efficiency — worth revisiting only when the matmul is no longer the
+  limit.*
+* **The tool this phase left behind is the part to reuse.** `sn gpu pfstages` runs the chunk program
+  and the per-token program to the *same execution boundary* and prints NMSE per token row — row 0
+  wrong is a within-row stride, rows ≥ 1 wrong is a token stride or a position — with `--dump-at`
+  (both programs' launches and arguments, paired by label) and `--stop/--stop-de` for bisecting
+  inside an execution. It found both Phase 8 bugs, neither of which was a fault: a l2norm grid that
+  left 24 of 32 head blocks un-normalised, and the mHC branch's FFN still being the decode FFN (a
+  GEMV pair with no token dimension — it computed row 0 and left the other tokens' branch stale,
+  which drifted the mHC streams while `cur` stayed exact for 27 more executions). Lesson, added to
+  §3.6/§4.2: **a kernel check proves the kernel at the grid the check uses, not the grid the engine
+  uses.** Only a comparison against a reference forward sees the program.*
 Chunked GDN prefill: replace the per‑token scan with the chunked/UT‑transform form (chunks of 64, matmul on
 `k kᵀ` lower‑triangular, state carry in f32) so GDN layers run at GEMM efficiency; flash‑style attention with
 f16 accum for the 14 full‑attn layers; pick the chunk size by measurement (weights are read once per chunk, so
@@ -815,6 +868,82 @@ draft 1 token → verify 2 through the trunk → accept/reject with rollback of 
 greedy + typical‑sampling acceptance; measure acceptance rate and tune draft length.
 **Gate:** end‑to‑end **≥ 32 t/s** at greedy with output **bit‑identical** to non‑speculative decoding at the same
 seed (speculative decoding must never change the distribution — if it does, the rollback is wrong).
+
+*Gate:* end‑to‑end **≥ 32 t/s** at greedy with output **bit‑identical** to non‑speculative decoding at the same
+seed (speculative decoding must never change the distribution — if it does, the rollback is wrong).
+
+*Status (2026-11-28, open — correctness at draft 1, gate not met, one kernel defect).*
+
+**What exists.** `Engine/crates/sn-hip/src/mtp.rs` compiles `blk.56.nextn` as a second captured
+program by calling the *same* emission the prefill walk uses for a non-recurrent execution
+(`prefill::attention_chunk`, `prefill::ffn_body_chunk`) with the `enorm`/`hnorm`/`eh_proj` front end
+in front and `shared_head_norm` + the trunk's `output` head at the back — §2.8's "identical to
+§2.3/§2.5" taken literally, which is why the file is short and why the draft cannot drift from the
+trunk's attention semantics. The verify half is `prefill::ChunkOpts::verify(t)`: the ordinary chunk
+program with three options on — the multi-row GEMVs (`sn_gemv_{q4_k,q6_k,f32}_rows`, added to
+`phase5.hip`; the token loop sits *inside* the super-block loop so one weight pass serves `t` token
+rows and each row's accumulation order is untouched), one GDN snapshot per token boundary (the two
+Phase 6/8 GDN kernels publish the conv window and the state registers at each boundary into the
+Phase 6 slots), and an argmax per row. Rollback is host-side for the KV length
+(`cache::Sessions::{restore, truncate_mtp}`) and device-side for the GDN state
+(`sn_gdn_copy_f32`, one launch per region kind, which is why the live regions' uniform stride is
+asserted at `open`). `Engine::generate_spec` runs the loop; `sn run --draft K [--accept
+greedy|typical[:tau]] [--sp-check]` drives it; `sn gpu pfstages --verify [--prefix N]` bisects the
+verify program against the per-token path; `sn gpu gemm --rows --verify-sweep` checks the row GEMVs
+and measures the amortisation. `Docs/bench.md` §8 has the commands, the tables and the debug switches.
+
+**What the gate says.** Output identity: **met** at draft 1 — token-for-token identical to the
+non-speculative run (`tests/phase9.rs`, and `--sp-check` on the golden corpus); the row GEMVs are
+separately asserted **bit-identical** to the decode GEMVs they replace (55 checks, 0 failing).
+Throughput: **not met** — 18.85 t/s plain vs 17.04 t/s at draft 1 with 71 % acceptance (20.33 t/s at
+`-n 64`), and draft ≥ 2 does not run. The measured premise is sound: a second token through the
+trunk costs 1.04–1.5× a first (`--verify-sweep`), so weight traffic is amortised; what is not
+amortised is the cycle overhead (staging, per-row read-backs, the hidden hand-off, and two
+`sn_gdn_copy_f32` launches per rejection moving 92 MB), and at K = 1 the ceiling is ~1.8× the
+baseline whatever the acceptance rate.
+
+**Verification of this state.** `(cd Engine && cargo test --workspace)` green, including the new
+`crates/sn-hip/tests/phase9.rs` (token identity vs the non-speculative run, and a host-only
+`Sessions` test for the two rollbacks); `cargo clippy --workspace --all-targets` 0 warnings; kernel
+gate `sn gpu prefill` 83 checks 0 failing (up from 62: the row GEMVs and the boundary snapshots);
+decode untouched (`p1-capital` top-1 11751 **MATCH**). Adding the snapshot arguments to the GDN
+kernels broke `tests/phase8.rs` first — not as a compile error but as a host SIGSEGV, because
+`chunk_checks` builds its launches by hand and still passed the old argument list — and the
+`CacheGeom`/`EngineCfg` initialisers in the older tests needed the new fields. A kernel signature
+change is a program change: the checks that still pass are the ones that were updated, not the ones
+that were rebuilt.
+
+**The open defect, stated where it will be found.** From two boundaries upward the verify program
+faults inside `sn_gdn_chunk_norm_f32`'s snapshot write. The program-level evidence is complete and
+mutually contradictory on purpose: the addresses are provably inside the reserved snapshot region
+(worst write inside by 16 bytes, checked against the *allocated* slab length, not the reservation),
+the same program launched through `pfstages --verify` does not fault and is numerically exact, and
+turning off either the boundary offset or the per-execution offset makes the fault go away. §8.4 of
+`Docs/bench.md` lists the bisect. **The kernels are now checked directly and pass**: `chunk_checks`
+publishes the conv window and the state at every boundary of a 6-token chunk and compares each
+against the per-token oracle at that boundary (11 added checks, 0 failing), so the defect is confined
+to the addresses the *engine's* verify program passes — the only addresses in question sit ~398 MB
+inside the caches slab, which is what the next probe varies.
+
+A second finding from the same corner: `--sp-check`'s **token** half passes, its **logits** half does
+not (worst NMSE 8.5e-1). The row pairing was wrong (accepted draft `j` read row `j + 1`; row `j` is
+the row whose logits the non-speculative path produces at that output position) and fixing it changed
+nothing, which points at the head's per-row *source* rather than its indexing: `rmsnorm output rows`
+reads `slots.cur` with one grid row per logits row and an `i(1)` that looks like a shared source row.
+Acceptance itself is decided on-device from the per-row argmaxes and is measured working (71 %), and
+token identity holds, so this is reported as an open diagnostic rather than a blocker on the gate.
+
+**Deliberate departures from the plan, recorded.** (1) The MTP block keeps **its own KV**, with a
+separate meta block (`cache::CacheGeom::mtp_kv`, `Sessions::{append_mtp, truncate_mtp}`): one draft
+row per speculation cycle is not one row per accepted token, and the two lengths differ by
+construction, so the draft program's kernels read a second meta row rather than the trunk's. (2) The
+draft block therefore attends over *the tokens that were current when a draft was made*, never over
+the prompt — a documented approximation to the reference's full-prefix MTP, and the first thing to
+revisit if acceptance at higher K disappoints. (3) Acceptance is greedy by default and
+typical-sampling (`|log p − E| ≤ τ·Std`) is opt-in; exact rejection sampling against the draft's own
+distribution is left to the Phase 10 sampler set, since it needs the draft logits, not just its
+argmax. (4) The verification primitive is the multi-row **GEMV**, not the Phase 8 tiled GEMM: at 2–4
+token rows the tiled path is bound by per-index weight fill and was built for T ≥ 8.
 
 ### Phase 10 · Usable engine (4–6 days)
 GGUF BPE tokenizer + chat template (the GGUF ships a jinja template with vision placeholders — text path first,

@@ -282,6 +282,19 @@ pub struct Slots {
     pub ffn_u: usize,
     pub ffn_act: usize,
     pub head: usize,
+    /// Phase 8: the device-side token ids and positions of a **chunk**. A decode step reads the
+    /// single `pos`/`token` slots; a prefill chunk reads row `t` of these, which is what lets one
+    /// captured program serve a prompt of any length at any positions. The rope kernel already
+    /// indexes `pos[t]`, so this is the same contract, one row wider.
+    pub ids: usize,
+    pub pos_rows: usize,
+    /// Phase 9 (MTP). `concat` holds `[enorm(tok_embd) ; hnorm(h_hidden)]` (§2.8) - the two norms
+    /// write straight into their half of it, so the concatenation is an addressing fact, not a copy.
+    pub concat: usize,
+    pub mtp_emb: usize,
+    /// The verify program's logits: one vocab row per position the draft chain touched. Kept apart
+    /// from `head` so the decode program's single-row head and its sampling node are untouched.
+    pub vlogits: usize,
 }
 
 /// f32 activations throughout Phase 4; the f16 kernel variants exist so Phase 7 can move them
@@ -291,41 +304,73 @@ fn f32s(n: usize) -> usize {
 }
 
 impl Slots {
+    /// The decode layout: one token's worth of every buffer (`t = 1`).
     pub fn reserve(act: &mut Arena, plan: &Plan, n_ctx: usize) -> Result<(Slots, usize)> {
+        Slots::reserve_t(act, plan, n_ctx, 1)
+    }
+
+    /// The same slots sized for a **chunk of `t` tokens**. One reservation function on purpose: the
+    /// decode and prefill programs are the same walk over the same buffers with a wider token
+    /// dimension, and two places that decide buffer sizes are two places that can disagree.
+    ///
+    /// Layout of every per-token buffer is token-major - element (feature `i`, token `t`) at
+    /// `t*ld + i` - which is what `phase5.hip`'s GEMM reads and writes and what the Phase 4
+    /// kernels' `token_stride` arguments already mean. Everything whose size does not depend on the
+    /// token count (the rope table, the single `pos`/`token` scalars, the output head) is unchanged.
+    pub fn reserve_t(act: &mut Arena, plan: &Plan, n_ctx: usize, t: usize) -> Result<(Slots, usize)> {
         let hp = &plan.hp;
         let dm = &hp.dims;
         let d = hp.n_embd;
         let np = hp.n_rot / 2;
+        let tk = t.max(1); // per-token multiplier; `t = 1` is the decode layout
         let s = Slots {
             d,
             pos: act.reserve_aligned("pos", 4)?,
             token: act.reserve_aligned("token_id", 4)?,
             cos: act.reserve_aligned("rope_cos", f32s(n_ctx.max(1) * np))?,
             sin: act.reserve_aligned("rope_sin", f32s(n_ctx.max(1) * np))?,
-            cur: act.reserve_aligned("cur", f32s(d))?,
-            a: act.reserve_aligned("stream_a", f32s(d))?,
-            b: act.reserve_aligned("stream_b", f32s(d))?,
-            route_in: act.reserve_aligned("route_in", f32s(d))?,
-            h: act.reserve_aligned("h", f32s(d))?,
-            branch: act.reserve_aligned("branch", f32s(d))?,
-            logits: act.reserve_aligned("route_logits", f32s(dm.n_route))?,
-            post: act.reserve_aligned("route_post", f32s(2))?,
-            mix: act.reserve_aligned("route_mix", f32s(4))?,
-            qg: act.reserve_aligned("attn_qg", f32s(dm.n_q * 2))?,
-            k: act.reserve_aligned("attn_k", f32s(dm.n_kv))?,
-            v: act.reserve_aligned("attn_v", f32s(dm.n_kv))?,
-            attn_out: act.reserve_aligned("attn_out", f32s(dm.n_q))?,
-            attn_gated: act.reserve_aligned("attn_gated", f32s(dm.n_q))?,
-            qkvz: act.reserve_aligned("gdn_qkvz", f32s(dm.qkv_width + d))?,
-            ba: act.reserve_aligned("gdn_beta_alpha", f32s(2 * dm.n_v_heads))?,
-            conv_out: act.reserve_aligned("gdn_conv", f32s(dm.qkv_width))?,
-            gdn_core: act.reserve_aligned("gdn_core", f32s(dm.n_v_heads * dm.d_v))?,
-            ffn_g: act.reserve_aligned("ffn_gate", f32s(hp.n_ffn))?,
-            ffn_u: act.reserve_aligned("ffn_up", f32s(hp.n_ffn))?,
-            ffn_act: act.reserve_aligned("ffn_act", f32s(hp.n_ffn))?,
+            cur: act.reserve_aligned("cur", f32s(d * tk))?,
+            a: act.reserve_aligned("stream_a", f32s(d * tk))?,
+            b: act.reserve_aligned("stream_b", f32s(d * tk))?,
+            route_in: act.reserve_aligned("route_in", f32s(d * tk))?,
+            h: act.reserve_aligned("h", f32s(d * tk))?,
+            branch: act.reserve_aligned("branch", f32s(d * tk))?,
+            logits: act.reserve_aligned("route_logits", f32s(dm.n_route * tk))?,
+            post: act.reserve_aligned("route_post", f32s(2 * tk))?,
+            mix: act.reserve_aligned("route_mix", f32s(4 * tk))?,
+            qg: act.reserve_aligned("attn_qg", f32s(dm.n_q * 2 * tk))?,
+            k: act.reserve_aligned("attn_k", f32s(dm.n_kv * tk))?,
+            v: act.reserve_aligned("attn_v", f32s(dm.n_kv * tk))?,
+            attn_out: act.reserve_aligned("attn_out", f32s(dm.n_q * tk))?,
+            attn_gated: act.reserve_aligned("attn_gated", f32s(dm.n_q * tk))?,
+            qkvz: act.reserve_aligned("gdn_qkvz", f32s((dm.qkv_width + d) * tk))?,
+            ba: act.reserve_aligned("gdn_beta_alpha", f32s(2 * dm.n_v_heads * tk))?,
+            conv_out: act.reserve_aligned("gdn_conv", f32s(dm.qkv_width * tk))?,
+            gdn_core: act.reserve_aligned("gdn_core", f32s(dm.n_v_heads * dm.d_v * tk))?,
+            ffn_g: act.reserve_aligned("ffn_gate", f32s(hp.n_ffn * tk))?,
+            ffn_u: act.reserve_aligned("ffn_up", f32s(hp.n_ffn * tk))?,
+            ffn_act: act.reserve_aligned("ffn_act", f32s(hp.n_ffn * tk))?,
             head: act.reserve_aligned("logits", f32s(hp.vocab))?,
+            ids: act.reserve_aligned("chunk_ids", 4 * tk)?,
+            pos_rows: act.reserve_aligned("chunk_pos", 4 * tk)?,
+            // Filled in by `reserve_spec`, only for an engine that was asked to speculate.
+            concat: 0,
+            mtp_emb: 0,
+            vlogits: 0,
         };
         Ok((s, act.total()))
+    }
+
+    /// The Phase 9 buffers, reserved on top of a decode/prefill layout: the MTP block's front end
+    /// and a logits row per verified position. Returns the new arena total so the caller can size the
+    /// slab with it. An engine that never speculates never calls this, and its arena is exactly the
+    /// Phase 7/8 one.
+    pub fn reserve_spec(&mut self, act: &mut Arena, plan: &Plan, rows: usize) -> Result<usize> {
+        let d = plan.hp.n_embd;
+        self.concat = act.reserve_aligned("mtp_concat", f32s(2 * d))?;
+        self.mtp_emb = act.reserve_aligned("mtp_embd", f32s(d))?;
+        self.vlogits = act.reserve_aligned("verify_logits", f32s(plan.hp.vocab * rows.max(1)))?;
+        Ok(act.total())
     }
 }
 
@@ -347,10 +392,14 @@ pub struct CacheArgs<'a> {
     pub layout: &'a CacheLayout,
     pub seq: usize,
     pub kind: KvKind,
+    /// Resolve the *draft* program's lengths (`CacheLayout::mtp_meta_row`) instead of the trunk's.
+    /// Every cache address still comes from the same layout; only the length a kernel reads moves,
+    /// which is what keeps the draft block a normal attention execution with its own cache.
+    pub mtp: bool,
 }
 
 impl CacheArgs<'_> {
-    fn kind_code(&self) -> usize {
+    pub(crate) fn kind_code(&self) -> usize {
         match self.kind {
             KvKind::F16 => 0,
             KvKind::Q8_0 => 1,
@@ -368,6 +417,10 @@ pub const PIN_TOKEN: usize = 4;
 /// reads four bytes instead of copying back the vocabulary.
 pub const PIN_SAMPLE: usize = 128;
 pub const PIN_META: usize = 256;
+/// The draft program's meta rows (Phase 9). A second block rather than extra fields in the first:
+/// the draft program's kernels read `meta[0]` as *their* cache length, and for the MTP block that is
+/// a different number from the trunk's.
+pub const PIN_META_MTP: usize = 512;
 pub const PIN_BYTES: usize = 4096;
 
 /// Shared memory `sn_mhc_route_f32` needs: the wavefront partials, the 8 x workgroup reduction
@@ -387,6 +440,40 @@ fn i(v: usize) -> Arg {
 }
 fn u(v: usize) -> Arg {
     Arg::U64(v as u64)
+}
+
+/// The trunk in execution order, MTP excluded. Shared by the decode and prefill compilers so the
+/// two programs cannot disagree about which executions exist (`Plan` stays the only source of the
+/// loop/mHC structure, §8).
+pub fn trunk_executions(plan: &Plan) -> Vec<usize> {
+    (0..plan.n_exec()).filter(|&il| plan.exec(il).mtp == 0).collect()
+}
+
+/// The two §2.7 stream boundaries for trunk position `n`, derived from the plan rather than from
+/// `mhc.start`/`mhc.end`. Both compilers ask the same question, and getting it wrong is silent:
+/// without a seed the first route reads buffers nothing wrote, and without the exposure the exit
+/// blocks read a `cur` last written at execution 3 (Docs/bench.md §2.5, §4).
+pub struct StreamHandoff {
+    /// Seed `a = b = cur`: the first mHC execution of every pass through the loop.
+    pub seed: bool,
+    /// Expose `cur = 0.5*(a+b)` before that seed, because this is a *re*-seed at a loop boundary
+    /// and what it seeds from is what the previous pass exposed.
+    pub expose_before_seed: bool,
+    /// Expose at the end of this execution: the mHC -> non-mHC boundary (or the end of the trunk).
+    pub expose_after: bool,
+}
+
+pub fn stream_handoff(plan: &Plan, trunk: &[usize], n: usize) -> StreamHandoff {
+    let ex = plan.exec(trunk[n]);
+    let mhc = ex.mhc;
+    let prev_mhc = n > 0 && plan.exec(trunk[n - 1]).mhc;
+    let next_mhc = n + 1 < trunk.len() && plan.exec(trunk[n + 1]).mhc;
+    let starts = mhc && ex.physical == plan.hp.mhc_start;
+    StreamHandoff {
+        seed: starts,
+        expose_before_seed: starts && prev_mhc,
+        expose_after: mhc && !next_mhc,
+    }
 }
 
 /// Compile one decode step (`T = 1`) for `plan`.
@@ -448,6 +535,9 @@ fn compile_inner(
         mhc_iters: hp.mhc_iters,
         mhc_pre_scale: hp.mhc_pre_scale,
         mhc_fixed_identity: hp.mhc_fixed_identity,
+        t: 1,
+        rows_gemv: false,
+        gdn_snap: None,
     };
 
     // ---- input staging --------------------------------------------------------------
@@ -487,27 +577,26 @@ fn compile_inner(
     // The trunk in execution order with MTP excluded, so §2.7's two boundaries - the first mHC
     // execution, where the streams come into existence, and the last one, where the trunk reads
     // them back - come from the plan instead of being guessed from the mHC range.
-    let trunk: Vec<usize> = (0..plan.n_exec()).filter(|&il| plan.exec(il).mtp == 0).collect();
+    let trunk: Vec<usize> = trunk_executions(plan);
     for (n, &il) in trunk.iter().enumerate() {
         let ex = *plan.exec(il);
         let blk = ex.tensor_block;
         let t = |role: &str| format!("blk.{blk}.{role}");
         let mhc = ex.mhc;
-        let prev_mhc = n > 0 && plan.exec(trunk[n - 1]).mhc;
-        let next_mhc = n + 1 < trunk.len() && plan.exec(trunk[n + 1]).mhc;
+        let handoff = stream_handoff(plan, &trunk, n);
 
         // ---- route + pre-norm --------------------------------------------------------
         // Inside the mHC range the branch reads the route's `in`; outside it, `cur` (§2.2, §2.7).
         // Nothing outside the range has written `a`/`b`, so they are seeded here, from the hidden
         // state that reaches the first mHC execution - the same `a = b = cur` `forward.rs` does.
-        if mhc && ex.physical == hp.mhc_start {
+        if handoff.seed {
             // §2.7: the streams come into existence at the *first* execution of every loop pass,
             // not once per trunk. The reference re-seeds whenever `physical == mhc.start` (logical 4
             // and logical 28 here), and what it seeds from is the hidden state the previous
             // execution exposed, i.e. `0.5*(a+b)`. Skipping that is silent: the second pass simply
             // continues the first pass's streams, which is a plausible-looking forward whose logits
             // are 3e-2 off (measured 2026-11-27, `sn gpu stages`).
-            if prev_mhc {
+            if handoff.expose_before_seed {
                 b.expose_streams();
             }
             b.seed_streams(blk);
@@ -869,7 +958,7 @@ fn compile_inner(
         // execution 3, and would feed the output head the loop's streams instead of block 55's
         // output. If a trunk did end inside the range, `next_mhc` is false for its last execution
         // and this is exactly the exposure the head needs.
-        if mhc && !next_mhc {
+        if handoff.expose_after {
             b.expose_streams();
         }
         // The exclusive end of this execution's ops: `sn gpu stages` replays the program up to here
@@ -910,44 +999,76 @@ fn compile_inner(
 
 /// The emission state. A struct rather than closures so the borrow checker and the reader both
 /// stay happy: `push` is the only place an `OpSpec` is created.
-struct Builder<'a> {
-    ops: Vec<OpSpec>,
-    inputs: Vec<(String, u64, u64, usize)>,
-    exec_ends: Vec<(usize, usize)>,
-    cache: Option<&'a CacheArgs<'a>>,
-    bases: Bases,
-    slots: Slots,
-    fusion: Fusion,
-    weights: &'a dyn Fn(&str) -> Result<(u64, String)>,
-    n_ffn: usize,
-    n_route: usize,
-    rms_eps: f32,
-    mhc_iters: usize,
-    mhc_pre_scale: f32,
-    mhc_fixed_identity: bool,
+pub(crate) struct Builder<'a> {
+    pub(crate) ops: Vec<OpSpec>,
+    pub(crate) inputs: Vec<(String, u64, u64, usize)>,
+    pub(crate) exec_ends: Vec<(usize, usize)>,
+    pub(crate) cache: Option<&'a CacheArgs<'a>>,
+    pub(crate) bases: Bases,
+    pub(crate) slots: Slots,
+    pub(crate) fusion: Fusion,
+    pub(crate) weights: &'a dyn Fn(&str) -> Result<(u64, String)>,
+    pub(crate) n_ffn: usize,
+    pub(crate) n_route: usize,
+    pub(crate) rms_eps: f32,
+    pub(crate) mhc_iters: usize,
+    pub(crate) mhc_pre_scale: f32,
+    pub(crate) mhc_fixed_identity: bool,
+    /// Tokens per launch. `1` is a decode step; Phase 8's compiler builds with `t = T` so the
+    /// shared emissions (`route`, the norms, the stream kernels) carry the token grid and the
+    /// per-token strides, which are the same numbers at `t = 1`. That is the point of sharing them:
+    /// a decode program and a prefill program differ in which matmul they emit and how wide a
+    /// launch is, not in what they compute.
+    pub(crate) t: usize,
+    /// Phase 9: emit the multi-token-row GEMVs (`sn_gemv_*_rows`) instead of the tiled GEMM. A
+    /// verify step is 2-4 tokens, where the tiled kernel's 64-wide tiles are almost empty and its
+    /// one-value-per-index weight fill is the limit; the row-GEMV keeps the streaming shape that
+    /// made the Phase 7 GEMV reach 200+ GB/s and reads the weights **once for all T rows**.
+    pub(crate) rows_gemv: bool,
+    /// Phase 9: publish a GDN snapshot at every one of the first `n_bounds` token boundaries
+    /// (`n_bounds = T - 1` for a verify). This is what makes a rejected draft recoverable: the state
+    /// has to exist at each boundary the accept test might stop at, and no host-side copy can see a
+    /// boundary in the middle of a chunk.
+    pub(crate) gdn_snap: Option<GdnSnap>,
+}
+
+/// Where a mid-chunk GDN snapshot goes. `state`/`conv` are this execution's *first* boundary region
+/// (the compiler adds `exec_index * region_bytes`); `stride_*` is the distance between boundary
+/// slots, so boundary `b` lands in slot `b` - the region `cache::CacheLayout::snapshot_state`
+/// reserves, which is what a rollback copies back.
+#[derive(Clone, Copy, Debug)]
+pub struct GdnSnap {
+    pub n_bounds: usize,
+    pub state: u64,
+    pub conv: u64,
+    pub stride_state: usize,
+    pub stride_conv: usize,
+    /// Per-execution offset within a slot.
+    pub state_region: usize,
+    pub conv_region: usize,
 }
 
 impl<'a> Builder<'a> {
-    fn u_pin(&self, addr: u64) -> Arg {
+    pub(crate) fn u_pin(&self, addr: u64) -> Arg {
         Arg::Ptr(addr)
     }
-    fn a(&self, off: usize) -> Arg {
+    pub(crate) fn a(&self, off: usize) -> Arg {
         Arg::Ptr(self.bases.activations + off as u64)
     }
-    fn a_off(&self, off: usize) -> Arg {
+    pub(crate) fn a_off(&self, off: usize) -> Arg {
         Arg::Ptr(self.bases.activations + off as u64)
     }
-    fn w(&self, name: &str) -> Result<Arg> {
+    pub(crate) fn w(&self, name: &str) -> Result<Arg> {
         Ok(Arg::Ptr(self.bases.weights + (self.weights)(name)?.0))
     }
-    fn w_off(&self, off: u64) -> Arg {
+    pub(crate) fn w_off(&self, off: u64) -> Arg {
         Arg::Ptr(self.bases.weights + off)
     }
-    fn input_from(&mut self, label: &str, pin_off: usize, act_off: usize, len: usize) {
+    pub(crate) fn input_from(&mut self, label: &str, pin_off: usize, act_off: usize, len: usize) {
         self.input_to(label, pin_off, self.bases.activations + act_off as u64, len);
     }
 
-    fn input_to(&mut self, label: &str, pin_off: usize, dst: u64, len: usize) {
+    pub(crate) fn input_to(&mut self, label: &str, pin_off: usize, dst: u64, len: usize) {
         let host = if self.bases.pinned == 0 { 0 } else { self.bases.pinned + pin_off as u64 };
         self.inputs.push((label.to_string(), dst, host, len));
     }
@@ -955,20 +1076,56 @@ impl<'a> Builder<'a> {
     /// The device address a kernel should read the sequence length from, or a null pointer for a
     /// program that was only compiled for counting. Resolved before `push`, because the argument
     /// list is an argument of `push`.
-    fn len_arg(&self) -> Arg {
+    pub(crate) fn len_arg(&self) -> Arg {
         match self.kv_len_ptr() {
             Ok(p) => Arg::Ptr(p),
             Err(_) => Arg::U64(0),
         }
     }
 
-    fn ca_off(&self, off: u64) -> Arg {
+    pub(crate) fn ca_off(&self, off: u64) -> Arg {
         Arg::Ptr(self.bases.caches + off)
+    }
+
+    /// The snapshot arguments of the two GDN chunk kernels: where to publish the state/conv window as
+    /// of each token boundary, how many boundaries, and the stride between their slots. A program
+    /// with no snapshot passes a null pointer and zero, which is the Phase 8 shape unchanged.
+    pub(crate) fn gdn_snap_args(&self, exec: usize) -> (Arg, Arg, Arg) {
+        let g = match self.gdn_snap {
+            Some(g) => g,
+            None => return (Arg::U64(0), i(0), Arg::U64(0)),
+        };
+        let idx = match self.cache {
+            Some(c) => c.layout.gdn_index(exec).unwrap_or(0),
+            None => 0,
+        };
+        (
+            Arg::Ptr(self.bases.caches + g.state + (idx * g.state_region) as u64),
+            i(g.n_bounds),
+            Arg::U64(g.stride_state as u64),
+        )
+    }
+
+    /// As `gdn_snap_args`, for the conv window (its slot stride is a different region size).
+    pub(crate) fn gdn_snap_args_conv(&self, exec: usize) -> (Arg, Arg, Arg) {
+        let g = match self.gdn_snap {
+            Some(g) => g,
+            None => return (Arg::U64(0), i(0), Arg::U64(0)),
+        };
+        let idx = match self.cache {
+            Some(c) => c.layout.gdn_index(exec).unwrap_or(0),
+            None => 0,
+        };
+        (
+            Arg::Ptr(self.bases.caches + g.conv + (idx * g.conv_region) as u64),
+            i(g.n_bounds),
+            Arg::U64(g.stride_conv as u64),
+        )
     }
 
     /// The KV region for this execution, or `None` for a GDN execution (which has no KV cache) and
     /// for a program compiled without caches.
-    fn kv_opt(&self, exec: usize) -> Option<u64> {
+    pub(crate) fn kv_opt(&self, exec: usize) -> Option<u64> {
         let c = self.cache?;
         if !c.layout.kv_exec.contains(&exec) {
             return None;
@@ -977,7 +1134,7 @@ impl<'a> Builder<'a> {
     }
 
     /// The GDN state and conv regions for this execution, or `None` for an attention execution.
-    fn gdn_opt(&self, exec: usize) -> Option<(u64, u64)> {
+    pub(crate) fn gdn_opt(&self, exec: usize) -> Option<(u64, u64)> {
         let c = self.cache?;
         if !c.layout.gdn_exec.contains(&exec) {
             return None;
@@ -985,19 +1142,24 @@ impl<'a> Builder<'a> {
         Some((c.layout.state(exec, c.seq).ok()? as u64, c.layout.conv(exec, c.seq).ok()? as u64))
     }
 
-    fn kv_row_bytes(&self) -> usize {
+    pub(crate) fn kv_row_bytes(&self) -> usize {
         self.cache.map(|c| c.layout.kv_row_bytes().unwrap_or(0)).unwrap_or(0)
     }
 
-    fn kv_len_ptr(&self) -> Result<u64> {
+    pub(crate) fn kv_len_ptr(&self) -> Result<u64> {
         let c = match self.cache {
             Some(c) => c,
             None => return Err(Error::msg("this program was compiled without caches")),
         };
-        Ok(self.bases.caches + (c.layout.meta_row(c.seq)? + META_LEN * 4) as u64)
+        let row = if c.mtp {
+            c.layout.mtp_meta_row(c.seq)?
+        } else {
+            c.layout.meta_row(c.seq)?
+        };
+        Ok(self.bases.caches + (row + META_LEN * 4) as u64)
     }
     #[allow(clippy::too_many_arguments)]
-    fn push(&mut self, label: &str, class: &'static str, kernel: &str, pending: bool, grid: [u32; 3], block: u32, shared: u32, args: Vec<Arg>) {
+    pub(crate) fn push(&mut self, label: &str, class: &'static str, kernel: &str, pending: bool, grid: [u32; 3], block: u32, shared: u32, args: Vec<Arg>) {
         self.ops.push(OpSpec {
             label: label.to_string(),
             class,
@@ -1010,14 +1172,16 @@ impl<'a> Builder<'a> {
         });
     }
 
-    fn rmsnorm(&mut self, label: &str, x: usize, norm: &str, y: usize, blk: usize) -> Result<()> {
+    pub(crate) fn rmsnorm(&mut self, label: &str, x: usize, norm: &str, y: usize, blk: usize) -> Result<()> {
         let _ = blk;
         self.push(
             label,
             "norm",
             "sn_rmsnorm_f32",
             false,
-            [1, 1, 1],
+            // One row per token: the kernel's row index is `blockIdx.x` and the row stride is `cols`,
+            // which for a token-major activation matrix is the token stride. `t = 1` is a decode step.
+            [self.t.max(1) as u32, 1, 1],
             BLOCK,
             0,
             vec![self.a(x), self.w(norm)?, self.a(y), i(self.slots.d), Arg::F32(self.rms_eps), i(1)],
@@ -1034,7 +1198,7 @@ impl<'a> Builder<'a> {
     /// type stays pending, which is the honest answer for a checkpoint this engine has not been
     /// built for (§1.2: this file stores Q4_K, Q6_K and f32 only).
     #[allow(clippy::too_many_arguments)]
-    fn gemv(&mut self, label: &str, tensor: &str, x: usize, y: usize, k: usize, n: usize, fold_norm: Option<&str>, blk: usize) -> Result<()> {
+    pub(crate) fn gemv(&mut self, label: &str, tensor: &str, x: usize, y: usize, k: usize, n: usize, fold_norm: Option<&str>, blk: usize) -> Result<()> {
         let _ = blk;
         let (off, ty) = (self.weights)(tensor)?;
         let norm_w = match fold_norm {
@@ -1056,17 +1220,17 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn route(&mut self, which: &str, w: &str, bias: &str, blk: usize) {
+    pub(crate) fn route(&mut self, which: &str, w: &str, bias: &str, blk: usize) {
         debug_assert!(self.slots.d % 4 == 0, "sn_mhc_route_f32 reads float4");
         let _ = blk;
-        // The strides are the lengths themselves because a decode step is one token (T = 1); prefill
-        // (Phase 8) re-compiles with T > 1 and real token strides.
+        // The strides are the token strides of the buffers; at `t = 1` they are the widths, which is
+        // why the decode program and the chunk program pass the same numbers here (Phase 8).
         self.push(
             &format!("route {which} blk.{blk}"),
             "route",
             "sn_mhc_route_f32",
             false,
-            [1, 1, 1],
+            [self.t.max(1) as u32, 1, 1],
             BLOCK,
             0, // sn_mhc_route_f32's scratch is static shared - see `route_static_shared`
             vec![
@@ -1097,14 +1261,14 @@ impl<'a> Builder<'a> {
     /// Seed both streams from `cur` (`a = b = cur`, §2.7). One launch writes both: this is the only
     /// point in a decode step where the streams are created, and without it the first `mhc_route`
     /// reads buffers nothing wrote.
-    fn seed_streams(&mut self, blk: usize) {
+    pub(crate) fn seed_streams(&mut self, blk: usize) {
         let d = self.slots.d;
         self.push(
             &format!("seed streams blk.{blk}"),
             "merge",
             "sn_mhc_seed_f32",
             false,
-            grid1d(d),
+            [grid1d(d)[0], self.t.max(1) as u32, 1],
             BLOCK,
             0,
             // (a, b, cur, d, sa, sb, scur): the strides are the widths themselves at T = 1.
@@ -1113,28 +1277,28 @@ impl<'a> Builder<'a> {
     }
 
     /// `cur = 0.5*(a+b)`, emitted at the mHC -> non-mHC boundary (see the call site).
-    fn expose_streams(&mut self) {
+    pub(crate) fn expose_streams(&mut self) {
         let d = self.slots.d;
         self.push(
             "mhc expose 0.5*(a+b)",
             "merge",
             "sn_mhc_expose_f32",
             false,
-            grid1d(d),
+            [grid1d(d)[0], self.t.max(1) as u32, 1],
             BLOCK,
             0,
             vec![self.a(self.slots.a), self.a(self.slots.b), self.a(self.slots.cur), i(d), u(d), u(d), u(d)],
         );
     }
 
-    fn merge(&mut self, which: &str, blk: usize) {
+    pub(crate) fn merge(&mut self, which: &str, blk: usize) {
         let fused = self.fusion.route_with_merge;
         self.push(
             &format!("merge {which} blk.{blk}"),
             "merge",
             if fused { "sn_mhc_merge_route_f32" } else { "sn_mhc_merge_f32" },
             fused,
-            [grid1d(self.slots.d)[0], 1, 1],
+            [grid1d(self.slots.d)[0], self.t.max(1) as u32, 1],
             BLOCK,
             0, // as above: the fused route's scratch is static shared
             vec![
@@ -1154,7 +1318,7 @@ impl<'a> Builder<'a> {
     }
 
     /// The FFN half inside the mHC range: route, folded/unfolded norm, gate/up, SiLU-mul, down.
-    fn ffn(&mut self, blk: usize) -> Result<()> {
+    pub(crate) fn ffn(&mut self, blk: usize) -> Result<()> {
         let x = if self.fusion.route_with_merge {
             self.slots.route_in
         } else {
@@ -1177,7 +1341,7 @@ impl<'a> Builder<'a> {
     }
 
     /// gate/up, the SwiGLU intermediate, and down. `h` is the slot holding the normalised input.
-    fn ffn_body(&mut self, blk: usize, h: usize) -> Result<()> {
+    pub(crate) fn ffn_body(&mut self, blk: usize, h: usize) -> Result<()> {
         let d = self.slots.d;
         let ffn = self.n_ffn;
         if self.fusion.multi_gemv {

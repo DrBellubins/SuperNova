@@ -165,8 +165,8 @@ fn two_sequences_with_divergent_prefixes_agree_with_running_apart() {
         let on = g.tensor("output_norm.weight").unwrap();
         assert_ne!(sub.weights_addr(on.offset).unwrap() - base, on.offset, "every tensor after the first Q6_K one has moved");
     }
-    let a_both = both.generate(0, &a, n_new, |_, _, _| {}).unwrap();
-    let b_both = both.generate(1, &b, n_new, |_, _, _| {}).unwrap();
+    let a_both = both.generate(0, &a, n_new, 0, |_, _, _| {}).unwrap();
+    let b_both = both.generate(1, &b, n_new, 0, |_, _, _| {}).unwrap();
     assert_eq!(both.sessions().len(0), a.len() + n_new);
     assert_eq!(both.sessions().len(1), b.len() + n_new);
     assert_ne!(a_both, b_both, "two different prompts must not converge to one continuation (that is what a shared cache region looks like)");
@@ -178,8 +178,8 @@ fn two_sequences_with_divergent_prefixes_agree_with_running_apart() {
 
     // ---- the same engine, cleared, with the order swapped -------------------------------
     both.reset(1).unwrap();
-    let b_swapped = both.generate(1, &b, n_new, |_, _, _| {}).unwrap();
-    let a_swapped = both.generate(0, &a, n_new, |_, _, _| {}).unwrap();
+    let b_swapped = both.generate(1, &b, n_new, 0, |_, _, _| {}).unwrap();
+    let a_swapped = both.generate(0, &a, n_new, 0, |_, _, _| {}).unwrap();
     assert_eq!(b_swapped, b_both, "sequence 1 after a reset must reproduce itself (a GDN state that survived reset(1) would not)");
     assert_eq!(a_swapped, a_both, "sequence 0 likewise");
     drop(both);
@@ -193,9 +193,9 @@ fn two_sequences_with_divergent_prefixes_agree_with_running_apart() {
             return;
         }
     };
-    let a_solo = solo.generate(0, &a, n_new, |_, _, _| {}).unwrap();
+    let a_solo = solo.generate(0, &a, n_new, 0, |_, _, _| {}).unwrap();
     solo.reset(0).unwrap();
-    let b_solo = solo.generate(0, &b, n_new, |_, _, _| {}).unwrap();
+    let b_solo = solo.generate(0, &b, n_new, 0, |_, _, _| {}).unwrap();
     assert_eq!(a_solo, a_both, "n_seq=2 must give the same continuation as n_seq=1 (prompt A)");
     assert_eq!(b_solo, b_both, "n_seq=2 must give the same continuation as n_seq=1 (prompt B)");
 }

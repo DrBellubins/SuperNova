@@ -25,8 +25,10 @@ pub mod driver;
 pub mod gemm;
 pub mod hip;
 pub mod kernels;
+pub mod mtp;
 pub mod ops;
 pub mod phase6;
+pub mod prefill;
 pub mod program;
 
 use std::ffi::c_void;
@@ -138,6 +140,31 @@ impl Slab {
 
     /// Device-to-host. The Phase 6 forward needs it (read the logits, read the sampled token);
     /// until now every read-back lived privately inside the check harness.
+    /// Device-to-device copy inside this slab. Two Phase 9 moves need it and neither is in a token
+    /// loop: the GDN rollback (which is a captured kernel, not this) and handing the MTP block one row
+    /// of `cur` as its `h_hidden` — 16 KB, addressed by a row index only the host knows after the
+    /// accept test. A single `hipMemcpyAsync` per cycle; the alternative would be a per-row gather
+    /// kernel for one value.
+    pub fn copy_dev(&self, api: &HipApi, stream: *mut c_void, dst_offset: usize, src_offset: usize, len: usize) -> Result<()> {
+        if dst_offset + len > self.len || src_offset + len > self.len {
+            return Err(Error::msg(format!(
+                "{}: copying {len} bytes from {src_offset} to {dst_offset} overruns a {} byte slab",
+                self.what, self.len
+            )));
+        }
+        check(
+            &format!("hipMemcpyAsync({} d2d)", self.what),
+            api.hipMemcpyAsync.unwrap()(
+                (self.addr() + dst_offset as u64) as *mut c_void,
+                (self.addr() + src_offset as u64) as *const c_void,
+                len,
+                hip::MEMCPY_DEVICE_TO_DEVICE,
+                stream,
+            ),
+            api,
+        )
+    }
+
     pub fn read(&self, api: &HipApi, offset: usize, len: usize) -> Result<Vec<u8>> {
         if offset + len > self.len {
             return Err(Error::msg(format!(
