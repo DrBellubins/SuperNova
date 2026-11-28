@@ -446,20 +446,29 @@ Engine/                       # the cargo workspace (`cargo` runs here, or via `
   Cargo.toml                  # workspace: members = crates/{sn-core,sn-hip,sn-cli}
   crates/sn-core/             # no unsafe, no HIP: gguf reader, hparams, execution plan, tensor map,
                               # quant decode (scalar) + the Q6_K device repack, reference forward (f32),
-                              # stage dumps, scalar oracles per kernel, `paths` (resource lookup)
+                              # stage dumps, scalar oracles per kernel, `paths` (resource lookup);
+                              # Phase 10 adds `vocab`+`bpe` (the GGUF tokenizer/detokenizer), `chat`
+                              # (template renderer + reply parser), `grammar` (GBNF subset), `json`
   crates/sn-hip/              # #![deny(unsafe_op_in_unsafe_fn)] device enum, slabs/arena, kernel
                               # registry, static decode program builder, HIP graph capture, caches,
                               # the decode fast path, greedy sampling in the program, the engine
                               # driver (`Engine`/`EngineCfg`); kernels/ = the .hip sources
-  crates/sn-cli/              # `sn run|dump|ref|info|hip|gpu|bench`
+  crates/sn-serve/            # Phase 10: HTTP/1.1 (over `sn-core::sys`) + the OpenAI surface. No model
+                              # logic: it calls `sn-core::{vocab,chat,grammar}` and `sn-hip::driver`
+  crates/sn-cli/              # `sn run|dump|ref|info|hip|gpu|bench` + Phase 10 `serve|tokenize|detokenize|chat`
   target/hip/                 # build output: the fat binaries + .meta sidecars (gitignored)
 Tools/                        # build-kernels.sh, plan-check.py, roofline.py, golden-check.py,
-                              # kernel-check.py, dequant_ref.py, pyref.py, tok/detok/sn-oracle (C)
-Docs/                         # design-plan.md, bench.md, numerics.md, baseline.md, golden/ (frozen corpus)
+                              # kernel-check.py, dequant_ref.py, pyref.py, tok/detok/sn-oracle (C);
+                              # Phase 10 adds openai-check.py (the SDK matrix) and chat-ref.c (template oracle)
+Docs/                         # design-plan.md, bench.md, numerics.md, baseline.md, serving.md, golden/ (frozen corpus)
 ```
 
 There is no `sn-engine` crate: the model load / plan compile / prefill / decode wiring sits in
-`sn-hip::driver`, and the caches in `sn-hip::cache`. Splitting them out is a Phase 10 refactor.
+`sn-hip::driver`, and the caches in `sn-hip::cache`. Splitting them out is a Phase 10 refactor, as is
+`sn-serve`. The dependency rule holds through Phase 10: the HTTP/1.1 transport and the JSON parser/writer
+are hand-written (≈ 1 k lines between them, both testable without a GPU), and no crate is added — if that
+estimate turns out to be wrong, adding one small server crate is an operator decision, not an implementation
+detail to settle mid-phase.
 
 `cargo` only, no `cc`/`bindgen` for HIP (the `.hip` sources are compiled offline by
 `Tools/build-kernels.sh` and loaded with `hipModuleLoad`; `libhipblas` is linked only if we ever
@@ -949,14 +958,238 @@ distribution is left to the Phase 10 sampler set, since it needs the draft logit
 argmax. (4) The verification primitive is the multi-row **GEMV**, not the Phase 8 tiled GEMM: at 2–4
 token rows the tiled path is bound by per-index weight fill and was built for T ≥ 8.
 
-### Phase 10 · Usable engine (4–6 days)
-GGUF BPE tokenizer + chat template (the GGUF ships a jinja template with vision placeholders — text path first,
-`<|image_pad|>` rejected cleanly), sampler set (temp/top‑k/top‑p/min‑p, repetition), OpenAI‑ish HTTP endpoint,
-state save/load (`/state` for GDN + KV so 32 k prompts reload without re‑prefill), graceful VRAM failure from the
-Phase 1 budget check, docs: `Docs/architecture.md` (self‑contained, from §1‑§3), `Docs/why-its-fast.md` (from §4‑§6),
-CI on `gfx1102` running the golden corpus + `sn bench` regression thresholds.
-**Gate:** cold start → first token < 60 s; 32 k prompt reload from state < 5 s; every acceptance number from
-Phases 7‑9 reproduced in CI.
+### Phase 10 · Text, chat, and the OpenAI‑compatible surface (8–12 days)
+
+The contract is `llama-server`'s, not a re‑interpretation of it. The reference of record is
+`llama.cpp-opensensenova/tools/server/README.md` ("API Endpoints" + "OpenAI‑compatible API Endpoints") and,
+for free, `tools/server/tests/unit/*.py` — the fork's own behaviour tests. The two clients this phase is
+built to satisfy, in that order:
+
+1. the `openai` Python/JS SDK pointed at `base_url = http://host:port/v1` — which is what "OpenAI
+   compatible" means to almost every tool (Open WebUI, aider, LangChain, Continue, eval harnesses);
+2. **pi's llama.cpp provider** (`LLAMA_BASE_URL=http://127.0.0.1:8080`, `pi/docs/llama-cpp.md`) — the real
+   acceptance test, and the stricter of the two: it wants a model list, `/tokenize`, and a chat model it
+   can use as a classifier through next‑token probabilities.
+
+Nothing from llama‑server's web UI, `/slots`, `/lora-adapters`, MCP, `/v1/realtime`, `/v1/audio/speech`,
+the Anthropic surface or multi‑model routing is in scope: SuperNova serves one loaded GGUF. Compatibility
+has three equal halves and the engine has none of them today — **the same tokens** (no tokenizer, no
+detokenizer; `Tools/tok`, `Tools/detok`, `Tools/ask.sh` are libllama shims), **the same rendered prompt**
+(no chat template), **the same JSON** (no HTTP, no JSON parser — `sn` only writes JSON by hand). The
+sub‑phases gate in order; 10.3 without 10.1 is meaningless.
+
+**10.1 · Text — the GGUF tokenizer and detokenizer as tested code (1.5–2 days).**
+Everything needed is in the file, and it is *not* stock GPT‑2 BPE:
+
+* `tokenizer.ggml.model = gpt2` with 247 587 merges over a 248 320 vocab — the standard BPE‑rank loop;
+* `tokenizer.ggml.pre = "qwen35"`: the pre‑tokeniser is the Qwen3.5 regex, the same one the fork selects
+  from that string (`llama‑vocab.cpp` → `LLAMA_VOCAB_PRE_TYPE_QWEN35`; the pattern is commented verbatim
+  above `unicode_regex_split_custom_qwen35` at `src/unicode.cpp:776`). Substituting the GPT‑2 pattern
+  changes the ids, so it is not an option;
+* `tokenizer.ggml.normalizer.nfc = 1`, `clean_spaces = 0`, `add_bos_token = 0`, `add_eos_token = 0`;
+* specials, pinned as a table in `sn-core::vocab` from `tokenizer.ggml.token_type`
+  (CONTROL = 3, USER_DEFINED = 4, BYTE = 5): `<|im_start|>` 248045, `<|im_end|>` 248046 (also
+  `eos_token_id`), pad 248044, vision pads 248053–248057, `<tool_call>` 248058, `</tool_call>` 248059,
+  `<tool_response>`, `</tool_response>` (a tool reply is wrapped in them),
+  `<think>` 248068, `</think>` 248069 — USER_DEFINED, i.e. single real tokens a reply is built out of:
+  each must encode to exactly one id and must never be reached by merging;
+* byte fallback is present as tokens 248077–248319 (type BYTE), which makes detokenisation total — every
+  id yields bytes and any byte sequence is encodable. The file sets no `byte_fallback`,
+  `utf8_flush_between_pieces` or `remove_extra_whitespaces` flag, so: byte‑level concatenation, no flushing,
+  no space trimming — NFC before encoding is the only normalisation.
+
+**Deliverables:** `sn-core::vocab` (id ↔ piece, token types, the special table) and `sn-core::bpe`
+(encode with `parse_special` / `add_special` as `/tokenize` defines them; decode with byte fallback), plus
+`sn tokenize` / `sn detokenize`.
+**Gate:** `sn tokenize` is **id‑identical to `Tools/tok`** (the libllama oracle the golden corpus was built
+with) on `Docs/golden/tokens/*` and on a new `Docs/golden/text/` corpus (≥ 200 lines: CJK, emoji, code,
+digits, whitespace runs, combining marks), and `sn detokenize ∘ sn tokenize` returns the input **bytes** for
+every line of it. The `.c` shims stay — they are the oracle, not the implementation.
+
+**10.2 · Chat — the checkpoint's template, rendered exactly (2 days).**
+`tokenizer.chat_template` is a Qwen3-family ChatML template. Its behaviour, stated as rules (the text itself
+is in the GGUF and is not reproduced here):
+
+* frames are `<|im_start|>{role}\n…<|im_end|>\n`; `system` is legal only as `messages[0]` (anything else
+  raises); the other roles are `user`, `assistant`, `tool`;
+* `tools` present ⇒ a `# Tools` **system** block comes first (a `<tools>` JSON dump plus the instruction
+  paragraph), and the caller's own system text is appended inside it rather than emitted separately;
+* the generation prompt is `<|im_start|>assistant\n<think>\n` — **the model always thinks**;
+  `chat_template_kwargs: {"enable_thinking": false}` instead emits the empty pair
+  `<think>\n\n</think>\n\n` and stops there;
+* an assistant turn in history renders its reasoning as `<think> … </think>` — taken from
+  `reasoning_content` when the client sends it, otherwise split out of `content` — and its calls as
+  `<tool_call><function=NAME>\n<parameter=k>\nv\n</parameter>\n…</function></tool_call>`;
+* a `tool` turn is wrapped in `<tool_response>\n…\n</tool_response>` and merged with consecutive siblings into
+  one user frame;
+* images/videos would render `<|vision_start|><|image_pad|><|vision_end|>`. There is no vision tower, so a
+  typed content part of `image_url` / `input_audio` / `input_video` answers **400 `invalid_request_error`**
+  naming the offending type — never silently dropped.
+
+**Decision: no jinja engine.** The llama.cpp reference for this is minja (several thousand lines of C++), and
+SuperNova serves exactly one template. `sn-core::chat` renders the rules above directly, with `chatml` as a
+`--chat-template` fallback (the same escape hatch llama.cpp offers) for hand-written prompts. That is only
+safe because the gate is differential: **byte-identical rendered prompt against the fork's jinja output** on a
+message corpus — every combination of {system, multi-turn, tools + assistant tool_calls + tool results,
+thinking on/off, non-ASCII content, empty content, `continue_final_message`}. The corpus doubles as
+`Docs/golden/chat/` for later phases, and the renderer is exposed as `sn chat --render` and as
+`/apply-template`, so a mismatch is always reproducible from a request body. The oracle for those bytes is
+`Tools/chat-ref.c` — the same shape as `Tools/tok.c`: link the fork's `libllama`, call its chat-template
+apply with the GGUF's own jinja, no inference, no GPU (`llama-server`'s `/apply-template` needs a model load
+and `--jinja`, so it is the cross-check, not the harness).
+
+**10.3 · Serve — the endpoint set and its exact wire behaviour (2–3 days).**
+`sn serve -m <gguf> [--host --port --api-key.. --alias --parallel N --ctx --kv --api-prefix]`, with
+the llama.cpp flag *names* kept where the meaning is the same, because operators type them from memory.
+Substrate, still dependency-free: `sn-core::json` (one hand-written parser + writer; the CLI's ad-hoc writer
+folds into it) and a new `crates/sn-serve/` (HTTP/1.1 over the `sn-core::sys` sockets: keep-alive,
+`Content-Length` for JSON, `Transfer-Encoding: chunked` for SSE, OPTIONS preflight; no HTTP/2, no TLS — put a
+proxy in front if you want TLS). Both are `unsafe`-free and testable with no GPU, which is what makes the
+gates below cheap.
+
+**Tier A — what "OpenAI compatible" means.**
+
+| route | contract |
+|---|---|
+| `GET /health`, `/v1/health` | 200 `{"status":"ok"}` once the engine is open; 503 `unavailable_error` ("Loading model") before. Public, no API key. |
+| `GET /v1/models` | `{"object":"list","data":[one]}`: `id` = `--alias` else the `-m` path, `object:"model"`, `architecture:{input_modalities:["text"],output_modalities:["text"]}`, `created`, `owned_by:"supernova"`, `meta:{vocab_type,n_vocab,n_ctx,n_ctx_train,n_embd,n_params,size,ftype}` — all of it already readable from `Gguf` + `Plan`. |
+| `POST /v1/chat/completions` | everything in the three tables below |
+| `POST /v1/completions` | the same task without the template. `prompt` accepts a string, an array of strings, an **array of token ids**, or an array of arrays (the pre-tokenised form harnesses use); `suffix` -> 501. |
+
+**Request parameters that must work** (the names in the second column are the aliases accepted on the same
+field, as llama.cpp does — one parser, `field + add_alias`, and unknown fields are ignored, bad values in
+known fields are a 400 that names the field):
+
+| accepts | also as | behaviour |
+|---|---|---|
+| `messages` | — | role/content parts; `content` as string or as `[{type:"text",text}]`; assistant `tool_calls`, `tool` with `tool_call_id` |
+| `model` | — | any string accepted, the alias is what comes back in the response (single-model mode is lenient, as llama.cpp's is) |
+| `max_tokens` | `max_completion_tokens`, `n_predict` | token budget; negative / absent = until EOS or context; overlong prompt -> `exceed_context_size_error` |
+| `stop` | — | string or array; matched on the **decoded** buffer across token boundaries; the stop text is never in the output |
+| `temperature` | `temp` | 0 (or absent with everything else default) = greedy, which is the path every earlier gate is stated on |
+| `top_p`, `top_k`, `min_p` | `top_p` etc. | device sampler chain (10.4), applied in the documented order |
+| `frequency_penalty`, `presence_penalty` | `penalty_freq/present` | -2..2, as llama.cpp maps them |
+| `seed` | — | per-request RNG seed staged into the program, so "same seed, same output" holds across requests |
+| `logprobs`, `top_logprobs` | `n_probs`, `post_sampling_probs` | k ≤ 20, staged by the sample op (10.4) — never by reading the head |
+| `response_format` | `json_schema` | `{type:"text"\|"json_object"\|"json_schema"}`, both the flat and the wrapped `{"json_schema":{"name","strict","schema"}}` forms -> grammar (10.4) |
+| `tools`, `tool_choice`, `parallel_tool_calls` | `functions`, `function_call` | this template's native format; `tool_choice` `none`/`auto`/`required`/named |
+| `chat_template_kwargs` | `enable_thinking` at top level | the only knob of this template that changes the prompt; also feeds `/props` |
+| `reasoning_format`, `reasoning_effort` | `reasoning_control` | `none` = raw text in `content`; otherwise split into `reasoning_content`. `reasoning_effort` is accepted and ignored (the template does not read it) — and `chat_template_caps` in `/props` says so |
+| `stream`, `stream_options.include_usage` | `stream` | SSE, see below |
+| `n` | — | only 1; anything else is a 400, not a silent single choice |
+| `user`, `safety_identifier`, `prompt_cache_key`, `metadata`, `store`, `service_tier`, `modalities`, `verbosity`, `prediction`, `web_search_options` | — | accepted, ignored, logged once at debug level. Rejecting these is what breaks clients, not ignoring them |
+| llama.cpp extras | `min_keep`, `xtc_*`, `dry_*`, `dynatemp_*`, `samplers`, `cache_prompt`, `ignore_eos`, `n_keep`, `t_max_predict_ms`, `timings_per_token`, `verbose`, `diagnostics`, `response_fields` | accepted where 10.4 implements the sampler; `mirostat*` and `lora` answer 501 rather than being ignored; a raw `grammar` is honoured only inside the subset 10.4 parses |
+
+**Response object** (byte-shape matters more than field count — SDKs read `choices[0].message.content`,
+`finish_reason`, `usage`):
+`{id:"chatcmpl-"+random, object:"chat.completion", created:<unix>, model:<alias>, system_fingerprint,
+choices:[{index:0, message:{role:"assistant", content, reasoning_content?, tool_calls?}, logprobs:null|{...},
+finish_reason}], usage:{prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details:{cached_tokens}}}`,
+plus the `timings` object (`cache_n`, `prompt_n`, `prompt_ms`, `predicted_n`, `predicted_per_second`, ...)
+that llama.cpp clients use to compute context usage — keep its field names, they are read by name.
+`finish_reason` is `"stop"` on EOS or a stop sequence, `"length"` on the token budget or a full context,
+`"tool_calls"` when the turn ended in calls; `"content_filter"`/`"function_call"` are never emitted.
+`/v1/completions` is the same shape with `object:"text_completion"` and `choices[0].text`.
+
+**Streaming** is SSE: `Content-Type: text/event-stream`, one `data: <json>\n\n` per chunk, every chunk
+carrying the same `id`/`created`/`model`/`object:"chat.completion.chunk"`, then `data: [DONE]\n\n`.
+Chunk order is fixed: role chunk, then deltas of `reasoning_content` while inside the think block, then
+`content`, then `tool_calls` deltas (`index`, `id`, `name` once, `arguments` in fragments), then one chunk
+with `delta:{}` and the `finish_reason`, then — only when `stream_options.include_usage` — a chunk with
+`choices:[]` and the `usage`, then `[DONE]`. A chunk mid-stream that turns out to be a *reject* (speculative
+decoding) must never re-send text: emit only the not-yet-sent suffix, and never emit text that a rollback
+removes. `--sse-ping-interval` keeps proxies from dropping a silent stream; a client disconnect cancels the
+generation and the session is left in a state the next request can reuse.
+
+**Errors** use the OpenAI envelope, with llama.cpp's type/status table verbatim, because clients branch on
+`type`: `{"error":{"message","type","code"}}` — `invalid_request_error` 400, `exceed_context_size_error` 400,
+`authentication_error` 401 (`Authorization: Bearer` **or** `X-Api-Key`, `/health` exempt), `permission_error`
+403 (CORS), `not_found_error` 404, `server_error` 500, `not_supported_error` 501, `unavailable_error` 503.
+The Phase 1 budget check's refusal to fit is a 500 `server_error` at request time if the model was opened
+optimistically, and a startup failure otherwise — never a hang or a silent truncation.
+
+**Tier B — one JSON shape each on the same task type; in scope once Tier A is green.**
+
+| route | why it is worth having |
+|---|---|
+| `POST /completion` | llama.cpp-native, and **the route pi uses to read next-token probabilities**: `n_probs`, `post_sampling_probs:false`, `cache_prompt:true`, `temperature:0`, then `completion_probabilities[0].top_logprobs`. Needs 10.4's staging and nothing else. |
+| `POST /tokenize`, `/detokenize`, `/apply-template` | pi calls `/tokenize` to resolve single-token labels; all three are also the debug surface of 10.1/10.2, and `/tokenize`'s `with_pieces`/`parse_special`/`add_special` are exactly the flags 10.1 tests. |
+| `POST /v1/chat/completions/input_tokens`, `/v1/responses/input_tokens` | token counting without generation: `"object":"response.input_tokens","input_tokens":N` over the same template rendering as the chat route, so a client can measure a prompt before sending it. Free once 10.1/10.2 exist. |
+| `GET /props` | `default_generation_settings` (the resolved defaults, so a client can show them), `total_slots`, `model_path`, `build_info`, `modalities:{vision:false}`, `chat_template` (the raw jinja, unexecuted — honest about what is and is not honoured), and `chat_template_caps:{tools:true, thinking:true, reasoning_effort:false, vision:false}`. |
+| `GET /models`, `POST /models/load`, `POST /models/unload` | the single-model router shim pi's provider needs to list and pick a model. Always exactly one entry, the loaded GGUF; `/models/sse` is optional and may 404. |
+
+**Tier C — explicitly not implemented**, each answered `501` (or 404 for unknown routes) and listed in
+`Docs/serving.md` so the answer is discoverable instead of mysterious: the web UI and every frontend asset,
+`/slots*`, `/lora-adapters`, `/v1/embeddings` (this checkpoint has no pooling head), `/v1/audio/speech`,
+`/v1/realtime`, `/v1/messages` (Anthropic), `/v1/chat/completions/control`, MCP/connect, LoRA, multi-model
+routing and HF download. `/v1/responses` is the one Tier C item that may move up: non-streaming is a
+conversion of `input`/`instructions` into a chat request and a re-shaping into `output[]` items with
+`usage.input_tokens`/`output_tokens` — a page of code over the same task; its 12-event streaming protocol is
+not, and stays out until something real asks for it.
+
+**10.4 · What serving forces in the engine (2–3 days, and the only part that touches P1).**
+Four things the HTTP layer cannot paper over:
+
+1. **Stopping.** `sn run` emits exactly `-n` tokens; a server must stop on EOS (`<|im_end|>` 248046) and on a
+   stop sequence. The EOS check is free: the sampled id is already in pinned host memory (`Engine::sampled`),
+   so it is a host comparison on a value already read — no extra launch, no extra copy, P1 untouched. Stop
+   sequences are matched on the detokenised buffer (across token boundaries, holding back any prefix that
+   could still become a stop word) and truncate the text actually sent.
+2. **The sampler set, on device.** Reading the 248 320-wide head per token is 0.97 MB and ~120 µs of PCIe plus
+   a sync per token: a quarter of a percent of the token budget, and it breaks the "one launch, zero syncs"
+   invariant that Phases 7-9 are measured against. So temperature / penalties / top-k / top-p / min-p /
+   typical-p / an RNG (seeded, staged per request) are `sn_sample_*` ops inside the graph, and the head never
+   leaves the device. Gate: the device sampler and the Phase-2 scalar sampler agree over 10⁴ draws per
+   setting (max |delta log p| and a chi-square on the sampled ids), and the greedy path stays bit-identical
+   to Phase 9's output-identity runs.
+3. **`logprobs` without reading the head.** The sample op additionally writes the chosen token's logprob, and
+   for `top_logprobs = k`, the k highest `(id, logprob)` pairs, into the pinned staging area — k ≤ 20 is 160
+   bytes per token. Same staging serves `/completion`'s `n_probs`/`completion_probabilities`. Anything that
+   wants the whole distribution (`logit_bias` over ids, `/v1/embeddings`) is answered 501, not paid for.
+4. **Constrained decoding**, which is what `response_format` and `tool_choice: "required"` need: a GBNF-subset
+   engine in `sn-core::grammar` (literals, char classes, alternation, repetition — enough for what
+   JSON-schema-to-grammar emits, and its output is diffed against the fork's generated grammar for 10 fixed
+   schemas), a device-side token-mask op, and a host-side grammar advance per accepted token. The per-token
+   cost is a 31 KB bitmap upload (~4 µs) against 8.8 GB of weight traffic, i.e. nothing — the real cost is
+   that the host now touches every token, so this is a **documented exception to P1**, scoped to requests that
+   ask for it: the unconstrained path keeps one launch and zero syncs. Gate: constrained decode within 5 % of
+   unconstrained at equal token count, and valid JSON for all 10 schemas. If the mask kernel turns out to cost
+   more than that, the fallback is the llama.cpp shape (one logits readback, sample on host) — chosen by that
+   measurement, not by taste.
+
+**10.5 · Sessions, state, and the parts that were already here (1–2 days).**
+Prefix reuse is what makes a served chat usable: a request's shared prefix is re-entered at a
+**snapshot boundary**, never at an arbitrary token (KV and GDN state move together, §4.3), the reuse is
+reported honestly as `usage.prompt_tokens_details.cached_tokens` and `timings.cache_n`, and a multi-turn
+conversation pays prefill only for the new turn. Concurrency is `--parallel N` = the captured `n_seq`
+capacity: one in-flight request per session, the rest queued, the ceiling computed from the Phase 1 budget
+check (each session multiplies the 92 MB state line, §3) and refused at startup rather than at request time.
+A cancelled or disconnected request must leave its session as reusable as a finished one — the Phase 9
+rollback is the mechanism.
+`/state` save/restore keeps the 32 k story from Phase 6: one file per session with a header (model hash,
+`n_ctx`, cache layout version) and the KV + GDN regions together, and a state from a different model or
+layout is a 400, never a wrong answer.
+Docs: `Docs/architecture.md` (self-contained, from §1–§3), `Docs/why-its-fast.md` (from §4–§6), and
+`Docs/serving.md` = the tables above as the operator-facing contract, including the Tier C list and every
+flag. CI on `gfx1102`: the golden corpus, the `sn bench` regression thresholds, and every acceptance number
+from Phases 7-9.
+
+**Gate.** `Tools/openai-check.py` runs against a live `sn serve` and must pass every row: `/v1/models`; a
+synchronous chat turn; a streamed chat turn (chunk order, `data: [DONE]`, `include_usage` last chunk); a
+tools round-trip through this template (call parsed, `finish_reason:"tool_calls"`, arguments valid JSON);
+`response_format: json_schema` returning schema-valid JSON; `logprobs`/`top_logprobs`; a stop sequence
+truncating the text and *not* appearing in it; each `finish_reason` reached for its own cause; `usage`
+arithmetic (`prompt + completion == total`, `cached ≤ prompt`); and the error envelope for 400 / 401 / 404 /
+501. **The client used is the `openai` SDK, not hand-written curl** — if the SDK's typed models reject the
+response, the phase is not done.
+Then, as the two hard integration tests: (a) **pi**: `LLAMA_BASE_URL=http://127.0.0.1:8080 pi` lists the
+model, holds a tool-using conversation, and answers a classifier call through `/completion` + `n_probs`;
+(b) **parity**: `sn tokenize` ids equal `Tools/tok`'s on the corpus, and `sn chat --render` equals the fork's
+template output byte-for-byte (`/tokenize` answers 501 in the fork build on this box, so the `.c` tools are
+the oracles and stay).
+Non-regression, in the same run: served end-to-end throughput within 5 % of `sn run` at the same `-n`, host
+CPU still < 1 % for an unconstrained request, cold start to first token < 60 s, 32 k prompt reload from
+`/state` < 5 s.
 
 ---
 
@@ -968,6 +1201,11 @@ Phases 7‑9 reproduced in CI.
   resolved descriptors.
 * **No CPU work in the decode loop.** Enforce mechanically: a debug assertion that the decode path performs no
   allocation, no `hipMemcpy`, no `hipMemcpy*Async` (other than the pinned writes) and no more than 3 HIP calls.
+  Phase 10's one exception is scoped and measured: grammar‑masked generation advances on the host per token
+  (§7 Phase 10.4) — the unconstrained path keeps the assertion exactly as written.
+* **One path from socket to token.** `sn serve` is transport: tokenisation, template rendering and reply
+  parsing are `sn-core`, generation is `sn-hip::driver`, and `sn run`/`sn chat` call the same functions.
+  A text decision made twice — once in the CLI, once in the server — is the Phase 10 failure mode to watch.
 * **gfx1102 is the primary target (`rocminfo` on this box; `lspci` reports the same card as device `0x7480`),
   CDNA (`gfx942`) is a `cfg` variant.** Do not let an MFMA path become the only
   correct code path — it will be untestable here.
@@ -985,3 +1223,8 @@ Phases 7‑9 reproduced in CI.
    correction? Measured sensitivity (2.4e‑2 error at n=20 vs the limit) says: keep 20, do not touch.
 5. GDN state in bf16 instead of f32: −44 MB/sequence, and across 48 executions error may compound. Gate on the
    64‑token NMSE test, not on intuition.
+6. Served defaults for a model that always thinks (§7 Phase 10.2): does leaving the thinking block on cost
+   tool‑call reliability or just tokens? Measure the reply‑parser failure rate, the parse‑retry count, and the
+   tokens spent inside the block, with thinking on vs `enable_thinking: false`, on the same tool calls — then
+   pick what `sn serve` defaults to. Phase 2's `--iters` sensitivity work says the model is what it is; this is
+   a serving question, not a modelling one.
