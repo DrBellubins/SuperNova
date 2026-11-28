@@ -1,0 +1,12 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "u"
+  },
+  {
+   "role": "assistant",
+   "reasoning_content": "WHY"
+  }
+ ]
+}

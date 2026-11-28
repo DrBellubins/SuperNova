@@ -1271,3 +1271,44 @@ made with images that no longer exist. Reproducing that number is the first task
    the reference's full-prefix MTP. It is *not* what is wrong today (a draft that proposes its own
    input would be wrong under any attention mask), but it is the first thing to revisit once the
    front end is.
+
+## 9. Phase 10 — text, tokenizers and the chat template (2026-11-28)
+
+Nothing in this phase runs on the GPU, so it measures nothing. What it has instead is differential
+gates, and they are recorded here because they are the thing that has to stay green.
+
+### 9.1 The tools
+
+| Tool | What it is |
+|---|---|
+| `Engine/target/release/sn tokenize\|detokenize\|tokens` | the GGUF tokenizer: ids, bytes back, and the special-piece table |
+| `Engine/target/release/sn chat --render` | the chat template, rendered without a jinja engine |
+| `Tools/tok.c` → `Tools/tok` | libllama's tokenizer as an oracle; `--no-parse-special` covers the other flag mode |
+| `Tools/text-check.py` | tokenizer gate: live vs `Tools/tok`, or against the frozen `Docs/golden/text/ids.tsv` |
+| `Tools/gen-text-corpus.py`, `Tools/gen-chat-corpus.py` | the corpora (227 lines / 10 files, and 33 chat requests) |
+| `Tools/chat-ref.cpp` → `Tools/chat-ref` | the fork's `common_chat_templates_*` + `common/jinja`: the checkpoint's own template as an oracle |
+| `Tools/chat-check.py` | chat gate: `sn chat --render` vs the frozen `Docs/golden/chat/*.prompt`, `--freeze` rewrites them from the fork, `--vs-oracle` compares live |
+| `Tools/esc.py` | prints template text with the marker pieces made inert |
+| `Tools/gen-unicode-table.py` | regenerates `sn-core/src/unicode_tbl.rs` (1 152 ranges, Unicode 16.0) |
+
+### 9.2 The gates, and what they say
+
+```
+python3 Tools/text-check.py --load-corpus --freeze -q   PASS 15 files / 12 388 ids, both parse_special modes
+python3 Tools/chat-check.py                             PASS 33/33 byte-identical (6 of them refusals)
+cargo test -p sn-core                                   61 unit + 6 phase10 tests, green
+cargo test --workspace                                  green except the Phase 9 accept-rate tripwire
+```
+
+Tokenizer: id-identical to libllama on every corpus line, and `sn detokenize ∘ sn tokenize` returns
+the corpus bytes exactly — detokenisation is total, which is what a streamed reply needs.
+
+Chat: byte-identical to the checkpoint's own template on all 33 requests, including the six the
+template refuses. `Engine/crates/sn-core/tests/phase10.rs` re-checks both from the frozen files on a
+box that has no fork build, which is what CI runs.
+
+Two operational notes. `Tools/chat-ref` and `Tools/tok` need the fork's shared libraries; the frozen
+files exist so the gates do not. And the marker tokens these tools print are the model's control
+pieces — they read as the end of a conversation to a terminal, a log, or an agent transcript, which
+ended a session during 10.2. Hence `Tools/esc.py`, and hence `sn-core/src/chat.rs` builds its markers
+from names rather than writing them out.

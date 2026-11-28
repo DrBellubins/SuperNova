@@ -395,6 +395,17 @@ impl Gguf {
         self.value(key).and_then(|v| v.as_str())
     }
 
+    /// A metadata array of strings, borrowed out of the parsed KV. The tokenizer's `tokens` and
+    /// `merges` arrays are 250 k entries each, so the borrow matters: copying them twice would
+    /// cost tens of megabytes per model open.
+    pub fn arr_str(&self, key: &str) -> Result<Vec<&str>> {
+        let v = self.need(key, "array")?;
+        let a = v.as_arr().ok_or_else(|| Error::msg(format!("{key}: expected array, got {}", v.type_name())))?;
+        a.iter()
+            .map(|e| e.as_str().ok_or_else(|| Error::msg(format!("{key}: non-string array element"))))
+            .collect()
+    }
+
     pub fn opt_bool(&self, key: &str) -> Option<bool> {
         self.value(key).and_then(|v| v.as_bool())
     }

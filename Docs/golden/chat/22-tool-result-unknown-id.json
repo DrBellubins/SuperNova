@@ -1,0 +1,13 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "u"
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "nope",
+   "content": "resp"
+  }
+ ]
+}

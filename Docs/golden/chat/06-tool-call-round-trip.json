@@ -1,0 +1,54 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Weather in Paris?"
+  },
+  {
+   "role": "assistant",
+   "tool_calls": [
+    {
+     "id": "call_1",
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "arguments": "{\"location\":\"Paris\",\"unit\":\"celsius\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_1",
+   "content": "{\"t\":18,\"c\":\"clear\"}"
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "description": "Get the current weather in a given location.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "location": {
+       "type": "string",
+       "description": "City name, e.g. Paris"
+      },
+      "unit": {
+       "type": "string",
+       "enum": [
+        "celsius",
+        "fahrenheit"
+       ]
+      }
+     },
+     "required": [
+      "location"
+     ]
+    }
+   }
+  }
+ ]
+}

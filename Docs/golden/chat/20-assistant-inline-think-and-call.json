@@ -1,0 +1,46 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "u"
+  },
+  {
+   "role": "assistant",
+   "content": "<think>WHY</think>TEXT",
+   "tool_calls": [
+    {
+     "id": "c1",
+     "type": "function",
+     "function": {
+      "name": "f",
+      "arguments": "{\"n\": 5, \"obj\": {\"k\": \"v\"}, \"arr\": [1, 2], \"b\": true, \"s\": \"multi\\nline\", \"e\": \"\"}"
+     }
+    }
+   ]
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "g",
+    "parameters": {
+     "additionalProperties": false,
+     "properties": {
+      "z": {
+       "type": "string"
+      },
+      "a": {
+       "type": "integer",
+       "minimum": 0
+      }
+     },
+     "required": [
+      "z"
+     ],
+     "title": "G"
+    }
+   }
+  }
+ ]
+}

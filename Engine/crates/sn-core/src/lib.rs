@@ -11,17 +11,27 @@
 //! * `numerics`, `forward` — the f32 reference forward (Phase 2)
 //! * [`oracle`] — scalar oracles for the fused HIP kernels, one per kernel (Phase 4)
 //! * [`paths`]  — finding `Docs/golden/**` and `target/hip/**` whatever directory the process runs from
+//! * [`text`]   — UTF-8, Unicode classes, and the GPT-2 byte-space alphabet (Phase 10)
+//! * [`vocab`]  — the GGUF vocabulary: pieces, kinds, specials (Phase 10)
+//! * [`bpe`]    — the Qwen3.5 pre-tokenizer, the merge loop, id → bytes (Phase 10)
+//! * [`json`]   — the hand-written JSON reader/writer the CLI and the server share (Phase 10.3)
 
+pub mod bpe;
 pub mod budget;
 pub mod dq;
 pub mod error;
 pub mod forward;
 pub mod gguf;
+pub mod chat;
+pub mod json;
 pub mod num;
 pub mod oracle;
 pub mod paths;
 pub mod plan;
 pub mod qtypes;
 pub mod sys;
+pub mod text;
+pub mod unicode_tbl;
+pub mod vocab;
 
 pub use error::{Error, Result};

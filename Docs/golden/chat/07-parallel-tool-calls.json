@@ -1,0 +1,68 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Paris and Lyon?"
+  },
+  {
+   "role": "assistant",
+   "tool_calls": [
+    {
+     "id": "call_1",
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "arguments": "{\"location\":\"Paris\",\"unit\":\"celsius\"}"
+     }
+    },
+    {
+     "id": "call_2",
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "arguments": "{\"location\":\"Lyon\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_1",
+   "content": "18"
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_2",
+   "content": "21"
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "description": "Get the current weather in a given location.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "location": {
+       "type": "string",
+       "description": "City name, e.g. Paris"
+      },
+      "unit": {
+       "type": "string",
+       "enum": [
+        "celsius",
+        "fahrenheit"
+       ]
+      }
+     },
+     "required": [
+      "location"
+     ]
+    }
+   }
+  }
+ ],
+ "parallel_tool_calls": true
+}

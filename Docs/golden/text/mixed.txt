@@ -1,0 +1,117 @@
+全角ＡＢＣ１２３４与半角ABC1234的比较。	☕ ☂ ☃ ★ ☆ ♟ ♞ ⚡ ✨ ❌ ⚠️
+<|im_start|>user
+hello<|im_end|> | <tool_response>result</tool_response>
+esc[31mred[0m and [1mbold[0m ½ ⅓ ⅔ ⅛ Ⅶ XIV MMXXVI
+zero width  / arrows: ←↑→↓↔↕↖↗↘↙⇒⇐⇔
+line separator  and paragraph separator   | 一二三四五六七八九十百千万亿零。
+ogham space   and braille pattern ⠀The quick brown fox jumps over the lazy dog.
+The quick brown fox jumps over the lazy dog. ๑๒๓๔๕๖๗๘๙ Thai digits
+He said "it's" then 'won't' then "we'll see", ok?  It's a trap — but don't you think it's worth it?
+11111111111111111111111111111111111111111111111111 — docker run -d --gpus all -p 8080:8080 --name sn registry.example/img:tag
+It's a trap — but don't you think it's worth it? fn main() -> Result<(), Box<dyn Error>> {
+    Ok(())
+}
+An ellipsis… and an honest-to-goodness em-dash—plus a hyphen- zero width 
+2026-11-28T16:56:48.123456789+09:00 | replacement: � and ��
+docker run -d --gpus all -p 8080:8080 --name sn registry.example/img:tag	½ ⅓ ⅔ ⅛ Ⅶ XIV MMXXVI
+c1 controls   (NEL, APC, NBSP) | ½ ⅓ ⅔ ⅛ Ⅶ XIV MMXXVI
+<|im_end|> and again <|im_end|> 标点符号：逗号、句号；问号？感叹号！引号「」『』。
+<tool_response>result</tool_response>zero width 
+à è ù î ï û ç œ æ ß ñ ¿ ¡	０１２３４５６７８９ fullwidth digits
+自然语言处理的核心是自回归模型，它逐字生成文本。
+long run of spaces:                                                  
+nulx01x02bellx0b nbsp and narrow nbsp and thin space 
+unassigned: ͸͹忿󿿾
+ไทย: สวัสดีชาวโลก
+line separator  and paragraph separator    esc[31mred[0m and [1mbold[0m
+Couldn't've, wouldn't've, should've — and I'll'm d'm math: ∑∏∫∂∇√∛∞≈≠≤≥±×÷∈∉⊂⊃∪∩
+WARNING: unexpected token id -1 at position 12 (pos 12 -> 11751)（math: ∑∏∫∂∇√∛∞≈≠≤≥±×÷∈∉⊂⊃∪∩
+０１２３４５６７８９ fullwidth digits / 	tab at start and end	
+$1,234.56 €78,90 ￡12 £0.5 ¥1000 ₹50 | 3.14159265358979 2.71828182845904 1.41421356237309
+一二三四五六七八九十百千万亿零。  日本語のテキストのトークン化は複雑です。
+long run of spaces:                                                  （1,000,000 1.000.000 1 000 000 1_000_000
+标点符号：逗号、句号；问号？感叹号！引号「」『』。  long run of punctuation: !?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?
+$1,234.56 €78,90 ￡12 £0.5 ¥1000 ₹50	Re: your Fwd: Fwd: message #12345 [SPAM] (2025-01-02 03:04:05 +0000)
+keycaps: 1️⃣ 2️⃣ 3️⃣ #️⃣ *️⃣ Dear all,
+
+Best regards,
+-- the management
+<think>reasoning</think> answer	unassigned: ͸͹忿󿿾
+cr
+lfcr-only  The file C:\Users\name\Desktop\a.txt is 1.5 MB (approx.).
+こんにちは世界。これはテストです。 / é é é vs é (NFD vs NFC)
+-42 +42 -0 +0 -0.0 0.000 — He said "it's" then 'won't' then "we'll see", ok?
+tailings: 😀 😁 😂 🤣 😃 😄 😅 😆 😉 😊
+<tool_call> and <|im_start|> mixed / 12:34:56 12.34 pm 3h30m 45s 1h2m3s
+#include <stdio.h>
+int main(void){printf("%d\n",42);return 0;} 自然语言处理的核心是自回归模型，它逐字生成文本。
+日本語のテキストのトークン化は複雑です。 / cyrillic: Привет, мир! Как дела?
+No, no, no: the answer is no; nothing else. (No.)  private use: 󠀁
+一二三四五六七八九十百千万亿零。 | def f(x):
+    return x ** 2 + 1  # quadratic
+1234567890123456789012345678901234567890（arrows: ←↑→↓↔↕↖↗↘↙⇒⇐⇔
+自然语言处理的核心是自回归模型，它逐字生成文本。tailings: 
+skin tones: 👋🏻 👋🏼 👋🏽 👋🏾 👋🏿 — long run of spaces:                                                  
+let s = "escaped \" quote, backslash \\, tab \t, newline \n";Parenthetical (nested (deep (deeper)) markers) and [brackets {braces}].
+Tiếng Việt: Tiếng Việt Nam  2026-11-28T16:56:48.123456789+09:00
+ogham space   and braille pattern ⠀ | nulx01x02bellx0b
+<tool_response>result</tool_response> / It's a trap — but don't you think it's worth it?
+1e10 1E+10 1e-10 1.0e10 .5e5 2e-3 0e0标点符号：逗号、句号；问号？感叹号！引号「」『』。
+nulx01x02bellx0b 11111111111111111111111111111111111111111111111111
+esc[31mred[0m and [1mbold[0m
+cyrillic: Привет, мир! Как дела?
+๑๒๓๔๕๖๗๘๙ Thai digits
+Apostrophes in names: O'Brien, d'Artagnan, l'Hôpital, 'Alī
+你好，世界。今天天气很好，我们一起去吃饭吧。 | 2026-11-28T16:56:48.123456789+09:00
+à è ù î ï û ç œ æ ß ñ ¿ ¡  Couldn't've, wouldn't've, should've — and I'll'm d'm
+你好，世界。今天天气很好，我们一起去吃饭吧。
+arrows: ←↑→↓↔↕↖↗↘↙⇒⇐⇔
+$1,234.56 €78,90 ￡12 £0.5 ¥1000 ₹50	<|endoftext|>
+vertical taband form feed | box drawing: ┌─┬┐│ ├─┼┤└─┴┘█▓▒░
+Čáčky žůčkgggř, Ďđľŕşť — Slovak/Czech	ogham space   and braille pattern ⠀
+Bullet:	- one
+	- two
+	- three  $1,234.56 €78,90 ￡12 £0.5 ¥1000 ₹50
+Parenthetical (nested (deep (deeper)) markers) and [brackets {braces}]. / 标点符号：逗号、句号；问号？感叹号！引号「」『』。
+0xFF 0b1010 0o777 1e10 1E-10 .5 5. 0xdead_beef	<|fim_prefix|>a<|fim_middle|>b<|fim_suffix|>
+3.14159265358979 2.71828182845904 1.41421356237309
+《红楼梦》第一回：此开卷第一回也。
+我们的目标是：让每一个模型都能在 8 GB 显存里跑起来。 | <|im_start|>
+greek: Γειά σου κόσμε, καλή μέρα
+🐧🦊🐼🦉🐝🦖🐙🦑🦐🦀
+ogham space   and braille pattern ⠀	unassigned: ͸͹忿󿿾
+人工智能（Artificial Intelligence，AI）是一门交叉学科。 — tailings: 
+<|im_start|>	人工智能（Artificial Intelligence，AI）是一门交叉学科。
+arrows: ←↑→↓↔↕↖↗↘↙⇒⇐⇔  Re: your Fwd: Fwd: message #12345 [SPAM] (2025-01-02 03:04:05 +0000)
+Apostrophes in names: O'Brien, d'Artagnan, l'Hôpital, 'Alī0123456789 9876543210 0000000000 1111111111
+עברית: שלום עולם, בינה מלאכותית nested-looking: <<|im_start|>>
+2026-11-28T16:56:48.123456789+09:00 — Dear all,
+
+Best regards,
+-- the management
+๑๒๓๔๕๖๗๘๙ Thai digits（The 2019 report (rev. 3, cf. §4.2) says: "see below".
+   leading spaces（<|im_start|>
+à è ù î ï û ç œ æ ß ñ ¿ ¡  greek: Γειά σου κόσμε, καλή μέρα
+"Quoted speech," she said, 'and single quotes too.' — zero width 
+Čáčky žůčkgggř, Ďđľŕşť — Slovak/Czech / long run of punctuation: !?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?
+1e10 1E+10 1e-10 1.0e10 .5e5 2e-3 0e0 — Apostrophes in names: O'Brien, d'Artagnan, l'Hôpital, 'Alī
+$1,234.56 €78,90 ￡12 £0.5 ¥1000 ₹50  ١٢٣٤٥٦٧٨٩٠ Arabic-Indic digits
+0xFF 0b1010 0o777 1e10 1E-10 .5 5. 0xdead_beef — devanagari matras: का कि कु कें को
+   leading spaces / 一二三四五六七八九十百千万亿零。
+WARNING: unexpected token id -1 at position 12 (pos 12 -> 11751)bidi marks: ‮reverse‬ and ‎embed‪ right
+$1,234.56 €78,90 ￡12 £0.5 ¥1000 ₹50Türkçe: ğüşıöç İI ı Ǧ
+emoji in a sentence: the model is 9B 🧠 and it runs on 🟠 hardware. — let s = "escaped \" quote, backslash \\, tab \t, newline \n";
+long run of spaces:                                                   — a
+ 
+b
+
+自然语言处理的核心是自回归模型，它逐字生成文本。	replacement: � and ��
+a || b && !c | d ^ e & f >> g << h（not special: < | im_start | > or <| im_start |>
+ogham space   and braille pattern ⠀ — The quick brown fox jumps over the lazy dog.
+surrogate-ish pairs: 😀𝕒𝕓
+		<Tab indented>    <four spaces>  <two spaces>
+long run of one letter: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+Re: your Fwd: Fwd: message #12345 [SPAM] (2025-01-02 03:04:05 +0000)
+everything on one line	０１２３４５６７８９ fullwidth digits
+An ellipsis… and an honest-to-goodness em-dash—plus a hyphen-  <|im_start|>user
+hello<|im_end|>

@@ -1,0 +1,10 @@
+[package]
+name = "sn-serve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "SuperNova HTTP front end: the OpenAI-compatible surface, over the same engine as sn run"
+
+[dependencies]
+sn-core = { path = "../sn-core" }

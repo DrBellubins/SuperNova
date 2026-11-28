@@ -1,0 +1,17 @@
+nulx01x02bellx0b
+esc[31mred[0m and [1mbold[0m
+c1 controls   (NEL, APC, NBSP)
+private use: 󠀁
+unassigned: ͸͹忿󿿾
+box drawing: ┌─┬┐│ ├─┼┤└─┴┘█▓▒░
+math: ∑∏∫∂∇√∛∞≈≠≤≥±×÷∈∉⊂⊃∪∩
+arrows: ←↑→↓↔↕↖↗↘↙⇒⇐⇔
+long run of one letter: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+long run of digits: 777777777777777777777777777777777777777777777777777777777777
+long run of punctuation: !?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?!?
+long run of spaces:                                                  
+surrogate-ish pairs: 😀𝕒𝕓
+replacement: � and ��
+bidi marks: ‮reverse‬ and ‎embed‪ right
+byte-at-a-time: ĀāĂăĄąĆćĈĉĊċČčĎďĐđĒēĔĕĖėĘęĚěĜĝ
+everything on one line

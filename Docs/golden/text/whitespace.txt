@@ -1,0 +1,35 @@
+leading and trailing spaces   
+   leading spaces
+double  space  run   triple	tab
+tabs	and	more	tabs	
+line1
+line2
+line3
+
+cr
+lfcr-only
+vertical taband form feed
+nbsp and narrow nbsp and thin space 
+line separator  and paragraph separator  
+
+
+
+many blank lines
+
+
+
+   
+   	   
+   
+space before newline 
+
+	tab at start and end	
+ideographic space　between　characters
+ogham space   and braille pattern ⠀
+zero width 
+a
+ 
+b
+
+trailing newline at eof
+

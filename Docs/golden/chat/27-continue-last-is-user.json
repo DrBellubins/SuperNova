@@ -1,0 +1,17 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "u"
+  },
+  {
+   "role": "assistant",
+   "content": "2"
+  },
+  {
+   "role": "user",
+   "content": "v"
+  }
+ ],
+ "continue_final_message": true
+}

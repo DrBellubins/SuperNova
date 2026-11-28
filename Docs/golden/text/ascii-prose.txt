@@ -1,0 +1,23 @@
+The quick brown fox jumps over the lazy dog.
+It's a trap — but don't you think it's worth it?
+"Quoted speech," she said, 'and single quotes too.'
+Couldn't've, wouldn't've, should've — and I'll'm d'm
+Email me at user.name+tag@sub.example.co.uk, or call (0123) 456-7890.
+Dear all,
+
+Best regards,
+-- the management
+The 2019 report (rev. 3, cf. §4.2) says: "see below".
+Well... maybe?! Yes?? No!! Perhaps--no, wait.
+Mixed CASE and MiXeD CaPs and UPPERCASE ACRONYMS (NASA, FAQ, OK).
+Hyper-linked text, semi-colons; colons: and a trailing space 
+Apostrophes in names: O'Brien, d'Artagnan, l'Hôpital, 'Alī
+The file C:\Users\name\Desktop\a.txt is 1.5 MB (approx.).
+He said "it's" then 'won't' then "we'll see", ok?
+Bullet:	- one
+	- two
+	- three
+No, no, no: the answer is no; nothing else. (No.)
+Parenthetical (nested (deep (deeper)) markers) and [brackets {braces}].
+An ellipsis… and an honest-to-goodness em-dash—plus a hyphen-
+Re: your Fwd: Fwd: message #12345 [SPAM] (2025-01-02 03:04:05 +0000)

@@ -1,0 +1,17 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "First line"
+    },
+    {
+     "type": "text",
+     "text": "Second line"
+    }
+   ]
+  }
+ ]
+}

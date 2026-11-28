@@ -1,0 +1,25 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "u"
+  }
+ ],
+ "tools": [
+  {
+   "function": {
+    "name": "h",
+    "parameters": {
+     "type": "object"
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "i",
+    "description": "D"
+   }
+  }
+ ]
+}

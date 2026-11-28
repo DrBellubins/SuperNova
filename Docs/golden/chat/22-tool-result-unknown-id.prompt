@@ -1,0 +1,8 @@
+<|im_start|>user
+u<|im_end|>
+<|im_start|>user
+<tool_response>
+resp
+</tool_response><|im_end|>
+<|im_start|>assistant
+<think>

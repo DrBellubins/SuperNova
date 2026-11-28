@@ -15,6 +15,10 @@ use sn_core::budget;
 use sn_core::gguf::Gguf;
 use sn_core::plan::{Hyperparams, Plan};
 
+mod chat;
+mod serve;
+mod text;
+
 const USAGE: &str = "\
 sn — SuperNova inference engine
 
@@ -43,8 +47,13 @@ usage:
   sn gpu route --model M --dump DIR        the fused route vs Phase 2 stage dumps
                                          (dump with: sn ref --dump DIR --dump-only mhc.,l.,l_out.,gdn.,ffn.)
 
-Token ids come from the reference tokenizer for now (`Tools/tok --ids`); the GGUF BPE tokenizer
-is Phase 10 work (Docs/design-plan.md §7).
+  sn tokenize --model M [--no-parse-special] [--join] [--stats] [file...]
+                                         text -> token ids (Phase 10.1); stdin when no file
+  sn detokenize --model M [ids-file]      token ids -> bytes (Phase 10.1)
+  sn tokens --model M [--sample TEXT]     vocabulary facts: specials, kinds, counts
+
+Text is tokenised by SuperNova's own GGUF BPE; `Tools/tok` and `Tools/detok` are the oracles it is
+measured against, not the implementation (Docs/design-plan.md §7 Phase 10.1).
 ";
 
 fn main() {
@@ -96,6 +105,11 @@ fn run(argv: &[String]) -> sn_core::Result<String> {
         Some("gpu") => cmd_gpu(&positional, &opt_val),
         Some("bench") => hip::cmd_bench(&positional, opt_val),
         Some("deq") => cmd_deq(&positional, opt_val),
+        Some("tokenize") => text::cmd_tokenize(&positional, opt_val, flag),
+        Some("detokenize") => text::cmd_detokenize(&positional, opt_val),
+        Some("tokens") => text::cmd_tokens(&positional, opt_val),
+        Some("chat") => chat::cmd_chat(argv, opt_val),
+        Some("serve") => serve::cmd_serve(&positional, opt_val),
         Some(cmd) => Err(sn_core::Error::msg(format!(
             "unknown command '{cmd}' (try: sn --help)"
         ))),

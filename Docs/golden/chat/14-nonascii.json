@@ -1,0 +1,12 @@
+{
+ "messages": [
+  {
+   "role": "system",
+   "content": "你是一个有帮助的助手。"
+  },
+  {
+   "role": "user",
+   "content": "こんにちは — café ☕ 😊 é\n\ttabs too"
+  }
+ ]
+}

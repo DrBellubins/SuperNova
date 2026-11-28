@@ -1,0 +1,12 @@
+{
+ "messages": [
+  {
+   "role": "system",
+   "content": "Answer briefly."
+  },
+  {
+   "role": "user",
+   "content": "What is 2+2?"
+  }
+ ]
+}

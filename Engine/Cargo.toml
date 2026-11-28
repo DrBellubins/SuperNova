@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/sn-core", "crates/sn-cli", "crates/sn-hip"]
+members = ["crates/sn-core", "crates/sn-serve", "crates/sn-cli", "crates/sn-hip"]
 
 [workspace.package]
 version = "0.1.0"

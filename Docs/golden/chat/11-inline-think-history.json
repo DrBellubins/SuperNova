@@ -1,0 +1,16 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "2+2?"
+  },
+  {
+   "role": "assistant",
+   "content": "<think>Two and two make four.</think>4"
+  },
+  {
+   "role": "user",
+   "content": "and 5+5?"
+  }
+ ]
+}

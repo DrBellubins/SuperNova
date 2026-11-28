@@ -960,6 +960,67 @@ token rows the tiled path is bound by per-index weight fill and was built for T 
 
 ### Phase 10 · Text, chat, and the OpenAI‑compatible surface (8–12 days)
 
+*Status (2026‑11‑28, 10.1 and 10.2 closed; 10.3–10.5 not started).*
+
+**10.1 — done.** `Engine/crates/sn-core/src/{text,vocab,bpe}.rs` (plus the generated
+`unicode_tbl.rs`, from `Tools/gen-unicode-table.py`) and `sn tokenize|detokenize|tokens`. The gate is
+`python3 Tools/text-check.py --load-corpus --freeze -q` → 15 corpus files / 12 388 ids id‑identical to
+`Tools/tok` in both `parse_special` modes, and `sn detokenize ∘ sn tokenize` returns the corpus bytes
+exactly. `Engine/crates/sn-core/tests/phase10.rs` re‑checks that from the frozen `Docs/golden/text/ids.tsv`
+on a box without the fork.
+
+**10.2 — done.** `Engine/crates/sn-core/src/chat.rs` renders the checkpoint's ChatML framing directly;
+no jinja engine. Its rule table *is* the module's documentation, and every rule names the corpus case
+that establishes it. The oracle is `Tools/chat-ref.cpp` (the fork's `common_chat_templates_*` +
+`common/jinja`, i.e. the GGUF's own template), the corpus is the 33 requests of
+`Tools/gen-chat-corpus.py` under `Docs/golden/chat/`, and the gate is
+`python3 Tools/chat-check.py` (33/33 byte‑identical, 6 of them refusals) — `--freeze` rewrites the
+reference from the fork, `--vs-oracle` compares live, and the same files are checked in
+`phase10::chat_corpus_matches_the_frozen_prompts` without the fork. `sn chat --render` is the CLI
+front end. Nothing in that toolchain prints the template verbatim: `Tools/esc.py` makes the marker
+pieces inert, because they read as the end of a turn — that ended a session mid‑implementation, and the
+renderer builds its markers from names for the same reason.
+
+Four things the measured template does that the plan above did not assume, all now encoded:
+
+* an assistant history turn renders a thinking block **only** if it has tool calls or is the last turn
+  of the loop; otherwise `reasoning_content` is dropped (`10`, `11`). The reasoning may instead arrive
+  inline inside `content` and is split out and re‑rendered (`20`).
+* `continue_final_message` defaults to **off**, not to `!add_generation_prompt` (server-common.cpp:1594),
+  and the template has no `continue_final_message` variable at all — a continuation is the closed
+  thinking frame without its terminator, content only: no blank line, and the calls already made are
+  not re‑emitted (`15`, `26`, `28`).
+* the request layer refuses, in the reference's own words, a continuation next to
+  `add_generation_prompt`, a continuation of a turn with tool calls, and two assistant turns at the end
+  (`chat::check_request`); separately, a tool entry with a missing or non‑`"function"` `type` and an
+  assistant message with neither `content` nor `tool_calls` are parse errors (`29`, `18`).
+* a rendered tool call is written with Python‑style values (`True`, `{"k": "v"}`, `[1, 2]`) and the
+  arguments' own key order; the `<tools>` block is a normalised `{"type": "function", …}` with
+  `"description": ""` filled in, dumped with `", "`/`": "` separators (`04`, `20`, `21`).
+
+`Engine/crates/sn-core/src/json.rs` (ordered objects, strict parse, `dump`/`pretty`/`dump_spaced`) is the
+JSON layer the server uses.
+
+**10.3 — transport done, generation not.** `Engine/crates/sn-serve` is the HTTP half: a request parser
+that reports "incomplete" rather than guessing (`parse`), one pure `handle(info, tokenizer, request) ->
+Response` (unit-tested without a socket), and `sn serve M --host H --port P` as the accept loop —
+sequential on purpose, because one model and one KV cache serialize requests anyway. Served and
+curl‑verified against the checkpoint: `/health` (the literal `OK`), `/models` + `/v1/models`, `/props`
+(eos 248046, `n_vocab`, `n_ctx`, `add_bos_token:false`, `llama_chat_apply_template:"internal"`),
+`/tokenize` (with `inverse` in both directions), `/detokenize`, `/apply-template`; errors in
+`{"error":{"message","type","param","code"}}`; 404 off the list; the generation endpoints answer 501
+naming 10.4 as the reason. `Engine/crates/sn-serve/tests/served_template.rs` runs the 33 chat requests
+through that layer: 23 prompts byte‑identical **through the JSON envelope**, 5 template 400s, 5
+request‑layer 400s — and the split is real: `continue_final_message:true` with the default
+`add_generation_prompt:true` is a 400 in llama.cpp before the template is consulted, which is why those
+cases have a frozen `.prompt` and are still refused over the wire.
+
+**10.4, 10.5 and the rest of 10.3 remain**: `/v1/chat/completions` + `/v1/completions` and SSE, stop ids
+and stop sequences (`chat::stop_ids`/`stop_sequences` exist), samplers and `logprobs` on device, CORS /
+API keys / chunked transfer if any client needs them, sessions, `Tools/openai-check.py`, and CI. Test
+state: `cargo test --workspace` green except the Phase 9 accept‑rate tripwire; `cargo clippy
+--workspace --all-targets` 0.
+
 The contract is `llama-server`'s, not a re‑interpretation of it. The reference of record is
 `llama.cpp-opensensenova/tools/server/README.md` ("API Endpoints" + "OpenAI‑compatible API Endpoints") and,
 for free, `tools/server/tests/unit/*.py` — the fork's own behaviour tests. The two clients this phase is

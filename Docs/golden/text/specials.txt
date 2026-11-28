@@ -1,0 +1,13 @@
+<|im_start|>user
+hello<|im_end|>
+<|im_end|> and again <|im_end|>
+text with <tool_call> inside </tool_call> it
+<think>reasoning</think> answer
+<tool_response>result</tool_response>
+<|endoftext|>
+<|im_start|>
+not special: < | im_start | > or <| im_start |>
+<|vision_start|><|image_pad|><|vision_end|>
+nested-looking: <<|im_start|>>
+<|fim_prefix|>a<|fim_middle|>b<|fim_suffix|>
+<tool_call> and <|im_start|> mixed

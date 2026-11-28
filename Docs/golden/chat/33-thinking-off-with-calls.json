@@ -1,0 +1,41 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "u"
+  },
+  {
+   "role": "assistant",
+   "tool_calls": [
+    {
+     "id": "c",
+     "type": "function",
+     "function": {
+      "name": "g",
+      "arguments": "{\"z\": \"1\"}"
+     }
+    }
+   ]
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "g",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "z": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "z"
+     ]
+    }
+   }
+  }
+ ],
+ "enable_thinking": false
+}

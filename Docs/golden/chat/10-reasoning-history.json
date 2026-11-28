@@ -1,0 +1,17 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "2+2?"
+  },
+  {
+   "role": "assistant",
+   "content": "4",
+   "reasoning_content": "Two and two make four."
+  },
+  {
+   "role": "user",
+   "content": "and 5+5?"
+  }
+ ]
+}

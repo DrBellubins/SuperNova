@@ -1,0 +1,14 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "u"
+  },
+  {
+   "role": "assistant",
+   "content": "2",
+   "reasoning_content": "WHY"
+  }
+ ],
+ "continue_final_message": true
+}
