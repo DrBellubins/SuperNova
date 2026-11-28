@@ -5,7 +5,7 @@ use std::ffi::c_void;
 
 use sn_core::error::{Error, Result};
 
-use crate::hip::{check, Device, HipEvent, HipFunction, HipGraph, HipGraphExec, HipStream, MEMCPY_HOST_TO_DEVICE};
+use crate::hip::{check, Device, HipApi, HipEvent, HipFunction, HipGraph, HipGraphExec, HipStream, MEMCPY_DEVICE_TO_HOST, MEMCPY_HOST_TO_DEVICE};
 use crate::kernels::Kernel;
 
 /// A kernel argument, stored in an 8-byte slot. On a little-endian host a `u32`/`i32`/`f32` argument
@@ -88,9 +88,10 @@ pub enum OpKind {
 
 impl Op {
     pub fn describe(&self) -> String {
+        let label = self.label.as_str();
         match &self.kind {
             OpKind::Kernel { symbol, grid, block, shared, args, .. } => format!(
-                "kernel {symbol} grid={}x{}x{} block={}x{}x{} shared={shared} args={}",
+                "kernel {symbol} @{label} grid={}x{}x{} block={}x{}x{} shared={shared} args={}",
                 grid[0],
                 grid[1],
                 grid[2],
@@ -126,6 +127,21 @@ impl<'a> ProgramBuilder<'a> {
         shared: u32,
         args: &[Arg],
     ) -> Result<&mut ProgramBuilder<'a>> {
+        self.kernel_sym(label, label, k, grid, shared, args)
+    }
+
+    /// As `kernel`, with the **image symbol** carried separately from the human label. A trace that
+    /// prints only the label cannot answer "which kernel actually ran here" - and the label is the
+    /// same string for the tiled GEMM and the row GEMV it replaced.
+    pub fn kernel_sym(
+        &mut self,
+        label: &str,
+        symbol: &str,
+        k: &Kernel,
+        grid: [u32; 3],
+        shared: u32,
+        args: &[Arg],
+    ) -> Result<&mut ProgramBuilder<'a>> {
         if grid.contains(&0) {
             return Err(Error::msg(format!("{label}: grid {grid:?} has a zero dimension")));
         }
@@ -136,7 +152,7 @@ impl<'a> ProgramBuilder<'a> {
             label: label.to_string(),
             kind: OpKind::Kernel {
                 func: k.func,
-                symbol: label.to_string(),
+                symbol: symbol.to_string(),
                 grid,
                 block: k.block,
                 shared,
@@ -393,6 +409,46 @@ pub fn timed_launch(dev: &Device, stream: HipStream, program: &Program, trace: T
             Ok(ms)
         }
     }
+}
+
+/// `SN_DEBUG_OPS`: run the program one op at a time, printing each label and synchronising after
+/// it. A device memory fault is reported asynchronously, so the whole 600-op program looks like the
+/// culprit; stepping names the op that faulted. Used by both program paths (the decode program at
+/// open, and a prefill/verify/MTP program compiled while generating).
+pub fn stepped_launch(
+    dev: &Device,
+    stream: HipStream,
+    program: &Program,
+    on_op: &mut dyn FnMut(usize),
+) -> Result<()> {
+    for (i, op) in program.ops().iter().enumerate() {
+        eprintln!("op {i}: {}", op.describe());
+        launch_one(dev, stream, op)?;
+        check("op sync", dev.api.hipStreamSynchronize.unwrap()(stream), &dev.api)?;
+        on_op(i);
+    }
+    Ok(())
+}
+
+/// Debug helper for `stepped_launch`'s callback: read `n` words back from a device address.
+/// A program that reads an input nobody staged faults far from the op that clobbered it, and the
+/// only way to see that is to look at the input after every op.
+pub fn dump_u32(api: &HipApi, addr: u64, n: usize) -> Vec<u32> {
+    let mut v = vec![0u32; n];
+    let r = check(
+        "op readback",
+        api.hipMemcpy.unwrap()(
+            v.as_mut_ptr() as *mut c_void,
+            addr as *const c_void,
+            v.len() * 4,
+            MEMCPY_DEVICE_TO_HOST,
+        ),
+        api,
+    );
+    if r.is_err() {
+        return vec![0; n];
+    }
+    v
 }
 
 fn launch_one(dev: &Device, stream: HipStream, op: &Op) -> Result<()> {

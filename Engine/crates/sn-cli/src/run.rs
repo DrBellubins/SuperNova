@@ -144,6 +144,14 @@ pub fn cmd_run(positional: &[String], opt_val: &dyn Fn(&str) -> Option<String>) 
             ))),
         },
     };
+    if cfg.n_draft + 1 > sn_hip::gemm::MAX_ROW_GEMV_ROWS {
+        return Err(Error::msg(format!(
+            "--draft {} needs a verify program of {} token rows; the row GEMVs carry at most {} (gemm::MAX_ROW_GEMV_ROWS = SN_ROWS_MAX in phase5.hip)",
+            cfg.n_draft,
+            cfg.n_draft + 1,
+            sn_hip::gemm::MAX_ROW_GEMV_ROWS
+        )));
+    }
     if opt_val("--accept").is_some() && cfg.n_draft == 0 {
         return Err(Error::msg("--accept only means something with --draft K"));
     }

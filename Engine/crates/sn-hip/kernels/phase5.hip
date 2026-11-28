@@ -559,11 +559,31 @@ extern "C" __global__ void sn_gemv_f32(const float* __restrict__ W, const float*
 // `Docs/bench.md` §3.4), while the GEMV's cost per weight byte is unchanged.
 //
 // `xstride`/`ystride` are in **floats**, token-major, exactly the convention the chunk program and
-// `sn_gemm_*` already use. `T <= 4` is what a draft chain can ask for; anything else returns
-// without writing, because a silently skipped launch is a wrong number (see `sn_argmax_rows_f32`).
+// `sn_gemm_*` already use. `T` is the number of token rows one weight pass serves: a speculative verify asks for
+// `n_draft + 1` of them. `SN_ROWS_MAX` is the ceiling and `prefill::MAX_ROW_GEMV_ROWS` mirrors it in
+// Rust, so a program that would exceed it is refused at compile time instead of launched: a skipped
+// launch leaves the *previous* numbers in the output buffer, which is the worst kind of wrong (a
+// `--draft 4` run reported 0 % acceptance and a plausible top-1 before that guard existed).
 // ---------------------------------------------------------------------------------------------
 
-#define SN_ROWS_MAX 4
+#define SN_ROWS_MAX 8
+
+// One row count, end to end. The accumulators are sized `N`, not `SN_ROWS_MAX`: sized to the
+// ceiling, a two-row verify keeps eight accumulators live and measures 44 % slower at the ffn_down
+// shape than the same kernel sized to four, which is exactly the amortisation this kernel exists to
+// provide. `red`/`ystride`/`row`/`in_row` are the caller's; the store is the group sum the
+// single-row GEMV does, unchanged.
+#define SN_ROWS_CASE(N, DOT_CALL)                                                     \
+    case N: {                                                                         \
+        float acc[N];                                                                 \
+        DOT_CALL;                                                                     \
+        for (int t_ = 0; t_ < N; t_++) {                                              \
+            const float v_ = sn_row_group_sum(acc[t_], red, warps_per_row);            \
+            if (((in_row >> 5) == 0) && ((threadIdx.x & 31) == 0))                     \
+                y[(size_t)t_ * (size_t)ystride + (size_t)row] = v_;                    \
+        }                                                                             \
+    } break;
+
 
 extern "C" __global__ void sn_gemv_q4_k_rows(const unsigned char* __restrict__ W, const float* __restrict__ x,
                                              float* __restrict__ y, int k, int n, int T, long xstride, long ystride,
@@ -575,21 +595,18 @@ extern "C" __global__ void sn_gemv_q4_k_rows(const unsigned char* __restrict__ W
     const int row = (int)blockIdx.x * rows_per_wg + (int)threadIdx.x / threads_per_row;
     if (row >= n) return;
     const int in_row = (int)threadIdx.x % threads_per_row;
-    float acc[SN_ROWS_MAX];
-#pragma unroll
-    for (int t = 0; t < SN_ROWS_MAX; t++) acc[t] = 0.0f;
     const unsigned char* wr = W + (size_t)row * (size_t)((k / SN_QK_K) * SN_Q4K_BLOCK);
     // One instantiation per token count, so the per-token accumulator arrays stay register-sized
     // and the arithmetic order per token is the single-row one (bit-identical, which is the gate).
     switch (T) {
-        case 1: sn_q4k_row_dot_n<1>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc); break;
-        case 2: sn_q4k_row_dot_n<2>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc); break;
-        case 3: sn_q4k_row_dot_n<3>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc); break;
-        default: sn_q4k_row_dot_n<4>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc); break;
-    }
-    for (int t = 0; t < T; t++) {
-        const float v = sn_row_group_sum(acc[t], red, warps_per_row);
-        if (((in_row >> 5) == 0) && ((threadIdx.x & 31) == 0)) y[(size_t)t * (size_t)ystride + row] = v;
+        SN_ROWS_CASE(1, sn_q4k_row_dot_n<1>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
+        SN_ROWS_CASE(2, sn_q4k_row_dot_n<2>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
+        SN_ROWS_CASE(3, sn_q4k_row_dot_n<3>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
+        SN_ROWS_CASE(4, sn_q4k_row_dot_n<4>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
+        SN_ROWS_CASE(5, sn_q4k_row_dot_n<5>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
+        SN_ROWS_CASE(6, sn_q4k_row_dot_n<6>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
+        SN_ROWS_CASE(7, sn_q4k_row_dot_n<7>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
+        SN_ROWS_CASE(8, sn_q4k_row_dot_n<8>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
     }
 }
 
@@ -603,19 +620,16 @@ extern "C" __global__ void sn_gemv_q6_k_rows(const unsigned char* __restrict__ W
     const int row = (int)blockIdx.x * rows_per_wg + (int)threadIdx.x / threads_per_row;
     if (row >= n) return;
     const int in_row = (int)threadIdx.x % threads_per_row;
-    float acc[SN_ROWS_MAX];
-#pragma unroll
-    for (int t = 0; t < SN_ROWS_MAX; t++) acc[t] = 0.0f;
     const unsigned char* wr = W + (size_t)row * (size_t)((k / SN_QK_K) * SN_Q6K_STRIDE);
     switch (T) {
-        case 1: sn_q6k_row_dot_n<1>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc); break;
-        case 2: sn_q6k_row_dot_n<2>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc); break;
-        case 3: sn_q6k_row_dot_n<3>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc); break;
-        default: sn_q6k_row_dot_n<4>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc); break;
-    }
-    for (int t = 0; t < T; t++) {
-        const float v = sn_row_group_sum(acc[t], red, warps_per_row);
-        if (((in_row >> 5) == 0) && ((threadIdx.x & 31) == 0)) y[(size_t)t * (size_t)ystride + row] = v;
+        SN_ROWS_CASE(1, sn_q6k_row_dot_n<1>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
+        SN_ROWS_CASE(2, sn_q6k_row_dot_n<2>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
+        SN_ROWS_CASE(3, sn_q6k_row_dot_n<3>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
+        SN_ROWS_CASE(4, sn_q6k_row_dot_n<4>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
+        SN_ROWS_CASE(5, sn_q6k_row_dot_n<5>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
+        SN_ROWS_CASE(6, sn_q6k_row_dot_n<6>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
+        SN_ROWS_CASE(7, sn_q6k_row_dot_n<7>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
+        SN_ROWS_CASE(8, sn_q6k_row_dot_n<8>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
     }
 }
 
@@ -629,19 +643,16 @@ extern "C" __global__ void sn_gemv_f32_rows(const float* __restrict__ W, const f
     const int row = (int)blockIdx.x * rows_per_wg + (int)threadIdx.x / threads_per_row;
     if (row >= n) return;
     const int in_row = (int)threadIdx.x % threads_per_row;
-    float acc[SN_ROWS_MAX];
-#pragma unroll
-    for (int t = 0; t < SN_ROWS_MAX; t++) acc[t] = 0.0f;
     const float* wr = W + (size_t)row * (size_t)k;
     switch (T) {
-        case 1: sn_f32_row_dot_n<1>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, acc); break;
-        case 2: sn_f32_row_dot_n<2>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, acc); break;
-        case 3: sn_f32_row_dot_n<3>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, acc); break;
-        default: sn_f32_row_dot_n<4>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, acc); break;
-    }
-    for (int t = 0; t < T; t++) {
-        const float v = sn_row_group_sum(acc[t], red, warps_per_row);
-        if (((in_row >> 5) == 0) && ((threadIdx.x & 31) == 0)) y[(size_t)t * (size_t)ystride + row] = v;
+        SN_ROWS_CASE(1, sn_f32_row_dot_n<1>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, acc));
+        SN_ROWS_CASE(2, sn_f32_row_dot_n<2>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, acc));
+        SN_ROWS_CASE(3, sn_f32_row_dot_n<3>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, acc));
+        SN_ROWS_CASE(4, sn_f32_row_dot_n<4>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, acc));
+        SN_ROWS_CASE(5, sn_f32_row_dot_n<5>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, acc));
+        SN_ROWS_CASE(6, sn_f32_row_dot_n<6>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, acc));
+        SN_ROWS_CASE(7, sn_f32_row_dot_n<7>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, acc));
+        SN_ROWS_CASE(8, sn_f32_row_dot_n<8>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, acc));
     }
 }
 

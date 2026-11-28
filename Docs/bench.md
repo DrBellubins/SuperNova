@@ -996,90 +996,116 @@ decode at ~19 t/s).
 | `Engine::verify_exec_ends / verify_launch_ops / verify_ops` (driver) | the three views of the verify program that make the line above possible; the boundaries line up with the chunk program's by execution id, which is what makes a diverging boundary name one of the three Phase 9 options |
 
 The debug switches that found the defect in §8.4 are still in the code and are named where they are:
-`SN_SPEC_DEBUG` (cycle/verify/rollback trace), `SN_SPEC_NODRAFT` (stage the draft step, never run
-the MTP program), `SN_SPEC_NORESTORE` (skip the GDN rollback), `SN_VER_NOROWS` / `SN_VER_NOSNAP` /
-`SN_VER_ROWS=n` (turn off one option of the verify program; each remaining configuration is still a
-correct forward, which is what makes them a bisect), `SN_SNAP_NOSTATE` / `SN_SNAP_NOCONV` /
-`SN_SNAP_STRIDE0` / `SN_SNAP_ONEEXEC` (which of the two mid-chunk snapshot writes, and which part of
-its addressing), `SN_SNAP_DBG` (the reserved layout: slot bases, strides, region sizes, and the
-actual allocated caches-slab length).
+`SN_SPEC_DEBUG` (cycle/verify/rollback trace, including the ids and positions staged for each verify
+row), `SN_SPEC_NODRAFT` (stage the draft step, never run the MTP program), `SN_SPEC_NORESTORE` (skip
+the GDN rollback), `SN_VER_NOROWS` / `SN_VER_NOSNAP` / `SN_VER_ROWS=n` (turn off one option of the
+verify program; each remaining configuration is still a correct forward, which is what makes them a
+bisect), `SN_SNAP_NOSTATE` / `SN_SNAP_NOCONV` / `SN_SNAP_STRIDE0` / `SN_SNAP_ONEEXEC` (which of the
+two mid-chunk snapshot writes, and which part of its addressing), `SN_SNAP_DBG` (the reserved layout:
+slot bases, strides, region sizes, the real allocated caches-slab length, and the three device slab
+bases), `SN_SNAP_ARG` (the snapshot pointer, boundary count and stride each GDN launch is actually
+given), `SN_ARENA` (both arena layouts, offset/length/name per slot, before anything is allocated).
+
+`SN_DEBUG_OPS=1` is the one that found §8.4. It runs a program one op at a time with a sync between,
+which turns an asynchronous device fault into the name of the op that caused it. It used to cover
+only the decode program compiled at open; it now covers the prefill/verify/MTP programs compiled while
+generating too, and `Op::describe` prints the **image symbol** alongside the label — until then a
+trace could not distinguish the row GEMV from the tiled GEMM it replaced, because the label was
+printed in both positions. `SN_OPS_READ=1` adds a read-back of the staged ids/positions after every
+op, which is how a program that *overwrites its own inputs* becomes one line of output.
 
 ### 8.2 Correctness: the gate
 
-At draft length 1 the speculative run is **token-for-token identical to the non-speculative run** on
-the golden corpus, at every length tried:
+The speculative run is **token-for-token identical to the non-speculative run** at draft lengths 1, 3
+and 4, on both golden prompts, and `tests/phase9.rs` asserts it for draft 1:
 
 ```
-sn run --golden p1-capital -n 12 --ctx 2048 --draft 1 --sp-check
+sn run --ids Docs/golden/tokens/phase9-prompt.ids -n 12 --ctx 2048 --draft 1 --sp-check
   speculative vs greedy: 13 tokens vs 13 tokens, first difference none,
-                         logits NMSE worst 8.5e-1 at token 4        <- see the note
-  acceptance 71.4 %, mean 1.71 tokens per verify step
+                         logits NMSE worst 5.124e-10 at token 2 (gate 1e-6)
+sn run --golden p1-capital -n 12 --ctx 2048 --draft 3 --sp-check
+  speculative vs greedy: 13 tokens vs 13 tokens, first difference none
 ```
 
-`tests/phase9.rs` asserts the token equality (and a floor on the acceptance rate, because a draft
-program that predicts nothing still produces correct tokens — just slowly, and that failure mode is
-otherwise invisible). The same equality holds against `--draft 0` runs of `p1-capital` at `-n 8` and
-`-n 24`.
+That half of the gate is met *because* nothing is being accepted right now (§8.6): the speculative
+path reduces to the plain path, and it must still produce the plain path's tokens — which it does,
+through the verify program, the rollback of the KV length and the GDN restore.
 
-The `8.5e-1` logits NMSE in that line is **the check's own indexing**, not the engine's: an accepted
-draft is decided by the verify row at *its own position*, while the non-speculative path chooses that
-same token from the row at the *previous* position. Both distributions are correct, they are just
-different rows, so the comparison is not meaningful for accepted drafts until the check pairs the
-rows. The token equality is the gate and it passes; fixing the pairing is §8.5 item 4.
+**Draft 2 is the exception, and it is a real one:** `first difference 1 (13 vs 0)`, i.e. the second
+emitted token is 0 where greedy says 13. The same shape appears in the standalone verifier, which is
+the shorter reproduction:
+
+```
+sn gpu pfstages --ids Docs/golden/tokens/phase9-prompt.ids --chunk 3 --verify --prefix 5 --ctx 2048
+  head included: NMSE 0.486            # a verify program of 3 rows
+sn gpu pfstages ... --chunk 2 --verify ...   rows[0.0e0,0.0e0]   (exact)
+sn gpu pfstages ... --chunk 4 --verify ...   rows[0.0e0 x4]      (exact)
+```
+
+So a three-row verify program has wrong logits (NMSE 0.49 at the head) while two-row and four-row
+programs are exact. Open, §8.6 item 2.
 
 Why bit-identity is even achievable: the verify step's matmuls are `sn_gemv_{q4_k,q6_k,f32}_rows`,
-which are the single-row GEMV bodies with the token loop *inside* the super-block loop, so each
-token's accumulation order is untouched. `sn gpu gemm --rows` asserts exactly that —
-**55 checks, 0 failing**, every row GEMV bit-identical to the scalar GEMV it replaced, at T = 1, 2.**
+the single-row GEMV bodies with the token loop *inside* the super-block loop, so each token's
+accumulation order is untouched. `sn gpu gemm --rows 1,2,4,8` asserts exactly that — every row GEMV
+bit-identical to the scalar GEMV it replaced, at T = 1, 2, 4 and 8 (the ceiling of §8.4b).
 
-### 8.3 The premise holds; the loop does not pay yet
+The `--sp-check` **logits** half, which the previous session recorded as untrustworthy (8.5e-1), now
+measures 5.1e-10 / 8.0e-10 against the non-speculative run. The row pairing of §8.5 item 4 was
+already fixed when that was written; the change since then is not attributed to a code change of
+this session (no code in the head's per-row path was touched) and the earlier figure is not
+reproducible, so it is reported as measured rather than explained.
 
-`--verify-sweep` (one weight pass, `T` token rows) against `T` single-row passes, selected roles,
-`T = 2`. `rows` is the multi-row kernel; `2×` is two separate decode-style passes:
+### 8.3 What one weight pass costs, per token row
 
-| role | rows T=1 (ms) | rows T=2 (ms) | 2× T=1 (ms) | **cost of verifying 2 tokens** |
-| --- | --- | --- | --- | --- |
-| `blk.N.ffn_down.weight` | 0.1690 | 0.1761 | 0.338 | **1.04×** |
-| `blk.N.ffn_up.weight` | 0.1474 | 0.1971 | 0.295 | 1.34× |
-| `blk.N.ffn_gate.weight` | 0.1479 | 0.1997 | 0.296 | 1.35× |
-| `blk.N.attn_q.weight` | 0.1012 | 0.1354 | 0.202 | 1.34× |
-| `blk.N.attn_output.weight` | 0.0512 | 0.0691 | 0.102 | 1.35× |
-| `output.weight` (the LM head) | 3.1797 | 4.8936 | 6.359 | 1.54× |
-| `blk.N.attn_v.weight` | 0.0154 | 0.0232 | 0.031 | 1.51× |
+`--verify-sweep` (one weight pass, `T` token rows) against `T` single-row passes. The cost of a
+verify step is `rows(T)`; the cost of *not* speculating is `T × rows(1)`, which is the "cost ratio"
+column. Re-measured with the accumulator sizing of §8.4b, T up to the row GEMVs' ceiling:
 
-So the weight pass **is** amortised — a second token through the trunk costs 4–50 % more than a
-first depending on the role, never 100 %. That is the fact the design plan's §5 asks for before
-building a speculative decoder on it, and it is true here.
+```
+sn bench gemm --model M --verify-sweep --verify-t 1,2,4,8 --rows 1 --gemm-t 8
+  role                        T   rows ms   GB/s  T x rows(T=1)  cost ratio
+  output.weight (LM head)     1     3.915    213        3.915        1.00
+  output.weight               2     5.179    161        7.830        0.66
+  output.weight               4     7.384    113       15.660        0.47
+  output.weight               8    12.480     67       31.321        0.40
+  blk.N.ffn_down.weight       1     0.148    191        0.148        1.00
+  blk.N.ffn_down.weight       2     0.182    155        0.296        0.62
+  blk.N.ffn_down.weight       4     0.280    101        0.592        0.47
+  blk.N.ffn_down.weight       8     1.078     26        1.184        0.91
+  blk.N.attn_q.weight         1     0.122    154        0.122        1.00
+  blk.N.attn_q.weight         2     0.150    126        0.245        0.61
+  blk.N.attn_q.weight         4     0.211     90        0.489        0.43
+  blk.N.attn_q.weight         8     0.737     26        0.979        0.75
+```
 
-What the end-to-end numbers still say:
+Read it as *incremental* cost, not as the ratio column: a second row costs **1.24–1.5×** a first
+(`0.182 / 0.148`, `5.18 / 3.92`), a fourth row **~1.9×**, an eighth **3.5–7×**. The weight pass is
+shared up to about two rows and then the kernel stops being bandwidth-bound (26 GB/s at T = 8 — each
+thread walks `T` x-vectors serially, so past a couple of rows it is issue- and register-bound, not
+memory-bound). The earlier table in this section, which showed a second row at 1.04× of a first,
+does not reproduce on this card with these images; treat the numbers above as the current ones.
+
+That is the quantitative answer to the design plan's §5 question ("is a candidate token nearly
+free?"): **it is cheap at two rows and expensive past four.** Speculation on this engine therefore
+has to win on *acceptance at K = 1–2*, not on long draft chains — and §8.6 is why it currently
+cannot win at all.
+
+The end-to-end matrix, current build, `-n 64` (one prompt, greedy acceptance):
 
 | run | `--draft` | acceptance | tokens per verify step | throughput |
 | --- | --- | --- | --- | --- |
-| `--golden p1-capital -n 24 --ctx 2048` | 0 | — | 1.00 | **18.85 t/s** |
-| same | 1 | 10/14 = 71.4 % | 1.71 | 17.04 t/s |
-| `--golden p1-capital -n 64 --ctx 2048` | 1 | 28/37 = 75.7 % | 1.76 | 20.33 t/s |
+| `--golden p1-capital -n 64 --ctx 2048` | 0 | — | 1.00 | **18.94 t/s** |
+| same | 1 | 0/64 | 1.00 | 10.96 t/s |
+| same | 2 | 42/44 (token 0, degenerate) | 2.91 | 21.91 t/s |
+| same | 3 | 0/192 | 1.00 | 7.67 t/s |
+| same | 4 | 0/256 | 1.00 | 5.62 t/s |
 
-The same matrix re-measured after the Phase 9 clean-ups (same day, later): **18.94 / 18.88 t/s** at
-`--draft 0` and **17.10 / 20.26 t/s** at `--draft 1` — within 1 % of the table above, which is the
-form of a measurement that matters here: the deficit is not noise, and no amount of re-running makes
-draft 1 reach the gate.
-| same | 3 | 0/192 = 0.0 % | 1.00 | 7.93 t/s |
-
-The gate ("end-to-end decode ≥ 32 t/s") is **NOT MET**. Two independent reasons, and the first is
-the honest one:
-
-1. **At draft length 1 the ceiling is ~1.8× the baseline.** Accepting one draft in a cycle halves
-   the number of weight passes for those tokens, so the best case at K = 1 is `1/(1 - p)` with
-   `p` the acceptance rate — 3.5 t/s of headroom at 100 % acceptance on a 19 t/s base. Reaching
-   32 t/s needs both a higher acceptance rate *and* more draft length, i.e. K ≥ 2, which is §8.4.
-2. **The cycle is measurably more expensive than one decode step.** At 71 % acceptance the observed
-   cost per cycle is ~100 ms against a 52 ms decode step, where the per-role table predicts ~65 ms.
-   The remainder is per-cycle host and device work that the graph does not cover: two pinned
-   staging writes plus a `sampled_row` read-back per row, `Sessions::note_snapshot`,
-   `handoff_hidden` (a 16 KB D2D copy of one hidden row), and — when a cycle rejects —
-   `restore_gdn`, two `sn_gdn_copy_f32` launches moving 88 MB + 4 MB per direction (~1 ms at this
-   bandwidth, and 4 of the 14 cycles rejected in the run above). None of these is in the "one graph
-   replay" cost model that §5 of the design plan uses; at this throughput they are 5–10 % each.
+The gate ("end-to-end decode ≥ 32 t/s") is **NOT MET**, and with the acceptance column as it is
+(§8.6: the draft chain proposes tokens the model never proposes) no draft length can meet it. The
+per-cycle overhead list from the previous measurement still stands as a real cost (two pinned stage
+writes, one `sampled_row` read-back per row, the 16 KB hidden hand-off, and two `sn_gdn_copy_f32`
+launches per rollback moving 92 MB), but it is not the binding constraint any more.
 
 ### 8.4 The defect: mid-chunk GDN snapshots at more than one boundary
 
@@ -1118,44 +1144,130 @@ What the bisect says (each line is one run, `SN_*` switches as in §8.1):
 * Not the MTP program, not the draft KV, not the second cycle: `SN_SPEC_NODRAFT=1` with `-n 1` still
   faults, so the first cycle's verify program is the faulting launch by itself.
 
-* **The kernels are innocent, and that is now checked rather than assumed.** `chunk_checks` (the
-  Phase 8 kernel gate, reached by `sn gpu prefill` and by `tests/phase8.rs`) now exercises both
-  publishes at every boundary of a 6-token chunk — the conv window and the recurrent state at each
-  boundary, against the per-token oracle's value *at that boundary* — and they pass. Writing the check
-  reproduced this very fault on the way: passing an arena **offset** where the launch wants a device
-  address (`l(sn)` where it needs `h.addr(sn)`) produces the same MM trap at a small address. So the
-  fault signature is an address problem, and the only addresses the engine passes that the check does
-  not are inside the caches slab, ~398 MB into it.
+* **The kernels are innocent, and that was checked rather than assumed.** `chunk_checks` (the Phase 8
+  kernel gate, reached by `sn gpu prefill` and by `tests/phase8.rs`) exercises both publishes at
+  every boundary of a 6-token chunk, against the per-token oracle's value *at that boundary*, and
+  they pass — 11 added checks, 0 failing. So the defect was in the addresses the *program* passed.
 
-Recorded as the open defect rather than papered over. The next probe is the same check with the
-snapshot region placed deep inside a large allocation at the offsets the engine actually passes — not
-a fresh small arena.
+**Resolved (same day): the snapshot slot stride was passed in bytes to a kernel that adds it to a
+`float*`.** `CacheLayout::snapshot_state_stride` returns a byte distance; `sn_gdn_chunk_norm_f32`
+(and the conv kernel) compute `dst = sn + t * s_snap` in *float elements*, like every other stride
+argument in `phase8.hip`. Boundary 0 is unaffected (the multiplier is zero), which is exactly why
+draft 1 worked and every longer chain faulted: boundary 1 landed 368,836,608 bytes past the region
+instead of 92,209,152 — outside the caches slab, and at `--ctx 2048` it landed **on the program's
+own staged token ids**, ~215 MB into the activation slab. The ids were then read by rope fifty ops
+later as positions of ~10⁹, and the wild table index was the fault. That is also why the earlier
+bisect looked contradictory: the addresses *as the reservation describes them* were inside the slab
+(by 16 bytes); the addresses *the kernel computes* were not.
 
-Until then `--draft K` for K ≥ 2 is *available* (it compiles, runs, and reports) but reports 0 %
-acceptance and must not be quoted as a performance number.
+Found by stepping the engine's own program instead of the check harness: `SN_DEBUG_OPS` now runs
+**any** program one op at a time with a sync between (the decode program at open, and the
+prefill/verify/MTP programs compiled while generating — it used to cover only the first), and it
+prints the **image symbol** as well as the label (`Op::describe` printed the label twice, which
+cannot tell a row GEMV from the tiled GEMM it replaced). `SN_OPS_READ=1` adds a read-back of the
+staged ids/positions after every op, which is what named the culprit in one line:
 
-### 8.5 What is left
+```
+op 358: kernel sn_gdn_l2norm_rows_f32 @gdn l2norm blk.20 ...
+op 359: kernel sn_gdn_chunk_norm_f32 @gdn chunk+gate_norm blk.20 ... 0x7f4a431f0000,2,0x57f0000
+  after op 359: ids [3134626661, 3106132294, 995365915] pos [974139113, 3121734945, 994359327]
+```
 
-1. The large-allocation version of the snapshot check (above), then re-run the K = 2, 3 matrix: the
-   K = 1 acceptance of 71–76 % says the MTP front end is wired correctly, so the longer chains are
-   where the speed is — at K = 3 the ceiling is ~2.5×.
-2. Move the per-cycle host work into the graphs (the `note_snapshot` bookkeeping is host-side by
+Fix and guard, both ends: `CacheLayout::snapshot_{state,conv}_stride_f32` return the stride in the
+units the kernels take, and `prefill::gdn_snap_opts` refuses a verify program whose furthest
+boundary (last execution, last boundary, last byte of its region) reaches past
+`CacheLayout::snapshot_end` — a compile-time error instead of a fault fifty ops later. `--draft 2`
+and `--draft 3` run:
+
+```
+sn run --golden p1-capital -n 24 --ctx 2048 --draft 2   # 12 cycles, mean 2.08 tokens per step
+sn run --golden p1-capital -n 24 --ctx 2048 --draft 3   # 12 cycles, mean 2.17 tokens per step
+```
+
+### 8.4b Second defect found on the way: the row GEMVs silently skipped T > 4
+
+`SN_ROWS_MAX` in `phase5.hip` was 4 with the comment "anything else returns without writing" — but a
+skipped launch leaves the *previous* numbers in the output buffer, which is the silent kind of wrong.
+At `--draft 4` (a verify of 5 rows) every matmul in the trunk was skipped: the run reported 0 %
+acceptance, 1.00 tokens per verify step, a plausible top-1 and a *wrong* second token. Three changes:
+
+* `SN_ROWS_MAX` is 8, and every row count 1..8 is instantiated.
+* The accumulators are sized to the row count, not the ceiling (`SN_ROWS_CASE`). Sized to the
+  ceiling, a two-row verify keeps eight accumulators live and measured **44 % slower** at the
+  ffn_down shape (0.176 → 0.254 ms) — the amortisation the kernel exists to provide, gone.
+* The ceiling is a Rust constant, `gemm::MAX_ROW_GEMV_ROWS`, and everything that picks a row count
+  refuses to exceed it: `compile_chunk_opts` (so an engine cannot be opened into a program that
+  skips its own matmuls), `sn run --draft`, `sn gpu gemm --rows`, `--verify-t`, and
+  `gemm::verify_sweep`, which had its own hardcoded `1..=4`.
+
+`sn gpu gemm --rows 1,2,4,8` covers the ceiling on purpose: an instantiation that is only exercised
+at the top is the one that silently does nothing when it is wrong. 59 checks, 0 failing, every row
+GEMV still bit-identical to the single-row GEMV it replaces.
+### 8.5 The open defect: the draft block proposes the token it was fed
+
+Acceptance is zero at every draft length except 2, and the reason is visible in one line of the cycle
+trace: the verify step's ids are the accepted token **repeated**.
+
+```
+SN_SPEC_DEBUG=1 sn run --ids Docs/golden/tokens/phase9-prompt.ids -n 3 --ctx 2048 --draft 1
+  DBG cycle 1 draft j=0 pos 697 l0 697 mtp_len 1
+  DBG cycle 1 verify t=2 ids [271, 271] pos [697, 698]      <- the draft equals its own input
+  DBG cycle 2 draft j=0 pos 698 l0 698 mtp_len 1
+  DBG cycle 2 verify t=2 ids [2, 2] pos [698, 699]
+```
+
+So `blk.56.nextn` returns the argmax of the token you handed it, not the next token. At draft 2 the
+degenerate proposal is token 0 and the verify rows agree with it, which is where the "80 % / 95 %
+acceptance" of the §8.3 rows came from — those numbers are not a working draft chain and must not be
+quoted as one.
+
+First, a build gotcha that cost an hour: the kernel images must be built for **both** ISAs
+(`Tools/build-kernels.sh` with no arguments → gfx1035 + gfx1102 here). A one-ISA build still runs the
+engine and changes no measurement (the tables above are identical either way), but `tests/phase3.rs`
+fails with `hipErrorStreamCaptureImplicit` / `hipErrorStreamCaptureInvalidated`, which reads like a
+graph bug and is not one.
+
+What is ruled out, by measurement, in this state:
+
+* the verify path's matmuls: `SN_VER_NOROWS=1` (tiled GEMMs instead of row GEMVs) changes nothing,
+  and `sn gpu gemm --rows 1,2,4,8` is bit-identical to the decode GEMVs;
+* the prefill path: the same zero acceptance with a chunked prefill (`--chunk 512`, `--chunk 8`) and
+  with the plain one, on two different prompts;
+* the loop: `SN_SPEC_NODRAFT=1` (a dummy draft, identical cache bookkeeping) behaves the same, and
+  the emitted tokens stay identical to greedy at draft 1, 3 and 4;
+* the plumbing: `mtp sample argmax` writes `PIN_SAMPLE`, the engine reads `PIN_SAMPLE`, and the
+  value read is what the program computed.
+
+What that leaves is the MTP front end itself — the `enorm(tok_embd) ‖ hnorm(h_hidden)` concatenation
+order, the row of `h_hidden` the draft reads (`Engine::generate_spec` copies `slots.h` to `slots.a`
+after each draft step, and the draft's `hnorm` reads `slots.h`), or the draft position. That is where
+the next session starts, and `tests/phase9.rs`'s acceptance floor (`accept_rate() > 0.2`) is the
+tripwire that names it — it is **red** in this state, deliberately, with exactly that hint text.
+
+This is a regression against the earlier measurement of the same day (71 % acceptance at draft 1, 54 %
+at draft 2, decaying normally along the chain), recorded in §8.2/§8.3 of the previous session's tables.
+Nothing in `mtp.rs`, `driver.rs`'s draft loop or the cache layout changed between the two; the kernel
+images were rebuilt from the current sources in between, and `Docs/bench.md`'s acceptance tables were
+made with images that no longer exist. Reproducing that number is the first task, not tuning K.
+
+### 8.6 What is left
+
+1. **The draft block's own forward** (§8.5): a stage dump of `blk.56.nextn` against the reference —
+   `enorm`, `hnorm`, `eh_proj`, the block, `shared_head_norm` — the same per-execution bisect Phase 7
+   used (`sn gpu stages`), pointed at the draft program instead of the trunk. Until this is fixed the
+   throughput gate cannot be reached: no draft length pays for proposals that are never right.
+2. **The three-row verify program** (§8.2): `--chunk 3 --verify` is wrong where 2 and 4 are exact.
+   Reproduce with the `pfstages` command above; the boundary at which it first diverges names the
+   kernel.
+3. Move the per-cycle host work into the graphs (the `note_snapshot` bookkeeping is host-side by
    design, but the two pinned stage writes and the `sampled_row` read-backs are one staging node and
    one read-back for the whole cycle, not per row).
-3. `--accept typical:tau` exists and is plumbed, but has never been measured: it reads a logits row
+4. `--accept typical:tau` exists and is plumbed, but has never been measured: it reads a logits row
    per verified row back to the host, and at this bandwidth that is a decision worth measuring
    against the acceptance it buys rather than assumed.
-4. `--sp-check`'s logits half does not pass and should not be trusted yet; its token half does, and
-   that is the half the gate is about. The pairing was wrong — an accepted draft `j` read row `j + 1`,
-   while row `j` is the row whose logits the non-speculative path produces at that output position —
-   and fixing it changed the reported worst NMSE not at all (8.477e-1 either way). The next suspect is
-   the head's per-row *source*: `rmsnorm output rows` reads `slots.cur` with one grid row per logits
-   row and a trailing `i(1)`, which reads like one shared source row rather than a token-strided one.
-   Reproduce with `sn run --golden p1-capital -n 12 --ctx 2048 --draft 1 --sp-check`; note that
-   acceptance is decided on-device from the per-row argmaxes, so this affects the *comparison tool*,
-   not the correctness of the emitted sequence.
 5. Design departures from the plan, deliberate and worth restating: the MTP block keeps **its own KV**
    (one row per draft step, a separate meta block, because that length is not the trunk's) and it
    attends over that history only — never over the prompt — which is a documented approximation to
-   the reference's full-prefix MTP and the first thing to revisit if the acceptance rate at higher K
-   disappoints.
+   the reference's full-prefix MTP. It is *not* what is wrong today (a draft that proposes its own
+   input would be wrong under any attention mask), but it is the first thing to revisit once the
+   front end is.

@@ -243,7 +243,7 @@ impl ProgramSpec {
                     )));
                 }
             }
-            b.kernel(&o.label, k, o.grid, o.shared, &o.args)?;
+            b.kernel_sym(&o.label, &o.kernel, k, o.grid, o.shared, &o.args)?;
             n += 1;
         }
         Ok(n)
@@ -1033,17 +1033,19 @@ pub(crate) struct Builder<'a> {
 }
 
 /// Where a mid-chunk GDN snapshot goes. `state`/`conv` are this execution's *first* boundary region
-/// (the compiler adds `exec_index * region_bytes`); `stride_*` is the distance between boundary
-/// slots, so boundary `b` lands in slot `b` - the region `cache::CacheLayout::snapshot_state`
-/// reserves, which is what a rollback copies back.
+/// in **bytes** (the compiler adds `exec_index * region_bytes`); the `stride_*_f32` are the distance
+/// between boundary slots in **float elements**, because that is what a `float*` in the kernel
+/// expects (`b` boundaries means the kernel adds `b * stride` to a float pointer, not to a byte
+/// address). Boundary `b` therefore lands in slot `b` of the region
+/// `cache::CacheLayout::snapshot_state` reserves, which is what a rollback copies back.
 #[derive(Clone, Copy, Debug)]
 pub struct GdnSnap {
     pub n_bounds: usize,
     pub state: u64,
     pub conv: u64,
-    pub stride_state: usize,
-    pub stride_conv: usize,
-    /// Per-execution offset within a slot.
+    pub stride_state_f32: usize,
+    pub stride_conv_f32: usize,
+    /// Per-execution offset within a slot, in bytes.
     pub state_region: usize,
     pub conv_region: usize,
 }
@@ -1102,7 +1104,7 @@ impl<'a> Builder<'a> {
         (
             Arg::Ptr(self.bases.caches + g.state + (idx * g.state_region) as u64),
             i(g.n_bounds),
-            Arg::U64(g.stride_state as u64),
+            Arg::U64(g.stride_state_f32 as u64),
         )
     }
 
@@ -1119,7 +1121,7 @@ impl<'a> Builder<'a> {
         (
             Arg::Ptr(self.bases.caches + g.conv + (idx * g.conv_region) as u64),
             i(g.n_bounds),
-            Arg::U64(g.stride_conv as u64),
+            Arg::U64(g.stride_conv_f32 as u64),
         )
     }
 

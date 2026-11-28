@@ -343,6 +343,34 @@ impl CacheLayout {
         }
     }
 
+    /// The same distance in **float elements**, which is what the two GDN kernels actually take: their
+    /// `s_snap` is added to a `float*`, like every other stride argument in `phase8.hip`. Handing
+    /// those kernels the byte distance puts boundary 1 four times too far away - outside the snapshot
+    /// region entirely (at `--ctx 2048` it lands ~92 MB further on, inside the activation slab, on
+    /// the staged token ids). `SN_DEBUG_OPS=1 SN_OPS_READ=1` names it in one line: the ids read
+    /// correctly until the GDN launch of a later execution and garbage after it.
+    pub fn snapshot_state_stride_f32(&self, seq: usize) -> Result<usize> {
+        Ok(self.snapshot_state_stride(seq)? / 4)
+    }
+
+    pub fn snapshot_conv_stride_f32(&self, seq: usize) -> Result<usize> {
+        Ok(self.snapshot_conv_stride(seq)? / 4)
+    }
+
+    /// One past the last byte one sequence's snapshot reservation covers (the conv area of its
+    /// highest slot - the reservation interleaves state and conv per slot). A program that publishes
+    /// `n` boundaries per execution is checked against this before it is captured, which is the only
+    /// mechanical way to catch a stride passed in the wrong units.
+    pub fn snapshot_end(&self, seq: usize) -> Result<usize> {
+        let g = self.geom()?;
+        let last = self
+            .snap_conv
+            .get(seq)
+            .and_then(|v| v.len().checked_sub(1))
+            .ok_or_else(|| Error::msg(format!("sequence {seq}: no snapshot slots are reserved")))?;
+        Ok(self.snapshot_conv(seq, last)? + g.conv_bytes() * self.gdn_exec.len().max(1))
+    }
+
     pub fn pos_row(&self, seq: usize) -> Result<usize> {
         if seq >= self.geom()?.n_seq {
             return Err(Error::msg(format!("sequence {seq} is outside a {} sequence layout", self.geom()?.n_seq)));

@@ -437,6 +437,12 @@ pub fn gemv_rows_args(
     ]
 }
 
+/// The most token rows one weight pass of `sn_gemv_{q4_k,q6_k,f32}_rows` carries - the same number
+/// as `SN_ROWS_MAX` in `phase5.hip`. Beyond it those kernels return without writing, and the output
+/// buffer keeps whatever the previous op left there: a wrong number, not a fault. Everything that
+/// picks a row count (a verify program, `sn gpu gemm --rows`, `--verify-t`) refuses to go past it.
+pub const MAX_ROW_GEMV_ROWS: usize = 8;
+
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_rows_program(
     k: &Kernel,
@@ -1257,7 +1263,8 @@ pub fn verify_sweep(
         let wpr = pick_warps(s.n, s.k, PICK_CUS);
         let mut one_ms = 0.0;
         for &t in ts {
-            if !(1..=4).contains(&t) {
+            // The ceiling the kernels support, not the draft length the phase happened to try first.
+            if !(1..=MAX_ROW_GEMV_ROWS).contains(&t) {
                 continue;
             }
             let p = gemv_rows_program(rows, waddr, ws.saddr(xoff), ws.saddr(yoff), s.k, s.n, t, wpr, dev)?;

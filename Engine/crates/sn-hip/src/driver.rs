@@ -201,6 +201,10 @@ impl Engine {
         }
         let geom = CacheGeom::from_plan(plan, cfg.n_ctx, cfg.n_seq, cfg.n_snap.max(n_draft), cfg.kv, n_draft > 0);
         let cache_layout = CacheLayout::reserve(&mut layout.caches, plan, &geom)?;
+        if std::env::var_os("SN_ARENA").is_some() {
+            eprint!("{}", layout.activations.report());
+            eprint!("{}", layout.caches.report());
+        }
         let (act_bytes, cache_bytes) = layout.freeze();
         sub.alloc_slabs(&mut layout)?;
         let _ = cache_bytes;
@@ -312,29 +316,7 @@ impl Engine {
             let program = b.finish();
             // Warm up once outside capture (the first launch of a module loads code), then capture.
             if std::env::var("SN_DEBUG_OPS").is_ok() {
-                // One op at a time, with the label printed first: a device fault names the op that
-                // caused it instead of the whole 600-op program.
-                for op in program.ops() {
-                    eprintln!("op: {}", op.describe());
-                    let single = ProgramBuilder::new(&sub.dev);
-                    let _ = single;
-                    let mut one = ProgramBuilder::new(&sub.dev);
-                    match &op.kind {
-                        crate::program::OpKind::Kernel { func, grid, block, shared, argv, symbol, args } => {
-                            let k = crate::kernels::Kernel { func: *func, block: *block };
-                            one.kernel(&op.label, &k, *grid, *shared, args)?;
-                            let p = one.finish();
-                            p.launch(&sub.dev, stream)?;
-                            let _ = (symbol, argv);
-                        }
-                        crate::program::OpKind::H2DPinned { dst, host, len } => {
-                            one.h2d_pinned(&op.label, *dst, *host, *len);
-                            let p = one.finish();
-                            p.launch(&sub.dev, stream)?;
-                        }
-                    }
-                    check("op sync", sub.dev.api.hipStreamSynchronize.unwrap()(stream), &sub.dev.api)?;
-                }
+                crate::program::stepped_launch(&sub.dev, stream, &program, &mut |_| {})?;
             }
             program.launch(&sub.dev, stream)?;
             check("warmup sync", sub.dev.api.hipStreamSynchronize.unwrap()(stream), &sub.dev.api)?;
@@ -1025,7 +1007,28 @@ impl Engine {
             (&mut p.program, &mut p.graph)
         };
         if graph.is_none() {
-            program.launch(&self.sub.dev, self.sub.stream)?;
+            if std::env::var_os("SN_DEBUG_OPS").is_some() {
+                // `SN_OPS_READ` adds a read-back of the staged ids/positions after every op: a
+                // program that reads a position nobody staged faults inside rope, a thousand ops away
+                // from the op that overwrote the row, and nothing in the trace says so.
+                let api = self.sub.dev.api;
+                let n = self.n_draft + 1;
+                let ids = self.bases.activations + self.slots.ids as u64;
+                let pos = self.bases.activations + self.slots.pos_rows as u64;
+                let rd = std::env::var_os("SN_OPS_READ").is_some();
+                let mut last: (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+                crate::program::stepped_launch(&self.sub.dev, self.sub.stream, program, &mut move |i| {
+                    if rd {
+                        let (a, b) = (crate::program::dump_u32(&api, ids, n), crate::program::dump_u32(&api, pos, n));
+                        if (a.as_slice(), b.as_slice()) != (last.0.as_slice(), last.1.as_slice()) {
+                            eprintln!("  after op {i}: ids {a:?} pos {b:?}");
+                            last = (a, b);
+                        }
+                    }
+                })?;
+            } else {
+                program.launch(&self.sub.dev, self.sub.stream)?;
+            }
             self.sub.sync()?;
             let stream = self.sub.new_stream()?;
             let g = Graph::capture(&self.sub.dev, stream, program);

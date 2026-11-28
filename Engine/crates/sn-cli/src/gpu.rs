@@ -410,8 +410,16 @@ pub fn cmd_gemm(opt_val: &impl Fn(&str) -> Option<String>, bench: bool) -> Resul
     if opt_val("--rows").is_some() {
         let tr: Vec<usize> = match opt_val("--rows") {
             Some(v) if !v.is_empty() && v != "1" => v.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
-            _ => vec![1, 2, 3, 4],
+            // 1 is the bit-identity claim, 2 the Phase 9 shape, 8 the ceiling: an instantiation that
+            // only exists at the ceiling is the one that silently does nothing when it is wrong.
+            _ => vec![1, 2, 4, 8],
         };
+        if let Some(bad) = tr.iter().find(|t| **t > sn_hip::gemm::MAX_ROW_GEMV_ROWS) {
+            return Err(sn_core::Error::msg(format!(
+                "--rows {bad} exceeds the row GEMVs' ceiling ({} token rows, gemm::MAX_ROW_GEMV_ROWS = SN_ROWS_MAX in phase5.hip)",
+                sn_hip::gemm::MAX_ROW_GEMV_ROWS
+            )));
+        }
         checks.extend(sn_hip::gemm::rows_checks(&p5, &g, &mut ws, &shapes, &plan, &sub.dev, sub.stream, &tr)?);
         out += "\nrow GEMV checks (Phase 9): T token rows in one weight pass, against the scalar oracle\nand bit-for-bit against the single-row GEMV\n";
     } else {
@@ -441,8 +449,16 @@ pub fn cmd_gemm(opt_val: &impl Fn(&str) -> Option<String>, bench: bool) -> Resul
     if opt_val("--verify-sweep").is_some() {
         let vt: Vec<usize> = match opt_val("--verify-t") {
             Some(v) => v.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
-            None => vec![1, 2, 3, 4],
+            // How the cost of a token row grows with the draft length is the whole Phase 9
+            // throughput question, so the sweep runs to the ceiling the row GEMVs support.
+            None => vec![1, 2, 4, 8],
         };
+        if let Some(bad) = vt.iter().find(|t| **t > sn_hip::gemm::MAX_ROW_GEMV_ROWS) {
+            return Err(sn_core::Error::msg(format!(
+                "--verify-t {bad} exceeds the row GEMVs' ceiling ({} token rows)",
+                sn_hip::gemm::MAX_ROW_GEMV_ROWS
+            )));
+        }
         let vs = sn_hip::gemm::verify_sweep(&p5, &sub.dev, sub.stream, &mut ws, &shapes, reps, trials, &vt)?;
         out += "\nverify sweep (one weight pass, T token rows) vs T separate decode GEMVs\n";
         out += &format!("  {:<34} {:>4} {:>10} {:>9} {:>12} {:>9}\n", "role", "T", "rows ms", "GB/s", "T x rows(T=1)", "cost ratio");

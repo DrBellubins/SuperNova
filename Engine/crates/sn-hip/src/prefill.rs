@@ -216,6 +216,44 @@ pub fn compile_chunk(
     compile_chunk_opts(plan, slots, bases, arena_bytes, fusion, weights, cache, ChunkOpts::prefill(t))
 }
 
+/// The snapshot arguments for a verify program: where boundary 0 goes, and the **float-element**
+/// stride to the next boundary slot. Reserved byte distances and kernel strides are different units,
+/// and getting them wrong is not an error a kernel notices: the first program built with the byte
+/// stride wrote boundary 1 ninety-two megabytes past the snapshot region - over the staged token ids
+/// of the same program - and faulted fifty ops later in rope (`SN_DEBUG_OPS=1 SN_OPS_READ=1`). So the
+/// furthest boundary any execution can reach is checked against the reservation here, at compile time.
+fn gdn_snap_opts(cache: &CacheArgs, n_bounds: usize) -> Result<Option<decode::GdnSnap>> {
+    if n_bounds == 0 {
+        return Ok(None);
+    }
+    let g = cache.layout.geom.as_ref().ok_or_else(|| Error::msg("a verify program needs a cache geometry"))?;
+    let sn = decode::GdnSnap {
+        n_bounds,
+        state: cache.layout.snapshot_state(cache.seq, 0)? as u64,
+        conv: cache.layout.snapshot_conv(cache.seq, 0)? as u64,
+        stride_state_f32: cache.layout.snapshot_state_stride_f32(cache.seq)?,
+        stride_conv_f32: cache.layout.snapshot_conv_stride_f32(cache.seq)?,
+        state_region: g.state_bytes(),
+        conv_region: g.conv_bytes(),
+    };
+    // Worst case over the executions this program can reach: the last one, the last boundary, the
+    // last byte of that boundary's region - all offsets in the caches arena.
+    let last_exec = cache.layout.gdn_exec.len().saturating_sub(1);
+    let last_bound = n_bounds - 1;
+    for (what, base, region, stride) in
+        [("state", sn.state, sn.state_region, sn.stride_state_f32), ("conv", sn.conv, sn.conv_region, sn.stride_conv_f32)]
+    {
+        let reach = base + (last_exec * region) as u64 + (last_bound * stride * 4) as u64 + region as u64;
+        let end = cache.layout.snapshot_end(cache.seq)? as u64;
+        if reach > end {
+            return Err(Error::msg(format!(
+                "{what}: a verify with {n_bounds} boundaries writes as far as offset {reach} of a sequence's caches, but its snapshot reservation ends at {end} - the slot stride is wrong, or the boundaries do not fit"
+            )));
+        }
+    }
+    Ok(Some(sn))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compile_chunk_opts(
     plan: &Plan,
@@ -235,6 +273,15 @@ pub fn compile_chunk_opts(
     // which is what makes the comparison informative.
     if t == 0 {
         return Err(Error::msg("compile_chunk needs at least one token"));
+    }
+    // The row GEMVs are the reason a verify step is bit-identical to a decode step, and they carry a
+    // bounded number of token rows. Asking for more is not a slow path, it is a skipped launch that
+    // leaves the previous numbers in the output - so refuse it here, where the answer is a message.
+    if opts.rows_gemv && t > gemm::MAX_ROW_GEMV_ROWS {
+        return Err(Error::msg(format!(
+            "a verify program of {t} token rows needs more than gemm::MAX_ROW_GEMV_ROWS ({}) - raise it together with SN_ROWS_MAX in phase5.hip",
+            gemm::MAX_ROW_GEMV_ROWS
+        )));
     }
     let hp = &plan.hp;
     let dm = &hp.dims;
@@ -256,19 +303,7 @@ pub fn compile_chunk_opts(
         mhc_fixed_identity: hp.mhc_fixed_identity,
         t,
         rows_gemv: opts.rows_gemv,
-        gdn_snap: if opts.gdn_snap_bounds > 0 {
-            Some(decode::GdnSnap {
-                n_bounds: opts.gdn_snap_bounds,
-                state: cache.layout.snapshot_state(cache.seq, 0)? as u64,
-                conv: cache.layout.snapshot_conv(cache.seq, 0)? as u64,
-                stride_state: cache.layout.snapshot_state_stride(cache.seq)?,
-                stride_conv: cache.layout.snapshot_conv_stride(cache.seq)?,
-                state_region: cache.layout.geom.as_ref().map(|g| g.state_bytes()).unwrap_or(0),
-                conv_region: cache.layout.geom.as_ref().map(|g| g.conv_bytes()).unwrap_or(0),
-            })
-        } else {
-            None
-        },
+        gdn_snap: gdn_snap_opts(cache, opts.gdn_snap_bounds)?,
     };
     if std::env::var_os("SN_SNAP_DBG").is_some() && opts.gdn_snap_bounds > 0 {
         let g = cache.layout.geom.as_ref().unwrap();

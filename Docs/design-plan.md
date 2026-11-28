@@ -872,66 +872,70 @@ seed (speculative decoding must never change the distribution — if it does, th
 *Gate:* end‑to‑end **≥ 32 t/s** at greedy with output **bit‑identical** to non‑speculative decoding at the same
 seed (speculative decoding must never change the distribution — if it does, the rollback is wrong).
 
-*Status (2026-11-28, open — correctness at draft 1, gate not met, one kernel defect).*
+*Status (2026-11-28, open — the mechanism runs at every draft length and is exact at three of them;
+the throughput gate is not met, and the reason is now a single named defect: the draft block proposes
+the token it was fed).*
 
-**What exists.** `Engine/crates/sn-hip/src/mtp.rs` compiles `blk.56.nextn` as a second captured
-program by calling the *same* emission the prefill walk uses for a non-recurrent execution
-(`prefill::attention_chunk`, `prefill::ffn_body_chunk`) with the `enorm`/`hnorm`/`eh_proj` front end
-in front and `shared_head_norm` + the trunk's `output` head at the back — §2.8's "identical to
-§2.3/§2.5" taken literally, which is why the file is short and why the draft cannot drift from the
-trunk's attention semantics. The verify half is `prefill::ChunkOpts::verify(t)`: the ordinary chunk
-program with three options on — the multi-row GEMVs (`sn_gemv_{q4_k,q6_k,f32}_rows`, added to
-`phase5.hip`; the token loop sits *inside* the super-block loop so one weight pass serves `t` token
-rows and each row's accumulation order is untouched), one GDN snapshot per token boundary (the two
-Phase 6/8 GDN kernels publish the conv window and the state registers at each boundary into the
-Phase 6 slots), and an argmax per row. Rollback is host-side for the KV length
-(`cache::Sessions::{restore, truncate_mtp}`) and device-side for the GDN state
-(`sn_gdn_copy_f32`, one launch per region kind, which is why the live regions' uniform stride is
-asserted at `open`). `Engine::generate_spec` runs the loop; `sn run --draft K [--accept
-greedy|typical[:tau]] [--sp-check]` drives it; `sn gpu pfstages --verify [--prefix N]` bisects the
-verify program against the per-token path; `sn gpu gemm --rows --verify-sweep` checks the row GEMVs
-and measures the amortisation. `Docs/bench.md` §8 has the commands, the tables and the debug switches.
+**What exists.** Unchanged from the previous record: `sn-hip/src/mtp.rs` compiles `blk.56.nextn` as a
+second captured program from the prefill walk's own emissions; `prefill::ChunkOpts::verify(t)` turns
+on the multi-row GEMVs, one GDN snapshot per token boundary and an argmax per row; rollback is host
+side for the KV length and device side (`sn_gdn_copy_f32`) for the GDN state; `Engine::generate_spec`
+runs the loop; `sn run --draft K [--accept greedy|typical[:tau]] [--sp-check]` drives it;
+`sn gpu pfstages --verify [--prefix N]` and `sn gpu gemm --rows --verify-sweep` bisect and measure
+it. `Docs/bench.md` §8 has the commands, the tables, the debug switches and the traces.
 
-**What the gate says.** Output identity: **met** at draft 1 — token-for-token identical to the
-non-speculative run (`tests/phase9.rs`, and `--sp-check` on the golden corpus); the row GEMVs are
-separately asserted **bit-identical** to the decode GEMVs they replace (55 checks, 0 failing).
-Throughput: **not met** — 18.85 t/s plain vs 17.04 t/s at draft 1 with 71 % acceptance (20.33 t/s at
-`-n 64`), and draft ≥ 2 does not run. The measured premise is sound: a second token through the
-trunk costs 1.04–1.5× a first (`--verify-sweep`), so weight traffic is amortised; what is not
-amortised is the cycle overhead (staging, per-row read-backs, the hidden hand-off, and two
-`sn_gdn_copy_f32` launches per rejection moving 92 MB), and at K = 1 the ceiling is ~1.8× the
-baseline whatever the acceptance rate.
+**What was fixed since that record.** Two defects, both now closed and both guarded mechanically
+rather than remembered:
 
-**Verification of this state.** `(cd Engine && cargo test --workspace)` green, including the new
-`crates/sn-hip/tests/phase9.rs` (token identity vs the non-speculative run, and a host-only
-`Sessions` test for the two rollbacks); `cargo clippy --workspace --all-targets` 0 warnings; kernel
-gate `sn gpu prefill` 83 checks 0 failing (up from 62: the row GEMVs and the boundary snapshots);
-decode untouched (`p1-capital` top-1 11751 **MATCH**). Adding the snapshot arguments to the GDN
-kernels broke `tests/phase8.rs` first — not as a compile error but as a host SIGSEGV, because
-`chunk_checks` builds its launches by hand and still passed the old argument list — and the
-`CacheGeom`/`EngineCfg` initialisers in the older tests needed the new fields. A kernel signature
-change is a program change: the checks that still pass are the ones that were updated, not the ones
-that were rebuilt.
+1. **The mid-chunk snapshot stride was in bytes, handed to a kernel that adds it to a `float*`.**
+   Boundary 0 was unaffected (multiplier zero), so draft 1 worked and every longer chain faulted —
+   with the fault fifty ops and one program away from the write, in `rope`, reading token ids as
+   positions of ~10⁹ because the stray write had landed **on the program's own staged ids**. The
+   earlier bisect could not see this because it checked the addresses *as the reservation describes
+   them*, and those were inside the slab. `cache::CacheLayout::snapshot_{state,conv}_stride_f32`
+   return the units the kernels take, and `prefill::gdn_snap_opts` refuses at compile time any verify
+   program whose furthest boundary reaches past `CacheLayout::snapshot_end`. `--draft 2` through
+   `--draft 7` run.
+2. **`SN_ROWS_MAX` was 4, and the row GEMVs returned *without writing* above it** — so a five-row
+   verify ran a program in which every matmul was skipped, and reported 0 % acceptance with a
+   plausible top-1 and a wrong second token. The ceiling is now 8, each row count sizes its own
+   accumulators (sizing them to the ceiling costs 44 % at T = 2, which is the whole point of the
+   kernel), and the ceiling is a Rust constant (`gemm::MAX_ROW_GEMV_ROWS`) that `compile_chunk_opts`,
+   `sn run --draft`, `sn gpu gemm --rows`, `--verify-t` and `verify_sweep` all refuse to exceed.
 
-**The open defect, stated where it will be found.** From two boundaries upward the verify program
-faults inside `sn_gdn_chunk_norm_f32`'s snapshot write. The program-level evidence is complete and
-mutually contradictory on purpose: the addresses are provably inside the reserved snapshot region
-(worst write inside by 16 bytes, checked against the *allocated* slab length, not the reservation),
-the same program launched through `pfstages --verify` does not fault and is numerically exact, and
-turning off either the boundary offset or the per-execution offset makes the fault go away. §8.4 of
-`Docs/bench.md` lists the bisect. **The kernels are now checked directly and pass**: `chunk_checks`
-publishes the conv window and the state at every boundary of a 6-token chunk and compares each
-against the per-token oracle at that boundary (11 added checks, 0 failing), so the defect is confined
-to the addresses the *engine's* verify program passes — the only addresses in question sit ~398 MB
-inside the caches slab, which is what the next probe varies.
+The tooling that found them stays: `SN_DEBUG_OPS` now steps **any** program (the ones compiled while
+generating, not just the decode program at open) and prints the image symbol as well as the label;
+`SN_OPS_READ` reads the staged ids/positions back after every op; `SN_ARENA` prints both arena
+layouts; `SN_SNAP_ARG` prints the snapshot arguments each GDN launch is given.
 
-A second finding from the same corner: `--sp-check`'s **token** half passes, its **logits** half does
-not (worst NMSE 8.5e-1). The row pairing was wrong (accepted draft `j` read row `j + 1`; row `j` is
-the row whose logits the non-speculative path produces at that output position) and fixing it changed
-nothing, which points at the head's per-row *source* rather than its indexing: `rmsnorm output rows`
-reads `slots.cur` with one grid row per logits row and an `i(1)` that looks like a shared source row.
-Acceptance itself is decided on-device from the per-row argmaxes and is measured working (71 %), and
-token identity holds, so this is reported as an open diagnostic rather than a blocker on the gate.
+**What the gate says.** *Output identity*: **met at draft 1, 3 and 4** — token-for-token identical to
+the non-speculative run on both prompts, asserted for draft 1 by `tests/phase9.rs`; the row GEMVs are
+separately asserted bit-identical to the decode GEMVs they replace at T = 1, 2, 4, 8. Draft 2 (a
+three-row verify program) is **not** identical: `first difference 1`, and the standalone verifier
+reproduces it as `--chunk 3 --verify → head NMSE 0.486` while `--chunk 2` and `--chunk 4` are exact.
+*Throughput*: **not met** — 18.94 t/s plain; 10.96 t/s at draft 1, 7.67 t/s at draft 3 (nothing is
+accepted; the cycle costs what a verify of that many rows costs). The measured premise is narrower
+than the plan assumed: a second token through the trunk costs **1.24–1.5×** a first, a fourth ~1.9×,
+an eighth 3.5–7× (the row GEMV stops being bandwidth-bound past ~2 rows — 26 GB/s at T = 8). So the
+gate can only be met on *acceptance at K = 1–2*, and that is exactly what is broken.
+
+**The open defect, stated where it will be found.** The draft block proposes **the token it was
+fed**: with `SN_SPEC_DEBUG=1`, every verify step stages `ids [t, t]`. At draft 2 the degenerate
+proposal is token 0 and the verify rows agree with it, which is where this session's earlier
+"acceptance 80 %" figures came from; they are not a working draft chain. Ruled out by measurement in
+this state: the verify path's matmuls (`SN_VER_NOROWS=1` changes nothing; the row GEMVs are
+bit-identical), the prefill path (identical with `--chunk 512`, `--chunk 8` and without chunking, on
+two prompts), the loop (`SN_SPEC_NODRAFT=1` behaves the same; emitted tokens stay identical to greedy),
+and the sampling plumbing (the value read is the value the program computed). That leaves the MTP
+front end: the `enorm(tok_embd) ‖ hnorm(h_hidden)` order, which row of `h_hidden` the draft reads
+(`generate_spec` copies `slots.h` into `slots.a` after each draft step while the draft's `hnorm` reads
+`slots.h`), or the draft position. It is a **regression** against this morning's state (71 %
+acceptance at draft 1, decaying normally along the chain), with no change to `mtp.rs`, the draft loop
+or the cache layout in between — and the kernel images were rebuilt from current sources in between,
+so the acceptance tables of the previous record were made with images that no longer exist.
+Reproducing that number is the first task, not tuning K. `tests/phase9.rs`'s acceptance floor
+(`accept_rate() > 0.2`) is **red** and is the tripwire that names it; leave it red until the front
+end is right, because a draft that predicts nothing still produces correct tokens — just slowly.
 
 **Deliberate departures from the plan, recorded.** (1) The MTP block keeps **its own KV**, with a
 separate meta block (`cache::CacheGeom::mtp_kv`, `Sessions::{append_mtp, truncate_mtp}`): one draft
