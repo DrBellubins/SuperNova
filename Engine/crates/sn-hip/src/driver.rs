@@ -1402,7 +1402,8 @@ fn argmax(v: &[f32]) -> usize {
 /// The token ids of a golden prompt (`Docs/golden/tokens/*.ids`), produced by the reference
 /// tokenizer (`Tools/tok`); the GGUF BPE tokenizer is Phase 10 work.
 pub fn read_ids(path: &str) -> Result<Vec<u32>> {
-    let text = std::fs::read_to_string(path)?;
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| Error::msg(format!("{path}: {e}")))?;
     // The `.ids` files `Tools/tok` writes are one comma-separated line, so splitting on whitespace
     // alone returns one unparseable token (and an empty prompt, which is an error rather than a
     // wrong answer - but only if the caller checks).

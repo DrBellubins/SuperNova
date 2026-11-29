@@ -42,8 +42,12 @@ usage:
                                          name the first one that leaves the Phase 2 stage dumps
   sn run --model M --golden ID [-n N] [--ctx C] [--kv f16|q8_0|q4_0]
          [--ref-tokens K] [--bench N] [--drop cls,..] [--drop-match label-substring]
+         [--draft K] [--accept greedy|typical[:tau]] [--sp-check]
          [--raw|--fused]                   prefill + decode on the GPU; the Phase 6/7 gates
-                                         (logits NMSE, t/s, per-class cost, VRAM)
+                                         (logits NMSE, t/s, per-class cost, VRAM).
+                                         MTP speculation is opt-in (Docs/design-plan.md, Phase 9 gate):
+                                         without --draft the engine decodes one token per pass; with it,
+                                         --sp-check gates equivalence and SN_SPEC_TIME=1 times a cycle.
   sn gpu route --model M --dump DIR        the fused route vs Phase 2 stage dumps
                                          (dump with: sn ref --dump DIR --dump-only mhc.,l.,l_out.,gdn.,ffn.)
 

@@ -26,6 +26,14 @@ para = ("The measurement notes describe a speculative decode cycle in which one 
 print("Explain in your own words what the notes above say about speculative decoding.\n\n" + (para * 9))
 PY
 )
+# SN_PROMPT_FILE replaces the paraphrase prompt with the contents of a file, so the fork can be asked
+# the *same* prompt our own gate runs (e.g. the detokenised Docs/golden/tokens/phase9-prompt.ids). The
+# acceptance figure is only comparable when both engines see the same text - the paraphrase above is
+# nearly a copy of its own context, which makes it far more predictable than free-form prose.
+if [ -n "${SN_PROMPT_FILE:-}" ]; then
+  LONG=$(cat "$SN_PROMPT_FILE")
+  echo "prompt: $SN_PROMPT_FILE ($(wc -c <<< "$LONG") bytes)"
+fi
 ARGS=("--model" "$M" "--host" 127.0.0.1 "--port" "$PORT" "--ctx-size" 2048 "--n-gpu-layers" 99
       "--flash-attn" "on" "--temp" "0" "--seed" "42" "--no-webui" "--no-context-shift"
       "--jinja" "--reasoning" "off")

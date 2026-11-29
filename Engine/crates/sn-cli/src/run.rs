@@ -151,13 +151,14 @@ pub fn cmd_run(positional: &[String], opt_val: &dyn Fn(&str) -> Option<String>) 
     // The accept rule. Greedy is the default because it is the rule the Phase 9 gate is written in
     // ("output bit-identical to non-speculative decoding"), and `--accept typical[:tau]` asks for the
     // distribution-aware rule, which costs a logits read-back per verified row.
-    let accept = match opt_val("--accept") {
+    let accept = match opt_val("--accept").as_deref() {
         None => sn_hip::driver::Accept::Greedy,
+        // `greedy` carries no argument, so it never reaches split_once(':') - match it before.
+        Some("greedy") => sn_hip::driver::Accept::Greedy,
         Some(v) => match v.split_once(':') {
             Some(("typical", tau)) => sn_hip::driver::Accept::Typical { tau: tau.parse().unwrap_or(1.0) },
-            Some(("greedy", _)) => sn_hip::driver::Accept::Greedy,
-            other => return Err(Error::msg(format!(
-                "--accept wants 'greedy' or 'typical[:tau]', not {other:?}"
+            _ => return Err(Error::msg(format!(
+                "--accept wants 'greedy' or 'typical[:tau]', not {v:?}"
             ))),
         },
     };
@@ -357,14 +358,19 @@ pub fn cmd_run(positional: &[String], opt_val: &dyn Fn(&str) -> Option<String>) 
         })?
     };
     let run_secs = run0.elapsed().as_secs_f64();
-    let total_steps = prompt.len() + n_new;
+    // What was actually committed to the sequence - not what was asked for, and not counting the
+    // extra sample `sampled` carries for the position past the budget. The rate below is *token
+    // positions per second including prefill*, which chunked prefill inflates (696 prompt tokens are
+    // 2 replays at --chunk 512): `--bench N` is the decode rate, `SN_SPEC_TIME=1` the per-cycle split.
+    let decoded = eng.sessions().len(0).saturating_sub(prompt.len());
+    let positions = prompt.len() + decoded;
     out += &format!(
-        "\nprompt: {} tokens, decoded {} ({} steps in {:.2} s = {:.2} t/s)\n",
+        "\nprompt: {} tokens, decoded {} ({} token positions in {:.2} s = {:.2} t/s including prefill; --bench N for the decode rate)\n",
         prompt.len(),
-        sampled.len() - 1 + n_new,
-        total_steps,
+        decoded,
+        positions,
         run_secs,
-        total_steps as f64 / run_secs
+        positions as f64 / run_secs
     );
     out += &format!("first sample after prompt: {}\n", sampled[0]);
     out += &format!("continuation: {}\n", sampled.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" "));

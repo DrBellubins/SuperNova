@@ -1113,7 +1113,10 @@ The end-to-end matrix, current build, `-n 64` (one prompt, greedy acceptance):
 | same | 4 | 0/256 | 1.00 | 5.62 t/s |
 
 The gate ("end-to-end decode ≥ 32 t/s") is **NOT MET**, and with the acceptance column as it is
-(§8.6: the draft chain proposes tokens the model never proposes) no draft length can meet it. The
+(§8.6: the draft chain proposes tokens the model never proposes) no draft length can meet it. **[Both
+halves of that sentence are now historical: the "proposes the token it was fed" behaviour was the
+uninitialized-accumulator defect of §8.5 (fixed), and this gate itself was restated on 2026-11-29 when
+the phase landed opt-in — see §8.8.]** The
 per-cycle overhead list from the previous measurement still stands as a real cost (two pinned stage
 writes, one `sampled_row` read-back per row, the 16 KB hidden hand-off, and two `sn_gdn_copy_f32`
 launches per rollback moving 92 MB), but it is not the binding constraint any more.
@@ -1334,6 +1337,37 @@ rather than paying 1.7×, which is the per-cycle cost §8.3 measures — not the
    revisit if acceptance at higher K disappoints: the draft block sees only the tokens that were
    current when a draft was made.
 
+**Re-measurement on the Phase 9 prompt, 2026-11-29c** (`sn run --ids Docs/golden/tokens/phase9-prompt.ids -n 64 --ctx 2048`, 696-token prompt, gfx1102 —
+the numbers §8.7's model is fitted to, put next to the plain path for the same prompt):
+
+| | wall for 64 tokens | per unit | t/s |
+|---|---|---|---|
+| prefill (2 chunks of 512+184) | 7.4 s | — | ~94 |
+| plain decode, `--draft 0 --bench 30` | 3.78 s run | **62.065 ms/step** | **16.11** |
+| speculative, `--draft 1 --accept greedy` | 4.452 s (`SN_SPEC_TIME=1`) | **94.72 ms/cycle** × 47 | **14.4** |
+
+The cycle splits as `draft 5.63, verify 88.56, restore 0.49 (30 of 47 cycles), stage 0.004, accept
+0.001, handoff 0.012, emit 0.002` — the draft is **6 % of a cycle**, so item 1's conclusion holds
+again on this prompt: only acceptance can pay for it. Break-even is 94.72 / 62.065 = **1.53 tokens
+per verify step**; this prompt delivers 1.36 (47 cycles, 17/47 = 36.2 % accepted, histogram
+`0:30 1:17`, 30 rollbacks) → **0.85× plain, MTP being 15 % slower here**. That reproduces the
+phase9-prompt row of §8.7's table (94.1 ms cycle, bar 1.55, ratio 0.88) to within the 1–2 % the two
+sessions' step measurements differ by (62.07 ms timed by `--bench` here, 60.8 ms there), and the
+achieved 1.36 tokens/cycle is identical — the acceptance figure, not the timing, is what moved.
+With §8.7 establishing that the reference gets **96.8 %** from these weights, **item 5 is now the
+acceptance target, not a footnote**. **[Superseded 2026-11-29d: that 96.8 % was the paraphrase
+prompt, which is nearly a copy of its own context. On this exact prompt the fork gets 51.6 %
+(16/31, mean len 1.52) — exactly this row's break-even bar of 1.53. See the correction in §8.7.]**
+
+Two reporting facts to keep in mind when reading a `sn run` header: the run line used to print
+`decoded {2·n_new}` (it added the requested budget to a sample count) and called `prompt + n_new`
+"steps" and their ratio "t/s" — with chunked prefill that ratio is a prefill-inflated average that
+matches no decode number (63 t/s above, where the truth is 94 prefill / 16.1 decode). It now prints
+the committed count (`sessions().len(0) - prompt.len()`) and labels the rate as prefill-inclusive.
+`--sp-check` compares `n_new.min(32).max(K+2)` steps, so its token count and its acceptance are those
+of a **shorter window** than the run above (33 tokens, 39.1 % for this prompt) — never compare them
+across the two.
+
 ### 8.7 Why speculation does not pay yet: the cost model of one cycle, measured (2026-11-29)
 
 §8.6 item 1 named "per-cycle cost (staging writes, `sampled_row` read-backs, `restore_gdn`)" as the
@@ -1392,6 +1426,9 @@ Two conclusions, both quantitative:
    57.6 ms, so at 62.5 % / 75.7 % acceptance the best MTP can do on this card is **28 / 31 t/s**.
    The Phase 9 gate (≥ 32 t/s) is not reachable by speculation alone at these acceptance rates; it
    needs the row GEMV near-ideal *and* ≥ 76 % acceptance, or a draft that costs far less than 5.6 ms.
+   **[Restated in §8.8: the ≥ 32 t/s target is retired, and the second option — a cheaper verify — is
+   now the only one of the three that can pay, since the acceptance half cannot exceed the 51.6 %
+   same-prompt ceiling.]**
 
 **Cross-check against the reference implementation (same file, same card, 2026-11-29).** The question
 "is this an MTP defect of this model, or of this Q4_K_M quantization?" is answerable without theory:
@@ -1410,7 +1447,10 @@ llama-server -m SenseNova-Loop-9B-Q4_K_M.gguf -c 2048 -ngl 99 -fa 1 --temp 0 --s
 Three things follow, and the third one re-points the whole fix list:
 
 1. **The model's MTP head is not weak, and this quantization is not the problem.** First-draft
-   acceptance is **96.8 %** on these weights in the reference, against our 36–62.5 %. The
+   acceptance is **96.8 %** on these weights in the reference, against our 36–62.5 %. **[The prompt
+   behind that number is self-paraphrase, so it is nearly copyable: re-run on our Phase 9 prompt the
+   fork gets **51.6 %** — see the correction below. The conclusion that survives is the one this
+   paragraph is actually about: the Q4_K quantisation cliff is not our cause.]** The
    quantisation cliff that is real for other checkpoints — Unsloth's `UD-Q4_K_XL` of Qwen3.6-27B
    reporting **0 %** MTP acceptance because `blk.<MTP>.attn_*/ffn_*` are Q4_K while working releases
    keep them at Q6_K/Q8_0 (HF `unsloth/Qwen3.6-27B-MTP-GGUF` discussion #32), and `unslothai/unsloth`
@@ -1436,18 +1476,83 @@ Ranked by measured payoff:
 * **Draft acceptance 36–62 % → the reference's 97 %** at draft 1: the draft block attending over the
   trunk prefix instead of only its own KV (§8.6 item 5). Worth **+17 %** on today's cost model, and it
   is the only change that pays without touching a kernel.
+**Correction, 2026-11-29d — the 96.8 % ceiling was a prompt artifact, and item 5's premise is
+false.** Two claims above did not survive being tested properly.
+
+*The acceptance ceiling.* `Tools/mtp-reference.sh` measured the fork with a prompt that asks the model
+to explain a paragraph included in the same prompt — the completion is nearly a copy of its own
+context, so 30/31 first-draft hits says more about the prompt than the head. The script now accepts
+`SN_PROMPT_FILE`, which was used to hand the fork **our** Phase 9 prompt (the detokenised
+`Docs/golden/tokens/phase9-prompt.ids`, 696 tokens, `--no-jinja` so it stays a raw completion):
+
+```
+prompt eval 696 tokens 202.6 t/s | eval 64 tokens 5.09 t/s | draft acceptance = 0.516 (16/31), mean len 1.52
+```
+
+So the reference ceiling on this text is **51.6 % / 1.52 tokens per cycle**, not 96.8 %. Our 36.2 % /
+1.36 is below it, but the gap is 16 points, not 60 — and 1.52 is *exactly* our break-even bar of 1.53
+on this prompt: an engine with reference-quality acceptance would still not beat plain decode with
+today's cycle cost. **Acceptance is not the lever §8.7 said it was; the cycle is.** (Fork throughput
+on this card and prompt: 5.09 t/s speculative, 4.85 plain — against our 14.4 and 16.1, the ~3× the
+product thesis in `Docs/design-plan.md` predicts.)
+
+*Item 5's premise.* The MTP block cannot attend the trunk prefix in either engine, because it is a
+full layer with **its own projections** — `blk.56.attn_q/k/v` are separate tensors (checked with
+`sn dump --tensors`), so the trunk's cached K/V are in a different space and are not readable by it.
+The reference agrees, in code: `src/models/qwen35.cpp:525-527` puts the MTP block at `il =
+hparams.n_layer()`, i.e. *outside* the trunk's loop (`src/models/sensenova-loop.cpp:163`,
+`for (int il = 0; il < n_layer; ++il)`), and `src/llama-model.cpp:3003-3028` gives the MTP context a
+KV cache filtered to `il >= hparams.n_layer()` with the comment that "the nextn layer(s) are never
+attended by the trunk graph". The fork's draft therefore attends **its own rows only — exactly what
+we do**. Item 5 is a documented approximation to a thing the reference does not do; it is closed, and
+proposed changes to give the draft the prefix (an extended MTP meta row) are rejected: they would cost
+a second forward pass over the prefix to produce `blk.56` KV, and buy nothing the reference has.
+
+What that leaves for acceptance is the one real difference we can still see: `SN_SPEC_TOPK=1` shows
+every draft peaked (`max|logit|` 12–18, `flat false`) and contextually right, with the correct token
+frequently in the top-5 but not first — a hand-off vector that is close to, but not provably, the
+reference's `t_h_nextn`. That is §8.5's open question, and 51.6 % is now the number to aim at.
+
 * **Row GEMV at T = 2–4** (driver: `gemv_*_rows` in `phase5.hip`). In-program the class is 1.45× for
   one extra row where the microbenchmark says 1.28×; getting to the microbenchmark's number saves
   ~7 ms/cycle and drops break-even to 55 %, and a genuinely shared pass (1.15×) would save 13.5 ms and
   drop it to 42 % — at today's 62.5 % acceptance that alone is **+13 % throughput**.
 * **The draft's front end**, once it sees the prefix: the raw-vs-normed `h` hand-off was worth 75.7 %
   vs 62.5 % acceptance (§8.5), which means the vector we hand the MTP block is still not provably the
-  reference's `t_h_nextn`. Acceptance is measured against the fork's 96.8 % from here on, not against
-  our own earlier number.
+  reference's `t_h_nextn`. Acceptance is measured against the fork's **same-prompt 51.6 %** (2026-11-29d)
+  from here on — not our own earlier number, and not the paraphrase prompt's 96.8 %.
 * **The draft's own cost**: 5.64 ms, of which ~4.4 ms is re-reading the 834 MB `output.weight` (the
   MTP block's own weights are 158 MB, 0.8 ms). The head is 84 % of the draft's weight traffic, so a
   cheaper draft head — or not running the head at all in the draft step — is worth ~5 % of throughput
   and 8 points of break-even acceptance on its own.
+
+### 8.8 Landing: MTP is opt-in, and the ≥ 32 t/s gate is retired (2026-11-29)
+
+The phase ships as written above: **exact, and not a win on this card.** Nothing about the engine
+defaults to speculation — `EngineCfg::n_draft` is 0 unless `--draft K` is given (`sn run`, `sn serve`
+both read it from the flag, `sn chat` never uses it) — so plain decode is what every other gate, and
+every user, gets.
+
+The restated gate (mirrored in `Docs/design-plan.md`, Phase 9):
+
+1. **Output bit-identical to non-speculative decoding at the same seed.** Unchanged, and mechanically
+   asserted: `Engine/crates/sn-hip/tests/phase9.rs` (`--sp-check`'s test twin) plus the accept-rate
+   floor (`> 20 %`) that catches a miswired draft program, which token equality alone cannot see.
+2. **Bounded regression when it is asked for: `--draft 1` may not fall more than 20 % below plain
+   decode** on the gated prompts. Measured today: `p1-capital` 0.96× (§8.7) and `phase9-prompt` 0.85×
+   (§8.6's re-measurement), so both are inside the budget with room. `--draft ≥ 2` is a documented
+   loss on the long prompt (0.75× at K = 2, 0.66× at K = 3) and is outside the gate.
+3. `--draft ≥ 2` carries no throughput claim at all; `SN_SPEC_TIME=1` is the instrument that shows
+   why, and it is the reason this is a decision rather than a regression: 94.7 ms cycle vs 62.1 ms
+   plain step against a 51.6 % / 1.52 same-prompt ceiling means **no** acceptance improvement crosses
+   the old bar.
+
+What that leaves, filed where it belongs: the profit in this design is a verify step whose second token
+row is nearly free. The microbench says one extra row costs 1.25× a decode row on average and 1.37× on
+the worst role (`output.weight`, `--verify-sweep`, 22 roles, 70 checks 0 failing); in-program the class
+goes 1.45×. At the optimistic 1.15× the cycle is ~81 ms, the bar is 1.31 tokens/cycle, and today's 36 %
+acceptance already pays 1.04× — **the multi-row GEMV (`gemv_*_rows` in `phase5.hip`) is the open
+question, not the draft.**
 
 ## 9. Phase 10 — text, tokenizers and the chat template (2026-11-28)
 
