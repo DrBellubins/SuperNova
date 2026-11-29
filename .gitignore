@@ -5,6 +5,8 @@ Tools/__pycache__
 target/
 Cargo.lock
 
+Tools/llama.cpp-awq/LightLLM
+
 # A scratch golden dir at the repo root (not the frozen corpus under Docs/).
 # `golden/` used to match Docs/golden too, which silently kept the corpus out of git.
 /golden/

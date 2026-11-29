@@ -1,0 +1,532 @@
+# AWQ / safetensors support — research findings and implementation plan
+
+*Research only: no engine code was changed to produce this document. Every number and every
+"the file says X" below was measured off the two checkpoints on disk on 2026‑11‑29, with the
+repository's own tools (`Tools/gguf_dump.py`, `Tools/tensor_census.py`) or throwaway stdlib‑only
+Python. File:line references are to the tree as it stands today.*
+
+Target artefacts:
+
+| | |
+|---|---|
+| HF AWQ checkpoint | `/home/justin/Documents/AI/Models/SenseLoop/awq/` (3 shards, 5.588 GB) + `awq/mtp/` (487 MB) |
+| GGUF we run today | `/home/justin/Documents/AI/Models/SenseLoop/SenseNova-Loop-9B-Q4_K_M.gguf` (5.819 GB) |
+| second reader of the same arch | `Tools/llama.cpp-awq/LightLLM` (Python/Triton, CUDA‑only) — see Appendix A |
+
+**Headline.** Support is a *loader + quant-type* job, not a model-semantics job: the graph, the
+loop/mHC execution plan, the tensor roles and every kernel structure are identical. The two things
+that actually differ are (1) where a tensor lives (name/index scheme, shards) and (2) how a weight
+is encoded (4.156 bpw AWQ blocks instead of Q4_K/Q6_K super-blocks). Weight bytes per decoded token
+drop **8.242 GB → 6.902 GB (−16.3 %)**, which moves the byte-bound floor from 38.3 ms to 32.1 ms per
+step (215 GB/s, the achievable bandwidth in `Docs/design-plan.md` §5). Against the current measured
+**62.065 ms/step, 16.11 t/s** (`Docs/bench.md` §8.8) that is **~+11 % end to end**, not +16 % — the
+non-byte part of a step (~24 ms) does not shrink. Roughly **two thirds of the byte win is "stop using
+Q6_K", not "use AWQ"**, and can be measured today with no SuperNova code — §2.3.
+
+---
+
+## 1. What the checkpoint is (measured)
+
+### 1.1 Files and inventory
+
+```
+config.json                 architectures Qwen3_5LoopForConditionalGeneration, model_type sensenova_loop
+                            text_config.model_type qwen3_5_text  (the arch LightLLM models as qwen3_5)
+model-0000{1,2,3}.safetensors + model.safetensors.index.json    1261 tensors
+tokenizer.json / tokenizer_config.json / chat_template.jinja     248 044 tokens, 247 587 merges
+generation_config.json      eos [248044, 248046], temp 1.0, top_p 0.95
+mtp/config.json, mtp/*.safetensors                              the draft block, separate checkpoint
+quantization_config         {quant_method awq, bits 4, group_size 128, zero_point true, version gemm,
+                            lm_head true, embedding {bits 4, group_size 128, layout row_major},
+                            modules_to_not_convert [model.visual, in_proj_a, in_proj_b, mhc_attn, mhc_ffn]}
+```
+
+Bytes by kind (from the shard headers, not the `total_size` metadata):
+
+| kind | bytes | used by the engine? |
+|---|---|---|
+| trunk (`model.language_model.layers.*`, norms, `loop_gate`) | 3.619 GB | yes |
+| embedding + `lm_head` | 1.057 GB | yes |
+| vision tower (`model.visual.*`, 27 blocks, BF16) | 0.912 GB | **no** (Phase 10+ never implements vision) |
+| `mtp/` directory (BF16, unquantized) | 0.487 GB | only if `--draft ≥ 1` |
+
+dtypes present: `BF16 ×445`, `I32 ×404` (qweight/qzeros), `F32 ×210`, `F16 ×202` (scales).
+**There is no `g_idx` tensor anywhere** → AWQ v1 packing, no activation-column permutation, group
+`g` is simply `k/128` in natural order. Every `k` in the model (4096, 12288, 8192) is a multiple of
+128 and every `n` a multiple of 8, so no padding rules are needed.
+
+### 1.2 The two packings in one file (verified, not guessed)
+
+`(k = in_features, n = out_features, g = 128, G = k/128)`.
+
+**(a) `gemm` layout — every matmul, including `lm_head`:**
+
+| tensor | shape | dtype |
+|---|---|---|
+| `X.qweight` | `[k, n/8]` | i32, 8 nibbles per word along **n**, LSB first |
+| `X.qzeros`  | `[G,  n/8]` | i32, 8 zero-points per word along **n** |
+| `X.scales`  | `[G,  n]`   | **f16** |
+
+**(b) `row_major` layout — `embed_tokens` only** (`quantization_config.embedding.layout`):
+
+| tensor | shape | meaning |
+|---|---|---|
+| `embed_tokens.qweight` | `[248320, 512]` | one row per token id, 8 nibbles per word along **k** |
+| `embed_tokens.qzeros`  | `[248320, 4]`    | 32 group zero-points per row, packed 8 per word |
+| `embed_tokens.scales`  | `[248320, 32]` | f16 |
+
+So the *matmul* weights are column-major-packed (n contiguous) and the *embedding* is row-major
+(k contiguous). The engine's whole weight world is k-contiguous (`TensorInfo.ne[0]` is the
+contiguous extent, `dq::Mat::row_bytes`, `Docs/design-plan.md` §1). The embedding therefore
+converts by an in-row nibble reshuffle; the matmuls need a real transpose. §5 turns that into the
+whole design decision.
+
+**Dequant formula — measured.** Unpacking group 0 of `layers.0.mlp.down_proj` and
+`layers.3.self_attn.k_proj` (1024 values each) two ways:
+
+```
+w = (q - zp) * scale           mean 0.0001  std 0.0081   min −0.0230 max 0.0262
+w = (q - (zp-8)) * scale       mean 0.0214  std 0.0087   min  0.0000 max 0.0525   (GPTQ convention)
+```
+
+Zero-points are **unsigned 0…15** and the GPTQ "minus 2^(b−1)" adjustment must **not** be applied
+(matches `zero_point: true` in the config and `AWQW4A16QuantizationMethod` in LightLLM's
+`lightllm/common/quantization/awq.py`). Bytes per weight: `4 + 16/128 + 4/128 = 4.15625 bpw` =
+0.51953125 B/weight, i.e. **7.6 % smaller than Q4_K (4.5 bpw) and 37 % smaller than Q6_K (6.5625)**.
+
+### 1.3 Tensor-name map (HF → the engine's role names)
+
+`P = physical(il)` is `plan::physical()`, **not** `tensor_block(il)` — see §4.1.
+Column "engine role" is the name `decode.rs`/`prefill.rs` already build (`format!("blk.{blk}.…")`).
+
+| engine role (GGUF) | HF name | note |
+|---|---|---|
+| `token_embd.weight` | `model.language_model.embed_tokens.{qweight,qzeros,scales}` | packing (b) |
+| `output.weight` | `lm_head.{qweight,qzeros,scales}` | **4 bit**; today `output` is Q6_K |
+| `output_norm.weight` | `model.language_model.norm.weight` | f32 → f32 |
+| `blk.P.attn_norm.weight` | `…layers.P.input_layernorm.weight` | f32 → f32 |
+| `blk.P.post_attention_norm.weight` | `…layers.P.post_attention_layernorm.weight` | f32 → f32 |
+| `blk.P.attn_qkv_gate.weight` | **concat** of `…linear_attn.in_proj_qkv` (8192 cols) + `…linear_attn.in_proj_z` (4096 cols) | the GGUF stores this pre-fused; HF ships two tensors |
+| `blk.P.attn_q/attn_k/attn_v/attn_output.weight` | `…self_attn.{q,k,v,o}_proj` | q_proj carries the output gate, unchanged semantics |
+| `blk.P.attn_q_norm/attn_k_norm.weight` | `…self_attn.{q,k}_norm.weight` | **BF16 → f32** |
+| `blk.P.ssm_out.weight` | `…linear_attn.out_proj` | |
+| `blk.P.ssm_beta_alpha.weight` | **concat** `…linear_attn.in_proj_a` + `in_proj_b` (32+32 cols) | **not quantized in AWQ** (BF16); today it is Q4_K |
+| `blk.P.ssm_conv1d.weight` `[4,8192]` | `…linear_attn.conv1d.weight` `[8192,1,4]` | same memory order (4 contiguous), **BF16 → f32** |
+| `blk.P.ssm_norm.weight` | `…linear_attn.norm.weight` | **BF16 → f32** |
+| `blk.P.ssm_a`, `blk.P.ssm_dt.bias` | `…linear_attn.A_log`, `…linear_attn.dt_bias` | f32 → f32 |
+| `blk.P.hc_attn_fn.weight/.bias` | `…mhc_attn.weight [8,8192]/.bias [8]` | f32 in both; HF's row-major `[8,8192]` **is** GGML's `[8192,8]` — no transpose |
+| `blk.P.hc_ffn_fn.weight/.bias` | `…mhc_ffn.*` | idem |
+| `blk.56.nextn.eh_proj.weight` | `mtp/mtp.fc.weight` `[4096,8192]` | **BF16** (§11) |
+| `blk.56.nextn.enorm/hnorm/shared_head_norm.weight` | `mtp.pre_fc_norm_embedding` / `pre_fc_norm_hidden` / `main_norm` | BF16 → f32 |
+| `blk.56.attn_*/ffn_*` | `mtp/mtp.layers.0.self_attn.*`, `mtp.layers.0.mlp.*` | BF16, unquantized |
+| — | `model.language_model.loop_gate.logits` | present, `loop_settings.use_gate = false` → unused (§4.3) |
+| — | `model.visual.*` | unused (§4.3) |
+
+No engine tensor is *missing* from the AWQ checkpoint. Nothing in the engine's forward needs new
+math. Confirmed against the second implementation: LightLLM's
+`qwen3_5/layer_weights/transformer_layer_weight.py::_split_linear_in_proj_qkv` splits the same
+`in_proj_qkv` into q/k/v with `qk_dim=2048, v_dim=4096` and loads `in_proj_a/b` separately as
+BF16 exactly because they are in `modules_to_not_convert` ("mixed-precision AWQ checkpoints", the
+fork's HEAD commit `2deff67ca`).
+
+### 1.4 `config.json` → `Hyperparams`
+
+`Hyperparams::from_gguf` (`sn-core/src/plan.rs:141`) needs a sibling `from_hf_config`. Every key
+has a source; four need a derivation:
+
+| GGUF key (`sensenova_loop.*`) | HF source | derivation |
+|---|---|---|
+| `block_count` (57) | `text_config.num_hidden_layers` (32) + `loop_settings.eval_count` (2) + `mtp/` | `n_layer_all = start + (end-start)*eval_count + (L-end) + n_nextn` = 4 + 24·2 + 4 + 1 |
+| `loop.count` (2) | `loop_settings.eval_count` (2) | direct; LightLLM's `sensenova_loop/config.py::get_loop_layer_indices` computes the same 56-visit list |
+| `attention.recurrent_layers` (57 bools) | `text_config.layer_types` | `linear_attention → 1`, expanded over the visit list (`plan.rs:215` already accepts the array; the `full_attention_interval` fallback also matches) |
+| `rope.dimension_count` (64) | `head_dim × partial_rotary_factor` = 256 × 0.25 | |
+| `rope.dimension_sections` `[11,11,10,0]` | `rope_parameters.mrope_section` + a trailing 0 for the text axis | `plan.rs` `check_dims` requires `2·sum == n_rot` |
+| `context_length` (524 288) | `max_position_embeddings` (262 144) | the GGUF's number is `original × yarn factor (2.0)`; an HF reader must make the same choice, and the mismatch is a foot-gun |
+| `nextn_predict_layers` (1) | *not in the main config* (`mtp_num_hidden_layers: 0`); it is `1` in `mtp/config.json` | must come from the presence of the `mtp/` directory or a flag |
+| `ssm.*`, `mhc.*`, `feed_forward_length`, `attention.head_count*`, `layer_norm_rms_epsilon`, `rope.freq_base`, `rope.scaling.*` | `text_config`, top-level `mhc` block | direct (`mamba_ssm_dtype: float32` agrees with the engine's f32 GDN state) |
+| `general.file_type` → `quant_label` | `quantization_config` | report `AWQ-4B g128 (zp)` |
+
+`loop_settings.counts: [2]` is a second, redundant field for the same thing (LightLLM ignores it,
+uses `eval_count`); treat `eval_count` as authoritative and reject a disagreement.
+
+### 1.5 Tokenizer and chat template
+
+* `chat_template.jinja` is **byte-identical** to the GGUF's `tokenizer.chat_template` (7756 bytes,
+  sha256 `a4aee8afcf2e0711…` both). `sn-core::chat` needs no change beyond reading the file.
+* `tokenizer.json`: `model.type = BPE`, `byte_fallback = false`, merges **247 587** pairs — the same
+  count as `tokenizer.ggml.merges`, and the token strings are *already* in GPT-2 byte space, so
+  ids 0…248 043 agree with the GGUF directly (spot-checked at ids 0–20, 100 000–100 010, the tail,
+  and all the chat specials). No byte-space conversion is needed.
+* Differences to handle: HF has **248 044** tokens, the GGUF **248 320** (= `vocab_size`, the extra
+  276 ids are `[PAD…]` synthesised by the converter) — `Vocab::vocab_size` must come from
+  `config.vocab_size`, and `lm_head` really has 248 320 rows. HF has no `token_type`; the 33
+  `added_tokens` (`special: true`) are the specials, everything else is NORMAL/BYTE by whether the
+  piece is a single byte-space character. `pre_tokenizer` is the Qwen2 regex the engine already
+  implements for `tokenizer.ggml.pre = qwen35`, and `normalizer: NFC` matches the GGUF's
+  `tokenizer.ggml.normalizer.nfc = 1` (recorded, not applied — `Vocab::nfc`).
+
+So: reading `tokenizer.json` with `sn-core::json` + a `Vocab::from_hf_dir` is ~150 lines and needs
+no changes to `bpe.rs`, `text.rs`, `stop.rs`, or the serving surface. A cheaper interim option is
+to keep taking the tokenizer from the GGUF (`--tokenizer-gguf`), since the two vocabularies are the
+same.
+
+---
+
+## 2. What support would buy, measured
+
+### 2.1 Weight bytes per decoded token (same plan, same visits, only the encoding changes)
+
+Method: every GGUF tensor's element count × its plan visit count (blocks 4…27 twice, blocks 52…55 and
+0…3 once, block 56 zero times for plain decode), then re-costed at 0.5227 B/weight for the new
+internal 4-bit block (§6), 0.5625 B for the all-Q4_K counterfactual, and 4 B for the tensors AWQ
+leaves unquantized. `token_embd` is a one-row gather, so it contributes 2.3 KB → 2.1 KB, not a
+matrix; `SN_ROWS`/MTP bytes are excluded (draft off).
+
+| streamed per token (MB) | weights | today (Q4_K+Q6_K) | all-Q4_K (§2.3) | AWQ-4B native |
+|---|---|---|---|---|
+| `ffn_gate` + `ffn_up` | 5637.1 M | 3170.9 | 3170.9 | 2950.7 |
+| `ffn_down` | 2818.6 M | 1909.9 | 1585.4 | 1475.3 |
+| `attn_qkv_gate` | 2113.9 M | 1422.7 | 1189.1 | 1106.5 |
+| `output` (head) | 1017.1 M | 834.4 | 572.1 | 532.4 |
+| `attn_q/k/v/output` | 822.1 M | 468.9 | 462.4 | 430.3 |
+| `ssm_out` | 704.6 M | 396.4 | 396.4 | 368.8 |
+| routers, norms, conv, `ssm_beta_alpha`, `ssm_*` | 19.2 M | 38.8 | 38.8 | 38.3 |
+| **total / decoded token** | | **8241.8** | **7415.1** | **6902.4** |
+| byte-bound floor at 215 GB/s | | 38.3 ms | 34.5 ms | 32.1 ms |
+| that floor alone as t/s | | 26.1 | 29.0 | 31.2 |
+| **+23.8 ms of measured non-byte step cost** | | **62.1 ms ≈ 16.1 t/s (measured)** | 58.3 ms ≈ 17.2 t/s | 55.9 ms ≈ 17.9 t/s |
+
+Two notes on arithmetic already in the repository:
+
+* `Docs/design-plan.md` §5 reports **8.814 GB/token**, computed as stored bytes × 1.52. That counts
+  the whole `token_embd` matrix (572 MB) as streamed, which it is not (one row per token), and
+  rounds the FFN to 4.85 GB where the exact figure is 5.08 GB. The corrected figure is **8.242
+  GB/token**, and the byte-bound ceiling on this card is **26.1 t/s**, not 24.4. Worth fixing in
+  §5 and in `Tools/roofline.py` regardless of whether AWQ ever lands.
+* The last row is the honest expectation: our measured step is 62.065 ms and the byte-bound floor is
+  38.3 ms, so ~24 ms/step is not paid for by weight bytes and an AWQ path does not touch it. The
+  ceiling rises by 19 % while the achievable rate rises by ~11 %. Both statements belong in the
+  decision; only the second one is a user-visible win.
+
+Stored weight slab: today 5.808 GB → an AWQ-backed slab ~4.85 GB (of which ~0.14 GB is the bf16→f32
+expansion of `ssm_beta_alpha`/conv/norms). That also buys KV/GDN cache headroom on the same card,
+which `Docs/design-plan.md` §3 treats as a constraint.
+
+### 2.2 What this does *not* buy
+
+* Prefill is compute-bound, not byte-bound (`Docs/bench.md` §7): a smaller weight is not a faster
+  GEMM. AWQ blocks are *simpler* to decode than Q4_K super-blocks (no 6-bit scale pairs, no
+  low/high nibble split), so the GEMM dequant cost should drop slightly — but the ≥300 t/s prefill
+  line stays open regardless.
+* Quality is a different question from speed. The AWQ checkpoint is a separately calibrated model;
+  `Docs/golden/*` and every cross-engine token comparison stop applying to it (§8).
+
+### 2.3 Do this first, for free: separate "AWQ" from "4 bit everywhere"
+
+Most of the −16 % is the Q6_K blocks (`ffn_down` ×15, `attn_qkv_gate` ×12, `attn_v` ×5, `output`):
+re-encoding everything at plain Q4_K alone takes 8.242 → 7.415 GB/token, i.e. **10 of the 16
+percentage points**. `llama-quantize SenseNova-Loop-9B-Q4_K_M.gguf out-q4k.gguf Q4_K` (the fork can
+read this GGUF) and then `sn run --model out-q4k.gguf --bench 30` measures that step **with zero
+SuperNova code**, and simultaneously tells us whether the model still says useful things at 4-bit
+everywhere. AWQ's remaining 6 % plus its calibrated (per-group, zero-point) encoding and a
+bit-faithful reading of an officially released checkpoint are what the extra work buys on top.
+
+---
+
+## 3. Where the engine is GGUF-shaped today
+
+Format-agnostic already (no change needed): the execution `Plan` (it consumes `Hyperparams`; only
+`from_gguf` is GGUF), the arena/slab model, `program.rs`, the graph capture, the sampler, the GDN
+and attention kernels, the cache layout, the OpenAI surface.
+
+GGUF-shaped, i.e. the actual surface an AWQ path must provide:
+
+| site | what it assumes |
+|---|---|
+| `sn-core::gguf::Gguf` | one file, one `data_start`, one contiguous data section, `tensor_data(t)` borrowed out of the mmap |
+| `sn-core::plan::Hyperparams::from_gguf` | metadata keys (§1.4) |
+| `sn-core::budget::build(plan, g)` | every tensor in the file is attributable to a visit or a known role, **else it errors** |
+| `sn-core::dq::Mat` (`row_bytes`, `row`, `dot_row`) | k-contiguous block rows; `supported_by_reference` = f32/f16/q4_k/q6_k |
+| `sn-core::forward::RefModel::new(plan, g)` | the CPU oracle reads weights through `Mat::by_name(g, …)` |
+| `sn-core::vocab::Vocab::from_gguf` | `tokenizer.ggml.*` |
+| `sn-hip::Substrate::upload_weights` (`lib.rs:321`) | walks `g.tensors()` in ascending-offset order, computes `dq::device_size(t)`, one `hipMemcpy` per tensor, optional repack (**this is the hook**: `q6k_pad` is exactly a repack that grows a tensor from 210→224 B per super-block) |
+| `sn-hip::Substrate::{weight_offsets, weights_addr}` (`lib.rs:412/417`) | a GGUF-offset → device-offset map; `driver.rs:303-318` rebuilds it keyed by **tensor name** and hands programs a `resolve(name) -> (device_offset, type_name)` closure |
+| `sn-hip::gemm::{MATMUL_ROLES, model_shapes, dtype_of}` (`gemm.rs:53/118/129`) | role names are GGUF names; `dtype_of` knows only f32/q4_k/q6_k |
+| `sn-hip::decode::…let t = \|role\| format!("blk.{blk}.{role}")` (`decode.rs:626`), `prefill.rs`, `check.rs:643/716/752` | build GGUF names, then resolve them through that closure; `check.rs` also reads **host** bytes of `hc_*_fn` |
+| `sn-hip::kernels::DType` (`kernels.rs:18`) | F32/F16/Bf16/Q4K/Q6K/Any |
+| `sn-hip::driver` `SN_VERIFY_WEIGHTS` | compares device bytes at the resolved address with the file's bytes |
+| `sn-cli::{main,run,chat,gpu,hip,text,serve}` | `Gguf::open(path)` is the model entry point |
+
+The important observation: **the device side is already name-and-byte-offset based, and a repack hook
+already exists.** Nothing downstream of `upload_weights`/`resolve` needs to know where the bytes came
+from. What is missing is (a) a thing that produces `TensorInfo`s + host bytes for safetensors, and
+(b) an element type the kernels understand.
+
+---
+
+## 4. The three mismatches that actually bite
+
+### 4.1 Loop block numbering — `tensor_block` is GGUF's, not the checkpoint's
+
+`Plan` deliberately encodes GGUF's storage convention: blocks 0…27 are stored under their own index,
+physical 28…31 are stored at `blk.52…55`, MTP at `blk.56`, and `Exec::tensor_block` is "the GGUF
+block this visit reads" (`plan.rs:435-440`, `plan_gates.rs:248` asserts
+`logical 30 → physical 6 → tensor_block 6`). The HF checkpoint has no such trick: it stores each
+physical layer exactly once under `layers.{P}` and the loop is a *runtime* re-run (LightLLM
+`_init_weights` allocates `num_physical_layers` weight objects and aliases them into
+`trans_layers_weight`; caches stay per execution — the same split our `cache.rs` uses).
+
+Consequence: role names must be built from `exec.physical`, not `exec.tensor_block`. The clean fix is
+to stop calling the concept "GGUF block": add `Plan::weight_slot(il)` (=`physical` for the trunk, the
+MTP index for `mtp`) and let the *loader* decide how a slot becomes a name — `fn tensor_name(&self,
+slot, role, kind)` moves from `plan.rs` (GGUF form) into the two readers. Caches, KV strides, and
+`budget.rs` keep using logical/physical indices exactly as now.
+
+### 4.2 Sharded data section
+
+Three safetensors files ⇒ three data sections. `TensorInfo.offset` today is a single file-relative
+offset and the "upload the whole data section once" property (`arena.rs` header, `Gguf::data_section`)
+depends on it. Keep it by making the *manifest* authoritative: the loader emits
+`TensorInfo { name, ne, ty: internal_id, offset: <offset inside the device slab> }` directly,
+computed the way `upload_weights` already computes it (§5), and the shards become an input detail.
+`safetensors` itself is trivial to read dependency-free: `u64 header_len`, JSON header
+(`{name: {dtype, shape, data_offsets}}`), then `data_start = 8 + header_len` aligned to nothing
+(`index.json` gives the shard per tensor). ~120 lines, mirroring `gguf.rs`'s structure, and the
+header can be parsed with the existing `sn-core::json`.
+
+### 4.3 Tensors that are BF16, unquantized, or not used
+
+* BF16 where the engine's kernels take `const float*`: `ssm_norm [128]`, `q_norm/k_norm [256]`,
+  `conv1d [8192,1,4]`, the MTP norms, `mtp.norm` is f32 while its peers are bf16. All tiny
+  (≈ 8 MB total) → **convert to f32 during the load repack**, so every existing elementwise kernel
+  and `Mat::row_f32` keeps working.
+* Unquantized where the GGUF is quantized: `in_proj_a/in_proj_b` (→ `ssm_beta_alpha`) stay BF16
+  because of `modules_to_not_convert`. Cost of the f32 conversion: 1.05 MB/layer × 24 = 25 MB stored,
+  +44 MB streamed per token (= 0.6 % of the total) — acceptable, and it *raises* fidelity over
+  today's Q4_K. (Self-quanthoing those two to the internal 4-bit type is an optional
+  later optimisation; it is also the cheapest way to shrink the MTP block, §11.)
+* Present but unused: `model.visual.*` (0.912 GB) and `model.language_model.loop_gate.logits`
+  (4096 f32, `loop_settings.use_gate = false`). `budget::build` **errors on unattributed tensors**,
+  so the manifest must classify them explicitly (`unused/vision`) and report the count — the same
+  "silently unattributed tensor = silently wrong roofline" rule that made `budget.rs` strict.
+
+---
+
+## 5. Two ways in; recommendation
+
+**S1 — convert to an engine-native image, then change nothing else (recommended first step).**
+A `sn convert hf --in <dir> --out <file>` (or `Tools/awq_to_gguf.py`, stdlib-only, matching the
+other Tools/) that does §1.3's name map, §1.4's metadata synthesis, §1.5's tokenizer tables, and
+re-encodes AWQ blocks into one new element type (§6). Output: a GGUF-shaped file using a private type
+id (say 60, `q4_ag128` — deliberately not llama.cpp-readable, so nobody mistakes it for a normal
+GGUF). After that, `Gguf::open` works, the whole gate suite (`--verify-sweep`, `SN_VERIFY_WEIGHTS`,
+the CPU oracle, `real_model.rs`, `chat-check.py`) works on the new weights unchanged, and the only
+engine work is **one qtype + its kernels + its oracle**. Cost: one 4.8 GB artefact on disk, and one
+conversion run.
+
+**S2 — a native `Safetensors::open(dir)` inside the engine.** Same manifest object; repack happens in
+`upload_weights` (it already does a per-tensor host loop, `q6k_pad` is the precedent). No extra disk.
+Needed eventually (a user downloading a checkpoint should not have to pre-convert), and it is a
+mechanical follow-on once S1 proves the encoding. S2 must keep the memory profile legal: this card
+cannot hold 5.6 GB of checkpoint bytes *and* 4.8 GB of repacked slab at the same time, which rules
+out "bulk-copy the shards, then repack on device" and rules in the existing streaming shape —
+per-tensor host read → repack → one `hipMemcpy`, with a `std::thread` pool over tensors.
+
+Both share the same `Model` seam: `tensors()`, `tensor_data(name)`, `kv/config`, `vocab`. Keep the
+GGUF reader as one implementation of it rather than repainting every call site; `sn-hip` only ever
+touches it through `upload_weights`, `model_shapes`, and `resolve`.
+
+Not recommended: keeping AWQ's column-major packing on the device and writing a second kernel family
+(n-major accumulate, one packed word per lane, x broadcast through LDS). It avoids the transpose, but
+it does not fit the `warps_per_row` / `_rows` / pair-fused / norm-folded structure the decode path is
+built on (§7), so it multiplies the kernel surface instead of shrinking it.
+
+---
+
+## 6. The internal element type (`q4_ag128`)
+
+One super-block = 128 k-contiguous weights:
+
+```
+ 64 B   128 nibbles, k order (unsigned 0..15)
+  2 B   f16 scale           (the checkpoint's scale, copied bit-for-bit)
+  1 B   zero point, 0..15   (kept as a byte, not packed: a 0.5 B packed field would cost
+                            bit-twiddling in the inner loop for 1/256 of a byte)
+= 67 B / 128 weights = 4.1875 bpw = 0.5227 B/weight (+0.6 % vs the checkpoint's 4.156)
+```
+
+* `row_bytes() = ne0/128 * 67`, `device_size(t) = n/128*67`, and `qtypes::bytes_for_n` accepts it.
+* Dequant is `(i32(q) - i32(zp)) * f32(f16(scale))`, accumulated in f32 — exactly the existing
+  contract ("quantised weights, f32 accumulation", design-plan P3), and the value is **exactly** the
+  checkpoint's own dequantised value, so nothing is re-quantized and the conversion is bit-faithful.
+* Why not reuse an existing GGML type: Q4_K cannot hold these values (its `d`/`m` are 6-bit
+  quantised); Q4_1 (32 elements, f16 scale + f16 min) would need each scale copied 4× (4.5 bpw) and
+  rounds `min = −zp·s` to f16 — lossy. A private type is both exact and cheaper.
+* It is strictly simpler to decode than Q4_K, so `sn_gemv_q4_ag` should be at least as fast per byte
+  as `sn_gemv_q4_k` (which is already at bandwidth, `Docs/bench.md` §5).
+
+Register it in `sn-core::qtypes` with a private id and a `name() == "q4_ag128"`, and in
+`sn-hip::kernels::DType::Q4Ag`, plus `gemm::dtype_of("q4_ag128")` and `dq::supported_by_reference`.
+
+---
+
+## 7. Kernel / oracle surface to add
+
+Everything is a mechanical sibling of an existing kernel; the argument lists are the ABI those phases
+already fixed, so geometry stays an argument, not a specialisation.
+
+| new | sibling | why |
+|---|---|---|
+| `sn_gemv_q4_ag`, `sn_gemv_q4_ag_rows` (`SN_ROWS_CASE` — keep `float acc[N] = {0.0f};`, see the Phase 9 lesson) | `sn_gemv_q4_k`, `sn_gemv_q4_k_rows` (`phase5.hip:308/594`) | decode + multi-row (MTP) |
+| `sn_gemv_q4_ag_pair` | `sn_gemv_q4_k_pair` (`phase5.hip:330`) | `ffn_gate`+`ffn_up` fusion |
+| norm-folded variants | the `norm_into_gemv` paths in `decode.rs:1469` | Phase 7 fusion must not silently turn off for the new type |
+| `sn_gemm_q4_ag` | `sn_gemm_q4_k` (`phase5.hip:805`) | prefill |
+| `sn_row_gather_q4_ag`, `_rows` | `sn_row_gather_q4_k` (`phase6.hip:111`), `_rows` (`phase8.hip:122`) | token embedding gather (4-bit head/gather changes the row stride: 4096 weights = 32 blocks = 2144 B vs Q4_K's 2304 B) |
+| `sn_gemv_f32` stays | — | for the f32-converted `ssm_beta_alpha`, routers, conv |
+| `dq::q4ag_dequant` / `q4ag_dot` / `q4ag_pad`-style packer, `Mat::row_bytes` arm | `dq::q4k_*` (`dq.rs:383-451`) | the CPU oracle and the check harness |
+| a new `.hip` translation unit or an extension of `phase5.hip`, plus `Tools/build-kernels.sh` | — | the fatbin list is globbed, but `kernels.rs` registration and the `phase10.fatbin`-sorts-first trap mean the loader must select images by name, not by order |
+
+`gemm::MATMUL_ROLES` does not change (same 13 roles). `model_shapes` gains the new dtype;
+`sn bench gemm --verify-sweep` then covers it automatically, which is what caught the Phase 9 defect.
+
+---
+
+## 8. Numerics and gates — what stops applying
+
+* **Bit-identity to the current model is impossible and must not be attempted**: the AWQ checkpoint is
+  a different quantization of (probably) the same BF16 weights, and it re-quantizes the head and the
+  embedding. `Docs/golden/expected.tsv`, the `--ref-tokens` comparisons against the fork, and
+  `Tools/chat-check.py` stay valid for the GGUF path only.
+* **The strong gate carries over unchanged under S1**: GPU-vs-CPU-oracle agreement (currently 1.7e‑10
+  end to end, `Docs/design-plan.md` Phase 8). Both sides read the same image through the same
+  `Mat`/`q4ag` decoder, so it validates the kernels, not the checkpoint.
+* **New gate for the encoding itself**: a stdlib-only `Tools/awq_ref.py` that walks the shards,
+  dequantises chosen tensors/groups with the §1.2 formula, and writes rows for
+  `Tools/golden-check.py`/`kernel-check.py`. Dequant is bit-exact by construction, so the check is
+  equality on the first N values per block, not a tolerance — that is a stronger check than anything
+  the Q4_K path has.
+* **New end-to-end gate**: a frozen AWQ token corpus (the existing `Tools/gen-chat-corpus.py` /
+  `talk.py` machinery) with per-prompt expected top-1 sequences produced *by this engine* and
+  re-frozen once; plus a quality comparison against the GGUF path (perplexity on the corpus, or the
+  `openai-check.py` task suite) so "AWQ is faster" is never claimed without "and here is what it
+  costs in output quality".
+* `--sp-check` (Phase 9) and `sn gpu gemm --rows 1,2,4,8` should be re-run over the new type: the
+  row-GEMV class is where a new encoding most often goes wrong (uninitialised accumulators,
+  group-boundary handling at `k = 12288`, `n/8` strides).
+
+---
+
+## 9. Load-time cost and memory
+
+* Transposing every matmul's nibbles (≈ 4.5·10⁹ weights) on one host thread is tens of seconds;
+  per-tensor over `std::thread::available_parallelism()` it is a few seconds. It must be streamed
+  per tensor (see S2's memory argument) and reported with a progress line, like the Q6_K pad is.
+* The f32 conversions (§4.3) are copies; the embedding conversion is an in-row nibble reshuffle
+  (no transpose), which is why the head is cheap and the trunk is not.
+* Device budget: weight slab ~4.85 GB (today 5.81 GB), so ~0.96 GB comes back for KV/GDN caches,
+  which is where `Docs/design-plan.md` §3 says the 32 k question is decided.
+
+---
+
+## 10. MTP block (`--draft ≥ 1`)
+
+The draft block ships as a **separate checkpoint** (`mtp/`) with its own `config.json`
+(`mtp_num_hidden_layers: 1`, `full_attention_interval: 1`) and **nothing quantized**: 487 MB BF16 —
+`mtp.fc.weight [4096,8192]`, a full attention block, a full FFN, and four norms. Two consequences:
+
+1. `n_layer_nextn` cannot be read from the main config; the loader must see `mtp/` (or take a flag).
+2. Reading it as f32 costs 973 MB stored and ~3.5× the draft weight bytes per cycle (today's
+   `blk.56.*` is 138 MB Q4_K). Given Phase 9's measured economics (`--draft 1` is 0.96× on this
+   card), that would kill the draft outright. Recommendation: **self-quantize the MTP block into the
+   same `q4_ag128` blocks at load** (the loader needs a quantizer for that anyway, and it only
+   touches draft quality → acceptance rate, never output correctness), and keep its norms as f32.
+
+---
+
+## 11. Open questions / risks, to be closed by measurement
+
+| # | risk | how it gets closed |
+|---|---|---|
+| 1 | Is the AWQ checkpoint the *same* base model as the GGUF? | Compare the two engines' logits on a shared prompt after dequantising to f16 (loose bound); or compare norm statistics per tensor. If not, the "quality" table in §2.2 needs a real measurement, not a guess. |
+| 2 | `context_length` 524 288 vs `max_position_embeddings` 262 144 (yarn 2.0) | Pick one rule, assert it in `check_dims`; the two paths must not disagree about RoPE. |
+| 3 | bf16 → f32 for conv/norms/`beta_alpha` changes values the golden corpus was built on | Expected and fine; re-freeze AWQ golden data (§8). |
+| 4 | `ssm_beta_alpha` at f32 costs +44 MB/token | Measure; if it matters, self-quantize it (it is 4096×64). |
+| 5 | 4-bit `lm_head` and 4-bit embedding (today Q6_K/Q4_K) | Watch the sampled-token agreement on the corpus; the head is 0.53 GB/token of the win, so it is the part worth keeping — but it is also where a bad quantisation shows up first. |
+| 6 | Load time and host memory for the transpose | `SN_LOAD_TRACE=1`-style report: per-shard bytes, per-role repack ms, peak RSS. |
+| 7 | Two `loop_settings` count fields (`counts` vs `eval_count`) | Accept `eval_count`, reject a mismatch. |
+| 8 | Vision tensors | Explicitly unused-classified, never loaded; a future vision phase reopens this. |
+
+---
+
+## 12. Phased plan (each phase has a machine-checkable gate)
+
+**A · Measure the ceiling before writing code (½ day, no engine change).**
+`llama-quantize … Q4_K` + `sn run --bench 30`, and `sn bench gemm --verify-sweep` on the result.
+Gate: a measured t/s delta against the 8.242 → 7.415 GB/token prediction (±10 % of a predicted
++6.4 % end to end); if the prediction is wrong, the roofline assumption behind the whole AWQ case is
+wrong and this plan should be re-scored before it is built. Fix `Tools/roofline.py`'s token_embd
+over-count as part of this phase (§2.1).
+
+**B · The bridge (2–4 days).** `sn convert hf` (or `Tools/awq_to_gguf.py`): §1.3 name map, §1.4
+metadata, §1.5 vocab, `q4_ag128` encoding, unused classification. `Hyperparams::from_hf_config` +
+`Plan::weight_slot` refactor of §4.1 (the GGUF path keeps `tensor_block` as its slot→name rule).
+Gate: `sn dump --plan` on the new file is *identical* to the GGUF's 57-execution plan (the existing
+`plan_gates.rs` invariants hold); `sn dump --tensors` shows every role with the same element counts
+as §2.1's table; `Tools/awq_ref.py` agrees with `sn deq` on ≥ 40 sampled blocks/tensors to the bit;
+`sn hip info` loads it and resolves all 13 `MATMUL_ROLES`.
+
+**C · Encoding + oracle (2–3 days).** `qtypes` entry, `dq::q4ag_{dequant,dot}`, `Mat` arms,
+`supported_by_reference`. Gate: `cargo test -p sn-core` dequant/dot tests + `kernel-check.py`-style
+comparison of the scalar oracle against `Tools/awq_ref.py` over every role's representative tensor.
+
+**D · Kernels (4–6 days).** The six kernels of §7 + registration + `model_shapes`/`dtype_of`.
+Gate: `sn gpu gemm --rows 1,2,4,8` and `sn bench gemm --verify-sweep` report ≥ 150 checks with **0
+failing** on the new type, and the new type's GEMV lands within 5 % of the Q4_K GEMV's achieved
+GB/s (below that, the encoding is not the win the table predicts).
+
+**E · End-to-end (2–3 days).** `sn run/serve/chat` on the converted file; re-frozen AWQ golden
+corpus; quality comparison vs the GGUF path; §9's load-time report; docs (`design-plan.md` §1
+"model facts" gets a second column and a corrected §5 roofline, `bench.md` gets the AWQ rows,
+`numerics.md` gains the AWQ dequant contract). Gate: the CPU-oracle-vs-GPU agreement on an AWQ
+prompt ≤ 1e‑9; decode throughput **≥ +8 % on the same prompt as today's `--bench 30`** (predicted
++11 %, i.e. 62.1 → ~56 ms/step; anything under +8 % means the new GEMV is not reaching the Q4_K
+kernel's achieved GB/s, which phase D already gates, or that the byte model is wrong); `sn serve`'s
+OpenAI suite `openai-check.py` passes with the AWQ token expectations.
+
+**F · (Optional) native `Safetensors::open`** to remove the conversion step, once B–E are stable.
+Gate: byte-for-byte agreement between `S2`'s device slab and `S1`'s image for every tensor
+(a re-usable `SN_VERIFY_WEIGHTS`-style check).
+
+---
+
+## 13. Explicit non-goals
+
+Vision tower (the 0.912 GB of `model.visual.*`); producing our own AWQ quantization of an unquantized
+checkpoint (except the MTP self-quant of §10); GPTQ/Marlin/`g_idx`-style variants; n-major AWQ
+kernels (§5); online/dynamic quantization; changing the GGUF path's behaviour, gates, or golden data.
+
+---
+
+## Appendix A — what the LightLLM fork is (and is not) useful for
+
+`Tools/llama.cpp-awq/LightLLM` is a Python/Triton engine for CUDA. It is **not** a kernel reference:
+its AWQ path (`lightllm/common/quantization/awq.py`) delegates the actual math to vLLM's CUDA ops
+(`awq_gemm`, `awq_dequantize`, `awq_marlin_repack`, `apply_awq_marlin_linear`) and picks between them
+by a batch-size heuristic (`NEED_DEQUANT_WEIGHT = numel >= 256`). None of that builds on ROCm.
+
+It *is* a useful second opinion on semantics, all of which agrees with this document:
+
+* `sensenova_loop/config.py::get_loop_layer_indices` builds the 56-visit execution list from
+  `loop_settings.{start,end,eval_count}` — the same expansion `Plan::build` derives from
+  `loop.count`, and `_init_weights` allocating `num_physical_layers` weights and aliasing
+  `trans_layers_weight` confirms the checkpoint stores each physical layer once (§4.1).
+* `qwen3_5/layer_weights/transformer_layer_weight.py` loads `in_proj_a/in_proj_b` as plain BF16
+  when they appear in `modules_to_not_convert` (HEAD commit "load mixed-precision AWQ checkpoints")
+  — §4.3; and `_split_linear_in_proj_qkv` splits `in_proj_qkv` along `n` with `pack_factor = 8`
+  for `qweight`/`qzeros` and 1 for `scales` — the packing of §1.2.
+* `awq.py::_create_weight` allocates `qweight [k, n/8]`, `scales [k/g, n]`, `qzeros [k/g, n/8]`,
+  confirming the `gemm` layout, and its `pack_factor = 8` matches the measured nibble order.
+* `normalize_model_config` shows how the HF config maps onto engine fields (rope_parameters →
+  rope_scaling, `text_config` flattening) — the same derivation table as §1.4.
+
+Useful as documentation only; nothing in it can be linked, run, or copied here.
