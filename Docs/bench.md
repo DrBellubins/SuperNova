@@ -1393,15 +1393,57 @@ Two conclusions, both quantitative:
    The Phase 9 gate (≥ 32 t/s) is not reachable by speculation alone at these acceptance rates; it
    needs the row GEMV near-ideal *and* ≥ 76 % acceptance, or a draft that costs far less than 5.6 ms.
 
+**Cross-check against the reference implementation (same file, same card, 2026-11-29).** The question
+"is this an MTP defect of this model, or of this Q4_K_M quantization?" is answerable without theory:
+run the fork (`llama.cpp-opensensenova`, `--spec-type draft-mtp`) against the exact same GGUF on the
+same gfx1102. Its absolute throughput is irrelevant here (the fork runs 4.85 t/s on this 16-CU iGPU
+against our 19.2); what is comparable is the **acceptance**, which depends on the weights and the
+draft's wiring, not on the backend.
+
+```
+llama-server -m SenseNova-Loop-9B-Q4_K_M.gguf -c 2048 -ngl 99 -fa 1 --temp 0 --seed 42
+  --spec-type none                      4.85 t/s            (206.3 ms/token)
+  --spec-type draft-mtp --spec-draft-n-max 1   7.07 t/s   draft acceptance 0.968 (30/31), mean len 1.97
+  --spec-type draft-mtp --spec-draft-n-max 3   3.28 t/s   draft acceptance 0.647 (33/51), mean len 2.94
+```
+
+Three things follow, and the third one re-points the whole fix list:
+
+1. **The model's MTP head is not weak, and this quantization is not the problem.** First-draft
+   acceptance is **96.8 %** on these weights in the reference, against our 36–62.5 %. The
+   quantisation cliff that is real for other checkpoints — Unsloth's `UD-Q4_K_XL` of Qwen3.6-27B
+   reporting **0 %** MTP acceptance because `blk.<MTP>.attn_*/ffn_*` are Q4_K while working releases
+   keep them at Q6_K/Q8_0 (HF `unsloth/Qwen3.6-27B-MTP-GGUF` discussion #32), and `unslothai/unsloth`
+   #17402 (base re-quantised under Dynamic 3.1 against the old head: 74 % → 56–66 %) — does **not**
+   bite this file, even though its MTP block is at Q4_K *and* `nextn.eh_proj` is Q4_K where the
+   releases that work ship it at Q8_0. It is a trap to keep clear of, not our cause.
+2. **MTP at draft ≥ 2 is a net loss on this class of card, in the reference too.** Mean length 2.94
+   for 3 drafts is good speculation, and it still costs −32 % throughput, because a 4-row verify on a
+   170 GB/s iGPU is more than the saved steps. Part of that is the fork not having recurrent-state
+   rollback for this architecture (`llm_arch_supports_rs_rollback` does not list `SENSENOVA_LOOP`, so
+   `n_rs_seq` clamps to 0 and any rejection past the first draft re-processes rather than rolls back)
+   — the same wall this engine built §8.4's snapshot machinery to climb.
+3. **Our acceptance is the defect, not the ceiling.** The reference proves **1.97 tokens per verify
+   step at draft 1** is available from these weights. Our cycle costs 1.68 steps (§8.7 table), so
+   1.97 tokens/cycle is **+17 %** ≈ 22 t/s with today's kernels, and more once the verify's second row
+   gets cheaper. §8.6 item 5 — the draft block keeping its own KV and never attending over the trunk
+   prefix — is now the prime suspect rather than a caveat, and the raw-vs-normed `h` hand-off (§8.5)
+   is the second: the reference feeds `build_norm(cur, output_norm)` and gets 97 %, so whichever of
+   these we have wrong, it is us.
+
 Ranked by measured payoff:
 
+* **Draft acceptance 36–62 % → the reference's 97 %** at draft 1: the draft block attending over the
+  trunk prefix instead of only its own KV (§8.6 item 5). Worth **+17 %** on today's cost model, and it
+  is the only change that pays without touching a kernel.
 * **Row GEMV at T = 2–4** (driver: `gemv_*_rows` in `phase5.hip`). In-program the class is 1.45× for
   one extra row where the microbenchmark says 1.28×; getting to the microbenchmark's number saves
   ~7 ms/cycle and drops break-even to 55 %, and a genuinely shared pass (1.15×) would save 13.5 ms and
   drop it to 42 % — at today's 62.5 % acceptance that alone is **+13 % throughput**.
-* **Acceptance** (36–62.5 % against a bar of 55–68 %). `§8.6` item 5 — the draft block attending over
-  its own KV and never the trunk prefix — is the known departure from the reference, and the raw-vs-
-  normed `h` hand-off difference (§8.5) says the front end is not yet the reference's either.
+* **The draft's front end**, once it sees the prefix: the raw-vs-normed `h` hand-off was worth 75.7 %
+  vs 62.5 % acceptance (§8.5), which means the vector we hand the MTP block is still not provably the
+  reference's `t_h_nextn`. Acceptance is measured against the fork's 96.8 % from here on, not against
+  our own earlier number.
 * **The draft's own cost**: 5.64 ms, of which ~4.4 ms is re-reading the 834 MB `output.weight` (the
   MTP block's own weights are 158 MB, 0.8 ms). The head is 84 % of the draft's weight traffic, so a
   cheaper draft head — or not running the head at all in the draft step — is worth ~5 % of throughput
