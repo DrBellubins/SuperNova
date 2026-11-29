@@ -45,7 +45,15 @@ pub fn pinned_bytes(n_chunk: usize, n_seq: usize) -> usize {
     let meta = decode::PIN_META + n_seq * 16;
     let mtp_meta = decode::PIN_META_MTP + n_seq * 16;
     let chunk = PIN_PF_IDS + 8 * n_chunk.max(1);
-    decode::PIN_BYTES.max(meta).max(mtp_meta).max(chunk)
+    // Phase 10.4: the sampler's parameter block, penalty window, grammar mask and logprob staging all
+    // live past the prefill layout, and `sample::PIN_END` is only reachable through an engine that may
+    // sample. An engine that never samples never reserves it, but the slot is host memory, so one
+    // number here keeps the two layouts from ever overlapping.
+    decode::PIN_BYTES
+        .max(meta)
+        .max(mtp_meta)
+        .max(chunk)
+        .max(crate::sample::PIN_END)
 }
 
 /// Workgroup of `sn_attn_prefill_f32`: SN_APQ wavefronts, one per query row. Mirrors

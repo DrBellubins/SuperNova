@@ -295,6 +295,22 @@ pub struct Slots {
     /// The verify program's logits: one vocab row per position the draft chain touched. Kept apart
     /// from `head` so the decode program's single-row head and its sampling node are untouched.
     pub vlogits: usize,
+    /// Phase 10.4 (the sampler chain). Every one of these is 0 until [`Slots::reserve_sampler`], so an
+    /// engine that only ever runs greedy pays nothing for the sampler set.
+    ///
+    /// `s_pin` / `s_ring` are the **device** copies of the pinned parameter block and penalty window,
+    /// and are graph input nodes — that is what lets a request change `top_p` without rebuilding or
+    /// recapturing anything. `s_w` is the chain's working logits (the head itself is never modified),
+    /// `s_sc` its scratch, `s_hist` its two histograms, `s_stage_*` the top_logprobs staging, `s_mask`
+    /// the grammar bitmap.
+    pub s_pin: usize,
+    pub s_ring: usize,
+    pub s_w: usize,
+    pub s_sc: usize,
+    pub s_hist: usize,
+    pub s_stage_ids: usize,
+    pub s_stage_v: usize,
+    pub s_mask: usize,
 }
 
 /// f32 activations throughout Phase 4; the f16 kernel variants exist so Phase 7 can move them
@@ -357,8 +373,34 @@ impl Slots {
             concat: 0,
             mtp_emb: 0,
             vlogits: 0,
+            s_pin: 0,
+            s_ring: 0,
+            s_w: 0,
+            s_sc: 0,
+            s_hist: 0,
+            s_stage_ids: 0,
+            s_stage_v: 0,
+            s_mask: 0,
         };
         Ok((s, act.total()))
+    }
+
+    /// The Phase 10.4 sampler buffers on top of a decode/prefill layout: about one extra copy of the
+    /// vocabulary (`s_w`), 64 KB of histogram, a 32 KB mask, and a few KB of scratch and staging.
+    /// Returns the new arena total, exactly as [`Slots::reserve_spec`] does, so the caller sizes the
+    /// slab with the result. About 1.1 MB at this checkpoint's vocabulary — against a 608 MB cache
+    /// geometry, which is why it is worth a switch rather than a faster sampler.
+    pub fn reserve_sampler(&mut self, act: &mut Arena, vocab: usize) -> Result<usize> {
+        use crate::sample as s;
+        self.s_pin = act.reserve_aligned("samp_pin", 4 * s::PARAMS_WORDS)?;
+        self.s_ring = act.reserve_aligned("samp_ring", 4 * s::MAX_RING)?;
+        self.s_sc = act.reserve_aligned("samp_scratch", 4 * s::SCRATCH_WORDS)?;
+        self.s_hist = act.reserve_aligned("samp_hist", 4 * s::HIST_WORDS)?;
+        self.s_w = act.reserve_aligned("samp_w", f32s(vocab))?;
+        self.s_stage_ids = act.reserve_aligned("samp_ids", 4 * s::MAX_PAIRS)?;
+        self.s_stage_v = act.reserve_aligned("samp_vals", 4 * s::MAX_PAIRS)?;
+        self.s_mask = act.reserve_aligned("samp_mask", vocab.div_ceil(8))?;
+        Ok(act.total())
     }
 
     /// The Phase 9 buffers, reserved on top of a decode/prefill layout: the MTP block's front end

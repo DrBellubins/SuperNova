@@ -1029,12 +1029,71 @@ request‑layer 400s — and the split is real: `continue_final_message:true` wi
 `add_generation_prompt:true` is a 400 in llama.cpp before the template is consulted, which is why those
 cases have a frozen `.prompt` and are still refused over the wire.
 
-**10.4, 10.5 and the rest of 10.3 remain**: `/v1/chat/completions` + `/v1/completions` and SSE, stop ids
-and stop sequences (`chat::stop_ids`/`stop_sequences` exist), samplers and `logprobs` on device, CORS /
-API keys / chunked transfer if any client needs them, sessions, `Tools/openai-check.py`, and CI. Test
-state (2026‑11‑28b): `cargo test --workspace` green **including** the Phase 9 accept‑rate
-tripwire; `cargo clippy
---workspace --all-targets` 0.
+**10.4 is in (2026‑11‑29), with two named gaps.** What landed:
+
+* **Stopping.** `sn-core::stop` (`Stop`, `held_back`, `first_match`, `Stream`) plus `sn-hip::generate`,
+  the loop every front end shares: `drive()` applies the rules to any token source — an end‑of‑turn id
+  ends the turn *before* it is decoded, a stop string that straddles a token boundary still truncates,
+  and held‑back bytes are released only once they cannot become a stop — and
+  `Engine::generate_request` feeds it real decode steps. The raw‑id loop got the id‑half of the same
+  rules (`Engine::generate_stopped`), so the golden measurements keep stepping a fixed number of times
+  while a request stops on its turn id, and `sn run --say` prints a completion with its stop reason
+  (`--eos`, `--stop`). Seven unit tests in `generate.rs` cover the rules without a GPU.
+
+`--eos`/`--stop`. Seven unit tests in `generate.rs` cover the rules without a GPU.
+
+* **Device samplers.** `kernels/phase10.hip` + `sn-hip::sample`: penalties, mask, top‑k, typ‑p, top‑p,
+  min‑p, the Gumbel draw, and the chosen token's log‑probability, all inside the captured graph, all
+  reading per‑request values from pinned memory — so one sampled graph serves every request and nothing
+  is re‑captured. `sn_core::sampler` is the scalar definition of the chain (penalties → mask → top‑k →
+  typ‑p → top‑p → min‑p → temperature), the host oracle the device is measured against, and the place
+  the request JSON fields, aliases and ranges are parsed. The greedy program is untouched: the sampled
+  program is the greedy one with the argmax op replaced, so the Phase 6–9 op‑count and bit‑identity
+  gates still mean what they said.
+
+* **`logprobs` without a logits read‑back.** `sn_sample_emit` writes the chosen token's
+  log‑probability into pinned memory next to the token id; `Engine::sampled_logprob` reads two words.
+  `top_logprobs` staging exists but is short (gap 1).
+
+* **Grammars.** `sn-core::grammar`: a GBNF subset (literals, alternation, concatenation, groups, `*`
+  `+` `?`, negated classes, escapes, `<...>`, comments, recursive rules with `check()` refusing dangling
+  references), advanced by Brzozowski derivatives memoised on `(state, byte)`, emitting the
+  set=allowed bitmap `sn_sample_prep` honours. Constrained requests run through the same loop as everything
+  else (`Engine::generate_constrained` → `drive`): mask computed from the current state, one pinned copy
+  uploaded, the chain kills the candidates inside the graph, the state advances by the accepted token's
+  *piece*. `sn run --say --grammar 'root ::= [0-9]+'` on the 9B emits `123456789012` and nothing else
+  (10 of 248 320 tokens allowed by the last mask, 8.3 ms/token of host mask work against ~114 ms/token
+  of decode); `Engine::generate_constrained` is gated end‑to‑end by
+  `a_constrained_request_emits_only_grammar_legal_text`. The mask upload is the one documented exception to P1
+  for constrained requests; unconstrained requests stay graph‑only.
+
+Two gaps are recorded rather than papered over, each an `#[ignore]` test that reproduces it:
+
+1. ~~`top_logprobs` pair staging~~ — **fixed the same day**: `sn_sample_probs_emit` read the staging
+   cursor with `(int)sc[SC_CURSOR]`, but the cursor is an *integer held in a float slot* (bumped with an
+   atomic on the word), so six collected candidates read as `8.4e-45` → zero pairs. The gate
+   (`staged_top_logprobs_match_the_reference`, no longer ignored) asserts the count, the order, and that
+   nothing staged is worse than the worst the reference kept — membership as a bound, not set equality,
+   because the `n_probs` threshold is a bracket edge and can swap one boundary candidate for another.
+2. `the_staged_logprob_is_a_logprob_on_a_full_row` — over a full 248 320‑wide logits row the staged
+   log‑probability is 0.23 nats off the reference (0.145 on the 4096‑wide test head), so the
+   normalisation reaching `sn_sample_emit` is wrong in a way the narrow head does not show, and the
+   residual is a *mass excess* (device `Z` ≈ 1.15–1.26× the reference's), not a precision loss — which
+   rules out f32 summation order as the cause. Sharpest lead, from 10.4's constrained path: on a masked
+   row the staged logprob is correct (−10.08) when the chain runs as an **op range** (`launch_sampled_ops`)
+   but `+inf` when the same engine runs it as a **captured graph** (`Engine::step`, i.e. every real
+   request) — with `ZT` reading exactly 0 there. Same spec, same kernels, different executor: the graph
+   is not running the same normalisation the op list does, and `sn_sample_maxsurvive` (the survivor
+   maximum, added so a masked row's exponent shift is taken over what actually stands) is the newest
+   difference between the two. Start there.
+   `Grammar`'s JSON path has a third, in `recursive_json_grammar_accepts_and_refuses_where_it_should`:
+   after a completed sub‑value a space is refused, i.e. the derivative drops a nullable head's tail.
+
+**10.5 and the rest of 10.3 remain**: `/v1/chat/completions` + `/v1/completions` and SSE (the engine
+side — generation, stopping, sampling, logprobs — is now in `generate`/`sample`, so these are request
+plumbing), CORS / API keys / chunked transfer if any client needs them, sessions,
+`Tools/openai-check.py`, and CI. Test state (2026‑11‑29): `cargo test --workspace` green with 2 + 3
+ignored tests named above; `cargo clippy --workspace --all-targets` 0.
 
 The contract is `llama-server`'s, not a re‑interpretation of it. The reference of record is
 `llama.cpp-opensensenova/tools/server/README.md` ("API Endpoints" + "OpenAI‑compatible API Endpoints") and,

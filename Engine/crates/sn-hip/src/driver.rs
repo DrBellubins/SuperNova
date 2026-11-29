@@ -30,6 +30,7 @@ use crate::ops;
 use crate::phase6;
 use crate::prefill::{self, chunk_lengths};
 use crate::program::{Graph, Program, ProgramBuilder};
+use crate::sample;
 use crate::{human, Substrate};
 
 /// The fusion preset this engine runs by default: **nothing folded**.
@@ -145,6 +146,13 @@ pub struct Engine {
     wmap: std::collections::HashMap<String, (u64, String)>,
     n_chunk: usize,
     n_ctx: usize,
+    // ---- Phase 10.4: the sampled program ---------------------------------------------------
+    /// The sampled decode program per sequence, built the first time a request asks for anything but
+    /// greedy. Kept separate from `seqs` rather than replacing it: the greedy program is what every
+    /// earlier phase's number was measured with, and it has to stay reachable.
+    sampled: Vec<SeqProgram>,
+    /// The op range of the sampler chain inside the sampled program (`launch_sampled_ops`' world).
+    sampled_range: std::ops::Range<usize>,
     // ---- Phase 9: the speculative pair ------------------------------------------------
     /// Draft length (0 = speculation is off; nothing below is built then).
     n_draft: usize,
@@ -173,7 +181,8 @@ impl Engine {
         let n6 = phase6::register_phase6(&sub.dev, &mut reg)?;
         let n8 = prefill::register_phase8(&sub.dev, &mut reg)?;
         let n9 = mtp::register_phase9(&sub.dev, &mut reg)?;
-        if n4 == 0 || n5 == 0 || n6 == 0 || n8 == 0 || n9 == 0 {
+        let n10 = sample::register_phase10(&sub.dev, &mut reg)?;
+        if n4 == 0 || n5 == 0 || n6 == 0 || n8 == 0 || n9 == 0 || n10 == 0 {
             return Err(Error::msg("a kernel image registered nothing - run Tools/build-kernels.sh"));
         }
 
@@ -199,6 +208,9 @@ impl Engine {
             // The MTP front end, and a logits row for every position the verify step covers.
             slots.reserve_spec(&mut layout.activations, plan, n_draft + 1)?;
         }
+        // Phase 10.4: the sampler chain's buffers. Always reserved — about 1.1 MB, and an engine that
+        // cannot sample cannot serve a request that asks for a temperature.
+        slots.reserve_sampler(&mut layout.activations, plan.hp.vocab)?;
         let geom = CacheGeom::from_plan(plan, cfg.n_ctx, cfg.n_seq, cfg.n_snap.max(n_draft), cfg.kv, n_draft > 0);
         let cache_layout = CacheLayout::reserve(&mut layout.caches, plan, &geom)?;
         if std::env::var_os("SN_ARENA").is_some() {
@@ -417,6 +429,8 @@ impl Engine {
             arena_bytes: act_bytes,
             wmap: names,
             n_chunk: cfg.n_chunk,
+            sampled: Vec::new(),
+            sampled_range: 0..0,
             n_ctx: geom.n_ctx,
             n_draft,
             mtp_exec: if n_draft > 0 { plan.execs.iter().position(|e| e.mtp != 0) } else { None },
@@ -469,8 +483,191 @@ impl Engine {
     /// pinned staging, one graph launch (design-plan §8 "no CPU work in the decode loop").
     pub fn step(&mut self, seq: usize, token: u32, pos: u32) -> Result<()> {
         self.stage(seq, token, pos)?;
-        self.seqs[seq].graph.replay(&self.sub.dev, self.sub.stream)?;
+        // The greedy graph unless a request has asked for something else; `enable_sampler` is what
+        // makes the other one exist, and it is called by the request layer, not by `open`.
+        if self.sampled.is_empty() {
+            self.seqs[seq].graph.replay(&self.sub.dev, self.sub.stream)?;
+        } else {
+            self.sampled[seq].graph.replay(&self.sub.dev, self.sub.stream)?;
+        }
         self.sub.sync()
+    }
+
+    // ---- Phase 10.4: the sampled program ------------------------------------------------------
+
+    /// Build (once per process) the sampled variant of every sequence's program and capture it. Called
+    /// by the first request that asks for anything but greedy; the greedy path never pays for it.
+    ///
+    /// The program is the greedy op list with its `sample`-class op replaced by the chain (see
+    /// [`sample::sampled_spec`]), so "only the tail differs from the measured program" is a property of
+    /// this code rather than a claim about it.
+    pub fn enable_sampler(&mut self) -> Result<()> {
+        if !self.sampled.is_empty() {
+            return Ok(());
+        }
+        let mut out = Vec::new();
+        let mut range = 0..0;
+        for seq in 0..self.seqs.len() {
+            let (spec, r) = sample::sampled_spec(&self.seqs[seq].spec, &self.slots, &self.bases, self.vocab)?;
+            // `sampled_spec`'s range is an index into the *spec*'s op list; a built program starts with
+            // its pinned input nodes, so every program index is shifted by how many there are. Reading
+            // a stale pinned slot is exactly what a wrong window produces, and it looks like a wrong
+            // sampler rather than a launch that never happened.
+            if spec.pending() != 0 {
+                return Err(Error::msg("the sampled program has pending launches"));
+            }
+            let mut b = ProgramBuilder::new(&self.sub.dev);
+            spec.build(&self.reg, &mut b, true)?;
+            let program = b.finish();
+            let stream = self.sub.new_stream()?;
+            // Warm up outside the capture: the sampler kernels run here for the first time, and a module
+            // load inside a stream capture is a hang nobody diagnoses.
+            program.launch(&self.sub.dev, stream)?;
+            check("sampled warmup", self.sub.dev.api.hipStreamSynchronize.unwrap()(stream), &self.sub.dev.api)?;
+            let graph = Graph::capture(&self.sub.dev, stream, &program)?;
+            self.sub.destroy_stream(stream);
+            let shift = spec.inputs.len();
+            range = (r.start + shift)..(r.end + shift);
+            assert_eq!(
+                program.len(),
+                spec.ops.len() + shift,
+                "the sampled program is not the spec plus its input nodes"
+            );
+            out.push(SeqProgram { spec, program, graph });
+        }
+        self.sampled = out;
+        self.sampled_range = range;
+        Ok(())
+    }
+
+    /// True once the sampled program exists, i.e. for the duration of any request that samples.
+    pub fn sampler_enabled(&self) -> bool {
+        !self.sampled.is_empty()
+    }
+
+    /// The greedy decode program's spec: the op list every earlier phase's count and every
+    /// `Docs/bench.md` number was taken from.
+    pub fn decode_spec(&self) -> &ProgramSpec {
+        &self.seqs[0].spec
+    }
+
+    /// The sampled program's op count, 0 before [`Engine::enable_sampler`].
+    pub fn sampled_ops(&self) -> usize {
+        self.sampled.first().map(|s| s.spec.len()).unwrap_or(0)
+    }
+
+    /// The sampler chain's op range inside the sampled program. `sn gpu sample` launches exactly this
+    /// range, which is what makes the gate measure the launches a served request replays rather than a
+    /// second copy of the kernels.
+    pub fn sampler_range(&self) -> std::ops::Range<usize> {
+        self.sampled_range.clone()
+    }
+
+    /// Launch ops `from..to` of the sampled program without the graph. Gate and bisect path.
+    pub fn launch_sampled_ops(&mut self, seq: usize, from: usize, to: usize) -> Result<()> {
+        if self.sampled.is_empty() {
+            return Err(Error::msg("the sampled program is not built (enable_sampler)"));
+        }
+        self.sampled[seq].program.launch_range(&self.sub.dev, self.sub.stream, from, to)?;
+        self.sub.sync()
+    }
+
+    /// Stage one step's sampling parameters and the penalty window (the accepted tokens, newest last).
+    /// `step` is the index of the token about to be sampled *within this request*, which is what makes
+    /// the random stream a function of the request rather than of the process.
+    pub fn stage_sampler(&mut self, p: &sn_core::sampler::Params, history: &[u32], step: u32, mask_on: bool) -> Result<()> {
+        let vocab = self.vocab;
+        let staged = {
+            let pinned = self.sub.io_mut().ok_or_else(|| Error::msg("no pinned slot"))?;
+            let bytes = pinned.as_mut_bytes();
+            let ring_n = sample::stage_params(bytes, p, vocab, step, mask_on, history.len());
+            let start = history.len().saturating_sub(ring_n);
+            sample::stage_ring(bytes, &history[start..], ring_n);
+            ring_n
+        };
+        if staged == 0 && p.penalty_last_n > 0 && (p.repeat != 1.0 || p.freq != 0.0 || p.present != 0.0) {
+            // The window is on but nothing was staged: the penalties would be silently inert, which is
+            // a wrong answer that looks like a stylistic preference.
+            return Err(Error::msg("penalties are enabled but no token history was staged"));
+        }
+        Ok(())
+    }
+
+    /// Upload a grammar mask (one bit per token) into the device slot the chain reads. This is the one
+    /// per-token `hipMemcpy` the engine makes, and only a request that asked for a grammar pays it —
+    /// the design plan scopes constrained decoding as the documented exception to P1 for this reason.
+    pub fn stage_mask(&mut self, mask: &[u8]) -> Result<()> {
+        let want = self.vocab.div_ceil(8);
+        if mask.len() != want {
+            return Err(Error::msg(format!(
+                "a grammar mask for {} tokens is {} bytes, got {}",
+                self.vocab, want, mask.len()
+            )));
+        }
+        let dst = self.bases.activations + self.slots.s_mask as u64;
+        sample::upload_mask(&self.sub.dev.api, dst, mask, self.sub.stream)
+    }
+
+    /// The chosen token's log-probability and the staged `top_logprobs` pairs the last replay left in
+    /// pinned memory — written by the sample op, so they cost no logits read-back.
+    pub fn sampled_logprob(&mut self) -> Result<(f32, Vec<(u32, f32)>)> {
+        let io = self.sub.io_mut().ok_or_else(|| Error::msg("no pinned slot"))?;
+        Ok(sample::read_logp(io.as_mut_bytes()))
+    }
+
+    /// Issue by hand the two pinned copies the sampled graph makes as input nodes: the parameter block
+    /// and the penalty window. A gate that launches the chain's op range *without* the graph needs
+    /// these, because the input nodes live at the head of the program, not next to the chain — and doing
+    /// it explicitly is also the clearest statement of what a sampled step stages.
+    pub fn sync_sampler_inputs(&mut self) -> Result<()> {
+        let (pin_dev, ring_dev) = (
+            self.bases.activations + self.slots.s_pin as u64,
+            self.bases.activations + self.slots.s_ring as u64,
+        );
+        let io = self.sub.io_mut().ok_or_else(|| Error::msg("no pinned slot"))?;
+        let addr = io.addr();
+        let api = self.sub.dev.api;
+        for (dst, src, len) in [
+            (pin_dev, addr + sample::PIN_SAMP as u64, 4 * sample::PARAMS_WORDS),
+            (ring_dev, addr + sample::PIN_RING as u64, 4 * sample::MAX_RING),
+        ] {
+            check(
+                "hipMemcpyAsync(sampler inputs)",
+                api.hipMemcpyAsync.unwrap()(
+                    dst as *mut std::ffi::c_void,
+                    src as *const std::ffi::c_void,
+                    len,
+                    crate::hip::MEMCPY_HOST_TO_DEVICE,
+                    self.sub.stream,
+                ),
+                &api,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Overwrite the head with logits. Only a gate or a bisect wants this: it is how `sn gpu sample`
+    /// feeds the chain a distribution of its choosing without running a forward at all.
+    pub fn write_logits(&mut self, logits: &[f32]) -> Result<()> {
+        if logits.len() != self.vocab {
+            return Err(Error::msg(format!(
+                "wrote {} logits into a {vocab}-wide head",
+                logits.len(),
+                vocab = self.vocab
+            )));
+        }
+        let dst = self.bases.activations + self.slots.head as u64;
+        let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+        check(
+            "hipMemcpy(logits)",
+            self.sub.dev.api.hipMemcpy.unwrap()(
+                dst as *mut std::ffi::c_void,
+                bytes.as_ptr() as *const std::ffi::c_void,
+                bytes.len(),
+                crate::hip::MEMCPY_HOST_TO_DEVICE,
+            ),
+            &self.sub.dev.api,
+        )
     }
 
     /// The compiled prefill program for one chunk length, if this engine has built one. Its op list
@@ -769,7 +966,44 @@ impl Engine {
         self.generate_with(seq, prompt, n_new, chunk, false, on_token)
     }
 
-    pub fn generate_with(&mut self, seq: usize, prompt: &[u32], n_new: usize, chunk: usize, row_logits: bool, mut on_token: impl FnMut(usize, u32, &[f32])) -> Result<Vec<u32>> {
+    pub fn generate_with(&mut self, seq: usize, prompt: &[u32], n_new: usize, chunk: usize, row_logits: bool, on_token: impl FnMut(usize, u32, &[f32])) -> Result<Vec<u32>> {
+        Ok(self.generate_inner(seq, prompt, n_new, chunk, row_logits, &[], on_token)?.0)
+    }
+
+    /// The raw-id form of the request-level stopping rules (design-plan §10.4 item 1): the same decode
+    /// loop, but it also ends on an end-of-turn id.
+    ///
+    /// Only the id-level rule lives here. Stop *sequences* are a property of the decoded text, and a
+    /// loop that has ids but no vocabulary cannot apply them — that half belongs to
+    /// [`crate::generate::drive`], which is where the text-level request loop runs. Keeping the two
+    /// apart is deliberate: the golden checks and the Phase 9 comparisons go through this function and
+    /// must keep stepping a fixed number of times, so `eos` is empty for them.
+    // Eight positional arguments because a decode call is positional: slot, prompt, budget, chunk, read-back, stop ids, callback.
+        #[allow(clippy::too_many_arguments)]
+    pub fn generate_stopped(
+        &mut self,
+        seq: usize,
+        prompt: &[u32],
+        n_new: usize,
+        chunk: usize,
+        row_logits: bool,
+        eos: &[u32],
+        on_token: impl FnMut(usize, u32, &[f32]),
+    ) -> Result<(Vec<u32>, crate::generate::Reason)> {
+        self.generate_inner(seq, prompt, n_new, chunk, row_logits, eos, on_token)
+    }
+
+    #[allow(clippy::too_many_arguments)] // as `generate_stopped`
+    fn generate_inner(
+        &mut self,
+        seq: usize,
+        prompt: &[u32],
+        n_new: usize,
+        chunk: usize,
+        row_logits: bool,
+        eos: &[u32],
+        mut on_token: impl FnMut(usize, u32, &[f32]),
+    ) -> Result<(Vec<u32>, crate::generate::Reason)> {
         if prompt.is_empty() {
             return Err(Error::msg("generate needs at least one prompt token"));
         }
@@ -789,6 +1023,9 @@ impl Engine {
             let next = self.sampled()?;
             out.push(next);
             on_token(prompt.len(), next, &[]);
+            if eos.contains(&next) {
+                return Ok((out, crate::generate::Reason::Eos));
+            }
         } else {
             for (t, &tok) in prompt.iter().enumerate() {
                 self.step(seq, tok, pos)?;
@@ -797,10 +1034,14 @@ impl Engine {
                     let next = self.sampled()?;
                     out.push(next);
                     on_token(prompt.len(), next, &[]);
+                    if eos.contains(&next) {
+                        return Ok((out, crate::generate::Reason::Eos));
+                    }
                 }
             }
         }
         let mut cur = *out.last().ok_or_else(|| Error::msg("no token sampled after the prompt"))?;
+        let mut stopped = crate::generate::Reason::MaxTokens;
         for _ in 0..n_new {
             if pos as usize >= self.n_positions {
                 return Err(Error::msg(format!(
@@ -816,8 +1057,13 @@ impl Engine {
             // passes `row_logits = false` and pays no host traffic (it is a 1 MB read-back).
             let lg = if row_logits { self.logits()? } else { Vec::new() };
             on_token(pos as usize, cur, &lg);
+            if eos.contains(&cur) {
+                // Reported, and the token is kept: it is part of the transcript the next turn reuses.
+                stopped = crate::generate::Reason::Eos;
+                break;
+            }
         }
-        Ok(out)
+        Ok((out, stopped))
     }
 
     /// Clear one sequence's caches: KV by resetting its length (append-only storage needs no

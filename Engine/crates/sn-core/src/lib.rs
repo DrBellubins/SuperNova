@@ -15,6 +15,9 @@
 //! * [`vocab`]  — the GGUF vocabulary: pieces, kinds, specials (Phase 10)
 //! * [`bpe`]    — the Qwen3.5 pre-tokenizer, the merge loop, id → bytes (Phase 10)
 //! * [`json`]   — the hand-written JSON reader/writer the CLI and the server share (Phase 10.3)
+//! * [`stop`]   — when a completion is over: EOS ids and stop sequences with prefix hold-back (10.4)
+//! * [`sampler`] — what a request's sampling parameters mean, and the scalar oracle for the device
+//!   sampler chain (10.4)
 
 pub mod bpe;
 pub mod budget;
@@ -23,12 +26,15 @@ pub mod error;
 pub mod forward;
 pub mod gguf;
 pub mod chat;
+pub mod grammar;
 pub mod json;
 pub mod num;
 pub mod oracle;
 pub mod paths;
 pub mod plan;
 pub mod qtypes;
+pub mod sampler;
+pub mod stop;
 pub mod sys;
 pub mod text;
 pub mod unicode_tbl;

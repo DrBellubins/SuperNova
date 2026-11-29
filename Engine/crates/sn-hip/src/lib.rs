@@ -22,6 +22,7 @@ pub mod cache;
 pub mod check;
 pub mod decode;
 pub mod driver;
+pub mod generate;
 pub mod gemm;
 pub mod hip;
 pub mod kernels;
@@ -30,6 +31,7 @@ pub mod ops;
 pub mod phase6;
 pub mod prefill;
 pub mod program;
+pub mod sample;
 
 use std::ffi::c_void;
 

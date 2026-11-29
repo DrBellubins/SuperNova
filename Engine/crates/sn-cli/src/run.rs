@@ -12,6 +12,18 @@ use sn_core::plan::{Hyperparams, Plan};
 use sn_hip::cache::KvKind;
 use sn_hip::driver::{Engine, EngineCfg};
 
+/// `--grammar` accepts GBNF inline or a file: `@path`, a bare path, or the text itself (recognised by
+/// the `::=` a rule always contains, so a one-line grammar can be typed on the command line).
+fn inline_or_file(v: &str) -> Result<String> {
+    if let Some(p) = v.strip_prefix('@') {
+        return Ok(std::fs::read_to_string(p)?);
+    }
+    if v.contains("::=") {
+        return Ok(v.to_string());
+    }
+    Ok(std::fs::read_to_string(v)?)
+}
+
 /// One row of `Docs/golden/expected.tsv`.
 pub struct Expected {
     pub id: String,
@@ -90,9 +102,14 @@ pub fn cmd_run(positional: &[String], opt_val: &dyn Fn(&str) -> Option<String>) 
     } else if let Some(list) = opt_val("-t").or_else(|| opt_val("--tokens")) {
         list.split(',').filter_map(|t| t.trim().parse::<u32>().ok()).collect()
     } else if let Some(text) = opt_val("-p").or_else(|| opt_val("--prompt")) {
+        // Phase 10.1 made this possible: `-p` used to point at `Tools/tok`. Special tokens are
+        // honoured (`parse_special`), because a prompt typed as `<|im_end|>` means the token, and
+        // nothing is added implicitly: `add_bos_token` is false in this checkpoint, and the chat
+        // framing is `sn chat`'s job, not this one's.
+        sn_core::bpe::Tokenizer::load(&g)?.encode(text.as_bytes(), true, false)
+    } else if let Some(text) = opt_val("--text") {
         return Err(Error::msg(format!(
-            "the GGUF tokenizer is Phase 10 work; tokenise {text:?} with Tools/tok and pass it with --ids or -t\n\
-             (the golden prompts are already tokenised: try --golden p1-capital)"
+            "{text:?} is not a token id; use -p \"{text}\" for text, or --ids / -t for ids"
         )));
     } else {
         return Err(Error::msg("sn run needs --golden <id>, --ids <file> or -t 1,2,3"));
@@ -202,6 +219,124 @@ pub fn cmd_run(positional: &[String], opt_val: &dyn Fn(&str) -> Option<String>) 
     );
     for (class, n) in spec.counts() {
         out += &format!("  {class:<8} {n:>5}\n");
+    }
+
+    // ---- `--say`: generate text, and stop like a request does -----------------------------------
+    //
+    // Everything above is token ids in, token ids out, because that is what the golden gates and the
+    // Phase 9 comparisons compare. `--say` is the request-level path instead (design-plan §10.4): the
+    // stopping rules, the on-device sampler whenever a sampler flag is given, decoded text on stdout.
+    if flag("--say") {
+        let tk = sn_core::bpe::Tokenizer::load(&g)?;
+        let mut sp = sn_core::sampler::Params::default();
+        // A sampler flag means the sampled graph, even when its value is the default: the flag is the
+        // user's intent, and the graph choice follows it.
+        let sampling = ["--temperature", "--top-k", "--top-p", "--min-p", "--typ-p", "--repeat-penalty", "--frequency-penalty", "--presence-penalty", "--repeat-last-n", "--seed", "--logprobs"]
+            .iter()
+            .any(|n| opt_val(n).is_some());
+        let num = |name: &str, dst: &mut f32| -> Result<()> {
+            if let Some(v) = opt_val(name) {
+                *dst = v.parse().map_err(|_| Error::msg(format!("{name} wants a number, got {v:?}")))?;
+            }
+            Ok(())
+        };
+        let int = |name: &str, dst: &mut i32| -> Result<()> {
+            if let Some(v) = opt_val(name) {
+                *dst = v.parse().map_err(|_| Error::msg(format!("{name} wants an integer, got {v:?}")))?;
+            }
+            Ok(())
+        };
+        num("--temperature", &mut sp.temp)?;
+        num("--top-p", &mut sp.top_p)?;
+        num("--min-p", &mut sp.min_p)?;
+        num("--typ-p", &mut sp.typ_p)?;
+        num("--repeat-penalty", &mut sp.repeat)?;
+        num("--frequency-penalty", &mut sp.freq)?;
+        num("--presence-penalty", &mut sp.present)?;
+        int("--top-k", &mut sp.top_k)?;
+        int("--repeat-last-n", &mut sp.penalty_last_n)?;
+        if let Some(v) = opt_val("--seed") {
+            sp.seed = v.parse().unwrap_or(0);
+        }
+        if let Some(v) = opt_val("--logprobs") {
+            sp.n_probs = v.parse().unwrap_or(0);
+        }
+        if sampling {
+            eng.enable_sampler()?;
+        }
+        // The checkpoint's own end-of-turn id unless the caller overrides it; `--eos ''` turns the
+        // rule off, which is what a completion that has to run past the turn marker wants.
+        let eos: Vec<u32> = match opt_val("--eos") {
+            Some(v) => v
+                .split(',')
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().parse::<u32>())
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|_| Error::msg("--eos wants comma-separated token ids"))?,
+            None => vec![tk.vocab.eos as u32],
+        };
+        let stops: Vec<String> = opt_val("--stop")
+            .map(|v| v.split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect())
+            .unwrap_or_default();
+        let stop = sn_core::stop::Stop::new(eos, &stops);
+        // `--grammar` / `--json-schema`: constrained decoding (design-plan §10.4 item 4). A grammar
+        // implies the sampled program — an argmax cannot be steered by a mask it never consults.
+        let grammar_src = match (opt_val("--grammar"), opt_val("--json-schema")) {
+            (Some(g), _) => Some(inline_or_file(&g)?),
+            (None, Some(p)) => Some(sn_core::grammar::schema_grammar(&std::fs::read_to_string(p)?)?),
+            (None, None) => None,
+        };
+        let dec = |ids: &[u32]| tk.decode(ids);
+        let say0 = std::time::Instant::now();
+        let done = match &grammar_src {
+            None => eng.generate_request(0, &prompt, chunk.max(1), &sp, &stop, n_new, &dec)?,
+            Some(src) => {
+                let g = sn_core::grammar::Grammar::parse(src)?;
+                g.check()?;
+                eng.enable_sampler()?;
+                let mut c = sn_hip::generate::Constraint::new(&g);
+                eprintln!("grammar: {} rules, root = {}", g.rule_count(), g.describe(g.start()));
+                eng.generate_constrained(
+                    0,
+                    &prompt,
+                    chunk.max(1),
+                    &sp,
+                    &stop,
+                    n_new,
+                    &mut c,
+                    &tk.vocab,
+                    &dec,
+                )?
+            }
+        };
+        let secs = say0.elapsed().as_secs_f64();
+        out += "\n--- generated ---\n";
+        out += &String::from_utf8_lossy(&done.text);
+        out += &format!(
+            "\n--- {} tokens in {:.2} s ({:.2} t/s), stop reason {:?}{} ---\n",
+            done.ids.len() - prompt.len(),
+            secs,
+            (done.ids.len() - prompt.len()) as f64 / secs,
+            done.reason,
+            // Only when finite: on the constrained path the staged normalisation is known-wrong (the
+            // open item in Docs/design-plan.md 10.4), and printing `inf` reads like a model result.
+            if sampling && done.logprobs.first().is_some_and(|v| v.is_finite()) {
+                format!(", first logprob {:.4}", done.logprobs[0])
+            } else {
+                String::new()
+            },
+        );
+        if grammar_src.is_some() {
+            let per = done.mask_ms / (done.ids.len() - prompt.len()).max(1) as f64;
+            out += &format!(
+                "--- masks: {:.1} ms/token on the host ({:.1} ms total), last mask allowed {} of {} tokens ---\n",
+                per,
+                done.mask_ms,
+                done.allowed_last,
+                tk.vocab.n_vocab
+            );
+        }
+        return Ok(out);
     }
 
     // ---- run ----------------------------------------------------------------------------

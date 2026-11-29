@@ -9,7 +9,14 @@ use sn_hip::bench::{image_paths, register_probes, run_graph_gate};
 use sn_hip::kernels::KernelRegistry;
 use sn_hip::Substrate;
 
-fn substrate() -> Option<(Substrate, KernelRegistry)> {
+/// Both tests in this file capture a graph, and hipMalloc is refused while *another thread's* capture
+/// is open (`hipErrorStreamCaptureUnsupported`) — which is what happened when the two overlapped. The
+/// tests inside a binary run in parallel, so the device is claimed for the whole test, not just for
+/// building the substrate.
+static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn substrate() -> Option<(Substrate, KernelRegistry, std::sync::MutexGuard<'static, ()>)> {
+    let lock = GPU.lock().unwrap_or_else(|p| p.into_inner());
     let images = image_paths();
     let missing: Vec<&String> = images.iter().filter(|p| !std::path::Path::new(p.as_str()).exists()).collect();
     if !missing.is_empty() {
@@ -23,21 +30,31 @@ fn substrate() -> Option<(Substrate, KernelRegistry)> {
             return None;
         }
     };
-    let mut reg = match KernelRegistry::load_image(&sub.dev, &images[0]) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("skip: cannot load {} ({e})", images[0]);
+    // Not `images[0]`: the glob sorts by name, and `phase10.fatbin` sorts before `phase3.fatbin`, so
+    // "the first image" quietly stopped being the one with the phase-3 probes in it. Each probe is
+    // looked up in the image that actually defines it.
+    let mut reg = None;
+    for img in &images {
+        let Ok(mut r) = KernelRegistry::load_image(&sub.dev, img) else {
+            eprintln!("skip: cannot load {img}");
             return None;
+        };
+        if register_probes(&sub, &mut r).is_ok() {
+            reg = Some(r);
+            break;
         }
+    }
+    let Some(reg) = reg else {
+        eprintln!("skip: no image among {} defines the probe kernels", images.len());
+        return None;
     };
-    register_probes(&sub, &mut reg).expect("probe kernels register");
-    Some((sub, reg))
+    Some((sub, reg, lock))
 }
 
 /// `Docs/design-plan.md` Phase 3 gate, at a size that runs in well under a second.
 #[test]
 fn phase3_graph_gate() {
-    let Some((mut sub, reg)) = substrate() else { return };
+    let Some((mut sub, reg, _gpu)) = substrate() else { return };
     let gate = run_graph_gate(&mut sub, &reg, 200, 60, 1).expect("gate measured");
     eprintln!("{}", gate.report());
 
@@ -61,7 +78,7 @@ fn phase3_graph_gate() {
 /// and its nodes keep the device pointers baked into them at capture time.
 #[test]
 fn captured_graph_survives_its_capture_stream() {
-    let Some((mut sub, reg)) = substrate() else { return };
+    let Some((mut sub, reg, _gpu)) = substrate() else { return };
     sub.alloc_activations(64).expect("activation slab");
     let base = sub.activations().expect("slab").addr();
     let step = reg

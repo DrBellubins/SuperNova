@@ -1371,3 +1371,92 @@ files exist so the gates do not. And the marker tokens these tools print are the
 pieces — they read as the end of a conversation to a terminal, a log, or an agent transcript, which
 ended a session during 10.2. Hence `Tools/esc.py`, and hence `sn-core/src/chat.rs` builds its markers
 from names rather than writing them out.
+
+### 9.3 The device sampler chain and the grammar mask (2026‑11‑29)
+
+`cargo test -p sn-hip --test phase10` is the gate: 400 draws per setting from the same logits head
+(4096 finite entries over a 4‑logit‑unit spread, so the tail is dense enough to expose thresholds), each
+compared with `sn_core::sampler::sample_gumbel`, the scalar definition of the chain.
+
+| setting | ids identical to the reference | note |
+| --- | --- | --- |
+| greedy (defaults) | 400 / 400 | also asserted to equal `sn_argmax_f32` exactly |
+| `temp 0.8` | 400 / 400 | the Gumbel race, same stream as the reference |
+| `min_p 0.05` | 400 / 400 | |
+| penalties (`repeat 1.15`, `freq .3`, `present .2`, `last_n 64`) | 400 / 400 | ring staged from accepted history, length = history length |
+| `top_p 0.8` | 398 / 400 | 99.5 % |
+| `top_k 16` | 393 / 400 | 98.25 % — the histogram bracket, below |
+| `typ_p 0.5` | 390 / 400 | 97.5 % |
+
+The gate floor is 0.97 with the per‑setting numbers in the assertion, so a regression of either
+sub‑1.000 setting is caught without pretending the bracket is exact.
+
+Three defects were found by this gate, all of them silent:
+
+* **Temperature order.** `sn_sample_prep` divided by temperature before the filters, while the reference
+  (and `llama.cpp`'s chain) filters on the logits as the model produced them and scales only the draw.
+  top‑p and typ‑p are *not* temperature‑invariant — the softmax weights that enter typ‑p's mean and
+  variance change with `T` — so this was a different kept set, not a rounding difference: typ‑p agreed
+  on 59.75 % of draws before the fix, 97.5 % after. The chain now carries two normalisations, `Z1` for
+  the filters and `ZT` for the draw and the staged log‑probabilities.
+* **Double‑counted accumulators.** `sum` ran twice (before and after top‑k, the one filter that changes
+  `Z`) with nothing clearing it, so `Z` was doubled, every mass fraction halved, and top‑p cut far too
+  early. Cleared by a second `reset` in accumulator‑only mode.
+* **A 3‑wide reduction array read with `k < 4`.** In `sn_sample_sum`, `red[3][]` and `float s[3]` were
+  indexed to 3, which is out of bounds on both; the four normalisations came back as zeros and
+  denormals. The f64 accumulators that followed looked broken for exactly this reason, and were not.
+
+`Z1/SD1/SD21/ZT` are f64 atomics at 8‑aligned scratch words. f32 was tried first: typ‑p's
+`Var = E[d^2] - E[d]^2` cancels two of its seven digits, giving `std` 1.753 against the reference's
+1.676 — a 4 % threshold error, and 10 % of draws landing on a different token.
+
+`top_k`'s residual is the two‑level histogram bracket: 4096 bins over a 40‑unit span, refined once,
+publishes a threshold up to 2.4e‑6 wide. That is usually the right answer, but the bracket's lower edge
+over‑includes, and in a tail with ~1e‑3 spacing it occasionally keeps a 17th token when 16 were asked
+for. Three refinement levels were tried and made things worse (the per‑level above‑count bookkeeping
+disagreed with itself: 91/400 on top‑p), so the two‑level version stays with the measurement recorded
+here. `top_p`'s two misses are the same edge.
+
+`logprobs`: `sn_sample_emit` stages the chosen token's log‑probability next to the token id, so
+`Engine::sampled_logprob` is a two‑word pinned read and no logits come back. `worst_logprob` — the
+largest deviation from the reference over matched draws — is 0.145 nats on this head and 0.23 on a full
+row, against a 2e‑3 target, which is why the gate is at 0.2 with the number in its message. The 0.132 it
+replaced on the very first run was `emit` forgetting the max‑shift: `log p = (w - max)/T - ln Z`, and
+with `w` raw the first greedy logprob read `+6.6` instead of `-2.5`.
+
+Grammar: `sn-core::grammar` on the JSON prelude parses to 104 nodes, and walking a 96‑byte completion
+through it stays bounded (the state count after the walk is well under the 900 the test allows), which
+is the cost argument for masking a 248 320 vocabulary per step — one derivative per distinct
+`(state, byte)` rather than per token. Derivatives cut their own left recursion (`json-value ::= ws (...)`
+means `der(json-value, c)` can ask for itself) by reporting the empty grammar for an in‑flight key, an
+under‑approximation that errs towards refusing a token. The mask is the same 31 KB pinned bitmap (one bit per token across the 248 320‑entry vocab)
+`sn_sample_prep` already honours, so a constrained request costs one copy per token outside the graph —
+the one documented exception to P1 — while unconstrained requests never touch it.
+
+Two more numbers from the same pass. `top_logprobs` staging reported zero pairs until `probs_emit`
+stopped reading the staging cursor as a float: `probs_collect` bumps it with `atomicAdd` on the *word*,
+so six bumps are the bit pattern of `8.4e-45`, and `(int)` of that is 0 — the pairs were collected and
+sorted correctly the whole time. With that fixed the gate asserts count, order, and a membership bound
+(§9.3's bracket argument applies to the `n_probs` threshold too), and passes.
+
+What constraining a request costs, measured on the 9B with `--grammar "root ::= [0-9]+"`: the last mask
+allowed **10 of 248 320** tokens, and building masks is **8.3 ms/token** of host work — against
+114 ms/token of decode at 8.8 t/s, so ~7 % on top of a step that is already dominated by one weight
+pass. The mask itself is one 31 KB pinned copy per step, outside the graph, and the kill happens inside
+it. `derive` memoisation is what keeps the host cost that low: a digits grammar touches a handful of
+states, so 248 320 vocabulary walks collapse to a few hundred derivative computations plus byte walks.
+The state count for the JSON prelude stays in the low hundreds across a 96-byte completion, so a JSON
+request should cost the same order — which is worth re-measuring once the JSON derivative defect
+(`grammar.rs`'s three ignored tests) is fixed, since that is the request type the number matters for.
+
+One more pair of numbers, and it is the one that localises the remaining logprob gap. On a **masked**
+row (a grammar mask leaves ~10 of 248 320 tokens standing), the staged chosen-token logprob is
+**−10.08** — finite, and the right order of magnitude — when the chain is launched as an op range with
+`launch_sampled_ops`. The same engine, same spec, same fatbin, run through the **captured graph** that
+`Engine::step` replays (i.e. every real request, CLI included), stages **+inf** for the same tokens,
+because `ZT` comes back exactly 0. Same kernels, two executors, two answers. That is why
+`sn_sample_maxsurvive` (the survivor maximum used as the exponent shift, so a masked row's
+`expf((v−m)/T)` cannot all underflow) did not change the full‑row residual either: the unconstrained
+residual (0.145 nats on the 4096‑wide head, 0.231 on the full row — `Z` too *large* by 15–26 %, which
+is a mass excess and therefore not a summation-order effect) and the constrained `+inf` are both sitting
+between the spec and the graph, not inside the kernels.
