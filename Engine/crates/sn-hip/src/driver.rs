@@ -164,6 +164,11 @@ pub struct Engine {
     verify: Vec<PrefillProgram>,
     /// The live GDN stride, asserted uniform at `open` (see `CacheLayout::gdn_live_stride`).
     gdn_stride: usize,
+    /// `--drop` / `--drop-match`, kept after `open` so the *verify* program can be measured the same
+    /// way the decode program is (`SN_SPEC_TIME=1 sn run --draft 1 --drop recur`). Measurement only:
+    /// a program with a class dropped computes wrong values by construction.
+    drop_classes: Vec<String>,
+    drop_match: Option<String>,
 }
 
 impl Engine {
@@ -527,6 +532,8 @@ impl Engine {
             draft: None,
             verify: Vec::new(),
             gdn_stride,
+            drop_classes: cfg.drop_classes.clone(),
+            drop_match: cfg.drop_match.clone(),
         })
     }
 
@@ -1568,7 +1575,24 @@ impl Engine {
                 )));
             }
             let mut b = ProgramBuilder::new(&self.sub.dev);
-            spec.build(&self.reg, &mut b, true)?;
+            if self.drop_classes.is_empty() && self.drop_match.is_none() {
+                spec.build(&self.reg, &mut b, true)?;
+            } else {
+                // The same rebuild-without-the-dropped-ops the decode program gets at `open`, so a
+                // verify step's per-class cost is measurable without a profiler.
+                let drop = |o: &crate::decode::OpSpec| -> bool {
+                    self.drop_classes.iter().any(|c| c == o.class)
+                        || self.drop_match.as_deref().is_some_and(|m| o.label.contains(m))
+                };
+                let spec2 = ProgramSpec {
+                    ops: spec.ops.iter().filter(|o| !drop(o)).cloned().collect(),
+                    inputs: spec.inputs.clone(),
+                    fusion: spec.fusion,
+                    arena_bytes: spec.arena_bytes,
+                    exec_ends: Vec::new(),
+                };
+                spec2.build(&self.reg, &mut b, true)?;
+            }
             self.verify.push(PrefillProgram {
                 t,
                 seq,
@@ -2076,7 +2100,14 @@ impl Engine {
         let vocab = self.plan.hp.vocab;
         let _ = seed; // see the note above `impl Engine`: no host-side sampler in this path yet.
         let mut emitted = 0usize;
+        // `SN_SPEC_TIME=1`: where a cycle's wall clock actually goes. Every device phase in this
+        // loop ends with a `sync` (`replay_spec`, `restore_gdn`), so a host clock around one of them
+        // measures device time, not launch time; staging, the accept test and the emit loop are the
+        // pure host work, and are timed separately so "per-cycle overhead" stops being a guess.
+        let timing = std::env::var_os("SN_SPEC_TIME").is_some();
+        let mut tm = SpecTiming::default();
         while emitted < n_new {
+            let cyc = std::time::Instant::now();
             let p0 = (self.sessions.last_pos(seq) + 1) as u32; // position of the newest accepted token
             let l0 = self.sessions.len(seq);
             // ---- draft: K steps through the MTP block, each fed the previous step's output ----
@@ -2098,7 +2129,11 @@ impl Engine {
                     pos += 1;
                     continue;
                 }
+                let ts = std::time::Instant::now();
                 self.stage_draft(seq, tok, pos)?;
+                if timing {
+                    tm.stage += ts.elapsed().as_secs_f64() * 1e3;
+                }
                 if std::env::var_os("SN_SPEC_DEBUG").is_some() {
                     eprintln!(
                         "DBG cycle {n} draft j={j} pos {pos} l0 {l0} mtp_len {}",
@@ -2106,7 +2141,12 @@ impl Engine {
                         n = st.cycles
                     );
                 }
+                let td = std::time::Instant::now();
                 self.replay_spec(true, 0)?;
+                if timing {
+                    tm.draft += td.elapsed().as_secs_f64() * 1e3;
+                    tm.draft_replays += 1;
+                }
                 if std::env::var_os("SN_SPEC_TOPK").is_some() {
                     self.draft_topk(tok, pos)?;
                 }
@@ -2132,7 +2172,11 @@ impl Engine {
                 .chain(drafts.iter().copied())
                 .collect();
             let positions: Vec<u32> = (0..ids.len()).map(|i| p0 + i as u32).collect();
+            let ts = std::time::Instant::now();
             self.stage_chunk(seq, &ids, &positions)?;
+            if timing {
+                tm.stage += ts.elapsed().as_secs_f64() * 1e3;
+            }
             // The verify program published a GDN snapshot after token boundaries 0..nd-1. Record what
             // each means, so `Sessions::restore` is validating real facts and not a hope.
             for j in 0..nd {
@@ -2150,9 +2194,14 @@ impl Engine {
                     st.cycles, ids, positions
                 );
             }
+            let tv = std::time::Instant::now();
             self.replay_spec(false, vi)?;
+            if timing {
+                tm.verify += tv.elapsed().as_secs_f64() * 1e3;
+            }
 
             // ---- accept ------------------------------------------------------------------
+            let ta = std::time::Instant::now();
             let mut a = 0usize;
             while a < nd {
                 let model = self.sampled_row(a)?;
@@ -2169,6 +2218,9 @@ impl Engine {
                 }
                 a += 1;
             }
+            if timing {
+                tm.accept += ta.elapsed().as_secs_f64() * 1e3;
+            }
             st.cycles += 1;
             st.accepted += a;
             st.hist[a] += 1;
@@ -2183,14 +2235,24 @@ impl Engine {
                 st.rolled_back += 1;
                 self.sessions.restore(seq, a)?;
                 if std::env::var_os("SN_SPEC_NORESTORE").is_none() {
+                    let tr = std::time::Instant::now();
                     self.restore_gdn(seq, a)?;
+                    if timing {
+                        tm.restore += tr.elapsed().as_secs_f64() * 1e3;
+                        tm.restores += 1;
+                    }
                 }
             }
             // The draft rows for the rejected drafts describe tokens that are not in the sequence.
             self.sessions.truncate_mtp(seq, nd - a)?;
             // The next cycle's first draft needs the trunk hidden of the last accepted token: verify
             // row `a` is exactly that position.
+            let th = std::time::Instant::now();
             self.handoff_hidden(a)?;
+            if timing {
+                tm.handoff += th.elapsed().as_secs_f64() * 1e3;
+            }
+            let te = std::time::Instant::now();
 
             // The verify row each emitted token came from. Draft `j` is accepted exactly when the
             // trunk's row `j` - the logits at the position *before* the draft token - picks it, so
@@ -2218,11 +2280,82 @@ impl Engine {
             out.push(next);
             on_token((p0 + 1 + a as u32) as usize, next, &lg);
             emitted += 1;
+            if timing {
+                tm.emit += te.elapsed().as_secs_f64() * 1e3;
+                tm.total += cyc.elapsed().as_secs_f64() * 1e3;
+                tm.cycles += 1;
+            }
             if l0 == self.sessions.len(seq) && a == 0 && nd == 0 {
                 return Err(Error::msg("generate_spec made no progress"));
             }
         }
+        if timing {
+            let draft_ops = self.draft.as_ref().map(|p| p.program.len()).unwrap_or(0);
+            let verify_ops = self
+                .verify
+                .iter()
+                .find(|p| p.seq == seq && p.t == t)
+                .map(|p| p.program.len())
+                .unwrap_or(0);
+            eprintln!(
+                "SN_SPEC_TIME programs: decode {} ops, draft {} ops, verify(t={}) {} ops",
+                self.ops_for(seq),
+                draft_ops,
+                t,
+                verify_ops
+            );
+            eprintln!("{tm}");
+        }
         Ok((out, st))
+    }
+}
+
+/// `SN_SPEC_TIME=1`: the wall time of one speculative cycle, split by phase. The point of this
+/// struct is that "speculation costs per-cycle overhead" is a claim about a number, and until each
+/// phase is timed it cannot be told apart from "the verify pass is just expensive".
+#[derive(Default)]
+struct SpecTiming {
+    cycles: usize,
+    /// One replay per draft step, so `draft / draft_replays` is ms per draft step.
+    draft_replays: usize,
+    restores: usize,
+    draft: f64,
+    verify: f64,
+    restore: f64,
+    stage: f64,
+    accept: f64,
+    handoff: f64,
+    emit: f64,
+    total: f64,
+}
+
+impl std::fmt::Display for SpecTiming {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let c = self.cycles.max(1) as f64;
+        let per = |v: f64| v / c;
+        let known = self.draft + self.verify + self.restore + self.stage + self.accept
+            + self.handoff
+            + self.emit;
+        writeln!(
+            f,
+            "  {} cycles in {:.1} ms = {:.2} ms/cycle; per cycle: draft {:.2} ({} replays, {:.2} ms each), verify {:.2}, restore {:.2} ({} of {} cycles), stage {:.3}, accept {:.3}, handoff {:.3}, emit {:.3}, other {:.2}",
+            self.cycles,
+            self.total,
+            per(self.total),
+            per(self.draft),
+            self.draft_replays,
+            self.draft / self.draft_replays.max(1) as f64,
+            per(self.verify),
+            per(self.restore),
+            self.restores,
+            self.cycles,
+            per(self.stage),
+            per(self.accept),
+            per(self.handoff),
+            per(self.emit),
+            per(self.total - known)
+        )?;
+        Ok(())
     }
 }
 

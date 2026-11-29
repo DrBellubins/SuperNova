@@ -1315,6 +1315,9 @@ rather than paying 1.7×, which is the per-cycle cost §8.3 measures — not the
    unmet — 1.76 accepted tokens per verify step buys nothing at 17.73 t/s against 18.92 plain. The
    items to attack are the ones named there: two pinned stage writes and a `sampled_row` read-back per
    row, the `restore_gdn` pair on rejection (88 MB + 4 MB), and the `handoff_hidden` row copy.
+   **Superseded by §8.7 (2026-11-29): none of those is the cost.** Timed, they are 0.015 ms (host) and
+   0.3 ms (restore) of an 87.5 ms cycle. The cycle is the verify forward pass — a second token row
+   costs 56 % of a first one — plus a draft step that is 84 % LM-head bytes.
 2. The three-row verify program is exact now (§8.5), but nothing asserts it as a **program** property
    rather than an end-to-end one: a `--chunk 3 --verify` stage check in `sn gpu pfstages` is the cheap
    permanent form of that claim.
@@ -1330,6 +1333,79 @@ rather than paying 1.7×, which is the per-cycle cost §8.3 measures — not the
    the reference's full-prefix MTP. It is not what broke the draft (§8.5), but it is the first thing to
    revisit if acceptance at higher K disappoints: the draft block sees only the tokens that were
    current when a draft was made.
+
+### 8.7 Why speculation does not pay yet: the cost model of one cycle, measured (2026-11-29)
+
+§8.6 item 1 named "per-cycle cost (staging writes, `sampled_row` read-backs, `restore_gdn`)" as the
+thing to attack. That name was wrong, and the tool that says so is now in the tree:
+
+* **`SN_SPEC_TIME=1`** (driver) splits the wall clock of `generate_spec` by phase — draft replays,
+  verify replay, `restore_gdn`, staging, the accept test, the hidden hand-off, the emit loop — and
+  prints the op counts of the three programs. Every device phase in that loop already ends with a
+  `sync`, so a host clock around one of them measures device time, not launch time.
+* **`--drop <class>` / `--drop-match <substr>` now apply to the *verify* program too** (they used to
+  be applied only where the decode program is built at `open`). Same caveat as always: a program with
+  a class dropped computes wrong values by construction, so this is a timing instrument, not a run.
+
+All numbers below are one session on the card of record: `--golden p1-capital --ctx 2048`, greedy
+acceptance, decode step timed by `--bench 30` (graph replays, nothing else in the loop).
+
+```
+decode step  (933 ops)                        51.98 ms   gemv 45.96 | recur 2.44 | rest 3.58
+draft replay (28 ops)                          5.64 ms   ~5.25 ms of it is weight bytes, 84% of those are output.weight
+verify(T=2)  (989 ops)                        80.9  ms   gemv 66.50 | recur 4.80 | rest ~9.6
+verify(T=3)                                  101.7  ms
+GDN restore                                    1.6  ms per rollback (15 of 40 cycles → 0.29 ms/cycle)
+host work per cycle (stage+accept+handoff+emit) 0.015 ms
+```
+
+So a cycle is `verify(K+1 rows) + K × draft`, and everything the previous session blamed on the loop
+around the maths is worth **0.3 ms of an 87.5 ms cycle**. `SN_VER_NOSNAP=1` moves the verify step by
+0.1 ms and `SN_VER_ROWS=1` by nothing, so the mid-chunk snapshots and the extra logits row are free
+as well. What is left is the forward pass itself:
+
+**the second token row costs 56 % of a first row** (80.9 vs 52.0 ms), not "nearly free". Its shape:
+the matmul class goes 45.96 → 66.50 ms (**1.45×**), while `sn bench gemm --verify-sweep` measures
+those same row GEMVs at **1.24–1.32×** per role at T = 2 (185 → 149 GB/s) — so ~7 ms of that jump is
+still unattributed, and closing it is the first probe. The non-matmul work (norm/route/merge/silu/
+recur) goes 6.0 → 14.4 ms, i.e. it roughly doubles or worse; it moves 16 KB rows and should not.
+
+With that cost model the whole question becomes arithmetic. A cycle must return more than
+`cycle_ms / step_ms` tokens to be a win:
+
+| prompt | `--draft` | cycle ms | = plain steps | tokens/cycle needed | tokens/cycle got | throughput ratio |
+| --- | --- | --- | --- | --- | --- | --- |
+| p1-capital | 1 | 87.5 | **1.68** | 1.68 (⇒ 68 % acceptance) | 1.62 (25/40 = 62.5 %) | 0.96 |
+| p1-capital | 2 | 113.4 | 2.18 | 2.18 | 2.20 (36/60 = 60 %) | 1.01 |
+| phase9-prompt (696-token prefix) | 1 | 94.1 | 1.55 | 1.55 (⇒ 55 %) | 1.36 (17/47 = 36.2 %) | 0.88 |
+| phase9-prompt | 2 | 120.7 | 1.99 | 1.99 | 1.49 (24.4 %) | 0.75 |
+| phase9-prompt | 3 | 137.9 | 2.27 | 2.27 | 1.49 (16.3 %) | 0.66 |
+
+Two conclusions, both quantitative:
+
+1. **The break-even bar is acceptance, and it is high.** At `--draft 1` the engine needs **68 %**
+   first-token acceptance to break even (55 % at a 696-token prefix, where a step is 60.8 ms and the
+   verify step only 88.2 ms). It gets 62.5 % on the golden prompt and 36 % on the long one. Draft 2
+   lands within 1 % of break-even, which is the honest reading of "MTP neither helps nor hurts".
+2. **The ceiling is not high either.** Even with a perfect row GEMV — every role sharing the weight
+   pass exactly, T = 2 costing what T = 1 costs — a cycle cannot cost less than `step + draft` =
+   57.6 ms, so at 62.5 % / 75.7 % acceptance the best MTP can do on this card is **28 / 31 t/s**.
+   The Phase 9 gate (≥ 32 t/s) is not reachable by speculation alone at these acceptance rates; it
+   needs the row GEMV near-ideal *and* ≥ 76 % acceptance, or a draft that costs far less than 5.6 ms.
+
+Ranked by measured payoff:
+
+* **Row GEMV at T = 2–4** (driver: `gemv_*_rows` in `phase5.hip`). In-program the class is 1.45× for
+  one extra row where the microbenchmark says 1.28×; getting to the microbenchmark's number saves
+  ~7 ms/cycle and drops break-even to 55 %, and a genuinely shared pass (1.15×) would save 13.5 ms and
+  drop it to 42 % — at today's 62.5 % acceptance that alone is **+13 % throughput**.
+* **Acceptance** (36–62.5 % against a bar of 55–68 %). `§8.6` item 5 — the draft block attending over
+  its own KV and never the trunk prefix — is the known departure from the reference, and the raw-vs-
+  normed `h` hand-off difference (§8.5) says the front end is not yet the reference's either.
+* **The draft's own cost**: 5.64 ms, of which ~4.4 ms is re-reading the 834 MB `output.weight` (the
+  MTP block's own weights are 158 MB, 0.8 ms). The head is 84 % of the draft's weight traffic, so a
+  cheaper draft head — or not running the head at all in the draft step — is worth ~5 % of throughput
+  and 8 points of break-even acceptance on its own.
 
 ## 9. Phase 10 — text, tokenizers and the chat template (2026-11-28)
 
