@@ -421,7 +421,7 @@ fn a_constrained_request_emits_only_grammar_legal_text() {
     // survive the mask, so any real prompt will do.
     let prompt: Vec<u32> = vec![9707, 1158, 369, 264, 5651, 315, 821];
     let out = eng
-        .generate_constrained(0, &prompt, 512, &p, &stop, 8, &mut c, &vocab_meta, &|ids| {
+        .generate_constrained(0, &prompt, 512, &p, &stop, 8, &mut c, &vocab_meta, &mut |ids| {
             ids.iter().flat_map(|&i| vocab_meta.piece_bytes(i)).collect()
         })
         .unwrap();

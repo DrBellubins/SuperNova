@@ -1,21 +1,329 @@
-//! `sn serve` — one GGUF, one port (Phase 10.3).
+//! `sn serve` — one GGUF, one port, OpenAI-compatible (Phase 10.3 transport, 10.5 sessions).
 //!
-//! The socket handling lives here and the HTTP semantics live in `sn_serve::handle`, which is a pure
-//! function from bytes to a response and is unit-tested without a port. The accept loop is
-//! deliberately sequential: this server holds one model and one KV cache, so two requests in flight
-//! would be serialized by the engine anyway, and doing it in the accept loop means there is no thread
-//! state to reason about. Generation endpoints answer 501 until Phase 10.4 gives them stop ids and
-//! samplers; everything else here is what pi's llama.cpp provider asks for before it will use us.
+//! The socket handling lives here and the HTTP semantics live in `sn_serve`, whose `gen::dispatch`
+//! writes every response — JSON or SSE — through the sink below. What this file adds is the part that
+//! cannot be pure: the engine, the sessions, and the accept loop.
+//!
+//! Sessions are the interesting half. A slot is one captured `n_seq` program plus the cache that
+//! belongs to it, and a session key pins a conversation to a slot so its next turn reuses the prefix
+//! (design-plan §10.5). The reuse is honest: the engine reports how many prompt tokens it did not
+//! prefill, and that number is what `usage.prompt_tokens_details.cached_tokens` and `timings.cache_n`
+//! carry. Concurrency is `--parallel N`, and it is a *capacity*, not a thread pool: the accept loop is
+//! sequential because one model and one set of graphs serialise requests anyway, so a second session
+//! queues rather than interleaving, and the ceiling is checked when the engine opens (which allocates
+//! every sequence's regions) — not when a request arrives.
 
+use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
+use std::time::Instant;
 
 use sn_core::bpe::Tokenizer;
 use sn_core::gguf::Gguf;
+use sn_core::json::Json;
+use sn_core::plan::{Hyperparams, Plan};
+use sn_core::stop::Stop;
+use sn_core::vocab::Vocab;
 use sn_core::{Error, Result};
-use sn_serve::{handle, parse, Info, Request};
+use sn_hip::cache::KvKind;
+use sn_hip::driver::{Engine, EngineCfg};
+use sn_hip::generate::{Constraint, OnText};
+use sn_serve::gen::{self, Finish, GenError, GenReport, GenRequest};
+use sn_serve::{parse, Info, Request};
 
 const MAX_BODY: usize = 32 << 20;
+
+/// The most per-token mask cost a constrained request may be asked for, in milliseconds. See the
+/// probe in `Server::run`.
+const GRAMMAR_MASK_BUDGET_MS: f64 = 250.0;
+
+/// The streaming sink of [`sn_hip::generate::Engine::generate_cached_stream`], boxed so it can live
+/// beside the request it feeds.
+type Sink<'a> = Box<dyn FnMut(&[u8]) + 'a>;
+
+/// What one sequence slot holds besides the cache: the ids it is known to contain, which is what a
+/// prefix comparison runs against, and whether a request is standing on it.
+#[derive(Clone, Default)]
+struct Slot {
+    transcript: Vec<u32>,
+    busy: bool,
+}
+
+/// The engine plus the session bookkeeping around it. The tokenizer and vocabulary are borrowed, not
+/// owned: the dispatcher needs the same tokenizer to turn a prompt into ids, and one table shared by
+/// two owners is one table that cannot disagree with itself.
+pub struct Server<'a> {
+    eng: Engine,
+    tok: &'a Tokenizer,
+    vocab: &'a Vocab,
+    chunk: usize,
+    slots: Vec<Slot>,
+    /// session key → slot index.
+    keys: HashMap<String, usize>,
+    /// What a state file must match to load here (see `sn_hip::driver::state_id`).
+    state_id: sn_hip::driver::StateId,
+}
+
+impl Server<'_> {
+    /// The slot a request runs on: its own session if it named one, otherwise the slot whose transcript
+    /// already matches the most of this prompt (what `cache_prompt: true` means to llama.cpp), otherwise
+    /// a free slot, otherwise the least-used one.
+    fn pick(&mut self, req: &GenRequest) -> (usize, bool) {
+        if let Some(k) = &req.session {
+            if let Some(&s) = self.keys.get(k) {
+                return (s, true);
+            }
+        }
+        // A prefix match is only worth having if it is long; one shared `<|im_start|>` is noise.
+        let mut best = (0usize, usize::MAX);
+        for (i, s) in self.slots.iter().enumerate() {
+            if s.busy {
+                continue;
+            }
+            let common = req
+                .ids
+                .iter()
+                .zip(s.transcript.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let free = s.transcript.len().saturating_sub(common);
+            if common >= 8 && free < best.1 {
+                best = (i, free);
+            }
+        }
+        if best.1 != usize::MAX {
+            return (best.0, false);
+        }
+        for (i, s) in self.slots.iter().enumerate() {
+            if !s.busy && s.transcript.is_empty() {
+                return (i, false);
+            }
+        }
+        let i = self
+            .slots
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, s)| s.transcript.len())
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        (i, false)
+    }
+
+    /// The prompt's safe UTF-8 prefix: a completion is streamed as it is decoded, and half a
+    /// multi-byte character must not reach a client as U+FFFD.
+    fn safe_str(bytes: &[u8]) -> String {
+        let mut end = bytes.len();
+        while end > 0 {
+            match std::str::from_utf8(&bytes[..end]) {
+                Ok(s) => return s.to_string(),
+                Err(e) if e.error_len().is_none() => end -= 1,
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+impl gen::Engine for Server<'_> {
+    fn run(
+        &mut self,
+        req: &GenRequest,
+        mut on_text: Option<&mut dyn FnMut(&str)>,
+    ) -> std::result::Result<GenReport, GenError> {
+        let (seq, named) = self.pick(req);
+        self.slots[seq].busy = true;
+        let outcome = (|| -> std::result::Result<GenReport, GenError> {
+            // The sampled program exists the first time a request asks for anything but argmax — and
+            // a grammar needs it even at temperature 0, because an argmax never consults a mask.
+            let sampled = !sn_core::sampler::is_greedy(&req.params)
+                || req.params.n_probs > 0
+                || req.grammar.is_some();
+            if sampled {
+                self.eng.enable_sampler().map_err(|e| GenError::new(500, "server_error", e.to_string()))?;
+            }
+            let t0 = Instant::now();
+            let cached = match req.conversation_len {
+                Some(b) => self.eng.reuse_prefix_conversation(
+                    seq,
+                    &req.ids,
+                    &self.slots[seq].transcript,
+                    self.chunk,
+                    b,
+                ),
+                None => self
+                    .eng
+                    .reuse_prefix(seq, &req.ids, &self.slots[seq].transcript, self.chunk),
+            }
+            .map_err(|e| GenError::new(500, "server_error", format!("could not prepare the cache: {e}")))?;
+            // The shallow boundary, recorded before the first token is spent: the end of the prompt.
+            // The deep one (after the loop, below) is only reusable when the template re-renders this
+            // turn's reply to exactly the ids the model produced, which re-tokenization does not
+            // reliably do — without this boundary a second turn would then re-prefill everything.
+            // Failing to take it is not worth failing the request over, so it is only reported.
+            if req.conversation_len.is_none() {
+                if let Some(shallow) = self.eng.session_slot_shallow() {
+                    if let Err(e) = self.eng.take_session_snapshot_at(seq, shallow) {
+                        eprintln!("sn serve: session {seq}: no prompt boundary for the next turn: {e}");
+                    }
+                }
+            }
+            let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let stop = Stop::new(req.eos.clone(), &req.stop);
+            let t1 = Instant::now();
+            // A grammar is parsed once per request; the Constraint borrows it, so both live here.
+            // A grammar is host work per token: one mask per step across 248 320 candidates. Most are
+            // cheap (the digits grammar measures ~8 ms/token against ~114 ms/token of decode), but a
+            // grammar whose derivatives *grow* costs more every step — and since this server's accept
+            // loop is sequential, one such request is the whole server, with everyone else queued
+            // behind a request that will not finish. So a floor on the cost is measured before the
+            // request is allowed to run. It is only a floor: `Constraint` is advanced by the engine's
+            // per-step decode, so nothing here can walk a grammar's derivatives without generated
+            // tokens, and a grammar that starts cheap and grows past the budget gets through
+            // (Docs/serving.md's known gaps — the schema path's repeated-pair defect is that shape).
+            let parsed = match req.grammar.as_deref() {
+                Some(g) => {
+                    let grammar = sn_core::grammar::Grammar::parse(g)
+                        .map_err(|e| GenError::new(400, "invalid_request_error", format!("grammar: {e}")))?;
+                    // Only the *first* mask is measurable here: `Constraint` is advanced by the
+                    // engine's per-step decode, so walking a grammar's derivatives needs generated
+                    // tokens. A grammar that starts expensive is refused; one that starts cheap and
+                    // grows is not caught by this probe (see Docs/serving.md's known gaps — the
+                    // schema path's repeated-pair defect is exactly that shape).
+                    let t = Instant::now();
+                    Constraint::new(&grammar).mask(self.vocab);
+                    let worst = t.elapsed().as_secs_f64() * 1e3;
+                    if worst > GRAMMAR_MASK_BUDGET_MS {
+                        return Err(GenError::new(
+                            501,
+                            "not_supported_error",
+                            format!(
+                                "this grammar would cost up to {worst:.0} ms of host mask work per token (budget {GRAMMAR_MASK_BUDGET_MS:.0} ms): its derivatives grow, so constraining it is slower than the decode it is trying to steer"
+                            ),
+                        ));
+                    }
+                    Some(grammar)
+                }
+                None => None,
+            };
+            let mut sink: Option<Sink<'_>> = on_text.take().map(|cb| {
+                Box::new(move |b: &[u8]| cb(&Server::safe_str(b))) as Box<dyn FnMut(&[u8])>
+            });
+            let mut decode = |gen: &[u32]| -> Vec<u8> { self.tok.decode(gen) };
+            // Both arms differ only in whether a grammar sits in front of the sampler; the sink is the
+            // same, and casting the boxed closure once here is what keeps the call sites readable.
+            let mut sink_ref = sink.as_deref_mut();
+            let on: OnText<'_> = match sink_ref.as_mut() {
+                Some(b) => Some(&mut **b),
+                None => None,
+            };
+            let out = match &parsed {
+                Some(g) => {
+                    let mut c = Constraint::new(g);
+                    self.eng
+                        .generate_cached_stream(
+                            seq,
+                            &req.ids,
+                            &req.params,
+                            &stop,
+                            req.max_tokens,
+                            Some(&mut c),
+                            Some(self.vocab),
+                            on,
+                            &mut decode,
+                        )
+                        .map_err(|e| GenError::new(500, "server_error", e.to_string()))?
+                }
+                None => self
+                    .eng
+                    .generate_cached_stream(
+                        seq,
+                        &req.ids,
+                        &req.params,
+                        &stop,
+                        req.max_tokens,
+                        None,
+                        None,
+                        on,
+                        &mut decode,
+                    )
+                    .map_err(|e| GenError::new(500, "server_error", e.to_string()))?,
+            };
+            let predicted_ms = t1.elapsed().as_secs_f64() * 1e3;
+            let finish = match out.reason {
+                sn_hip::generate::Reason::Eos | sn_hip::generate::Reason::StopSequence => Finish::Stop,
+                sn_hip::generate::Reason::MaxTokens | sn_hip::generate::Reason::NoToken => Finish::Length,
+            };
+            // The transcript is the whole turn, EOS included: it is what the next turn's prefix is
+            // compared against, and the cache holds exactly these ids.
+            self.slots[seq].transcript = out.ids.clone();
+            if named {
+                if let Some(k) = &req.session {
+                    self.keys.insert(k.clone(), seq);
+                }
+            }
+            let snapshot = self
+                .eng
+                .take_session_snapshot(seq)
+                .map_err(|e| GenError::new(500, "server_error", format!("snapshot: {e}")))?;
+            if snapshot == 0 {
+                return Err(GenError::new(503, "unavailable_error", "the engine has no snapshot slot for sessions (open it with --snap >= n_draft + 1, and + 2 to keep a prompt boundary as well)"));
+            }
+            Ok(GenReport {
+                text: String::from_utf8_lossy(&out.text).into_owned(),
+                // `out.ids` is the whole turn — prompt first — so the generated part is what follows
+                // the prompt, and that is the order `logprobs` entries are in.
+                token_ids: out.ids[req.ids.len().min(out.ids.len())..].to_vec(),
+                prompt_tokens: req.ids.len(),
+                cached_tokens: cached,
+                logprobs: out.logprobs,
+                top_logprobs: out.top_logprobs,
+                prompt_ms,
+                predicted_ms,
+                finish,
+            })
+        })();
+        self.slots[seq].busy = false;
+        outcome
+    }
+
+    fn save_state(&mut self, session: &str, path: &str) -> std::result::Result<Json, GenError> {
+        let seq = self
+            .keys
+            .get(session)
+            .copied()
+            .or_else(|| self.slots.iter().position(|s| !s.transcript.is_empty()))
+            .ok_or_else(|| GenError::new(404, "not_found_error", format!("no session {session:?} has a cache")))?;
+        let ids = self.slots[seq].transcript.clone();
+        let bytes = self
+            .eng
+            .save_state(seq, path, &self.state_id, &ids)
+            .map_err(|e| GenError::new(500, "server_error", e.to_string()))?;
+        Ok(Json::object::<Vec<(String, Json)>, String, Json>(vec![
+            ("object".into(), Json::Str("state.saved".into())),
+            ("path".into(), Json::Str(path.into())),
+            ("tokens".into(), Json::Num(ids.len() as f64)),
+            ("bytes".into(), Json::Num(bytes as f64)),
+        ]))
+    }
+
+    fn load_state(&mut self, session: &str, path: &str) -> std::result::Result<Json, GenError> {
+        let seq = self.keys.get(session).copied().unwrap_or(0);
+        let info = self
+            .eng
+            .load_state(seq, path, &self.state_id)
+            .map_err(|e| GenError::new(400, "invalid_request_error", e.to_string()))?;
+        // A loaded cache is only reusable if the session knows which ids it holds — and the file says
+        // so, which is why the ids are part of it.
+        self.slots[seq].transcript = info.ids;
+        self.keys.insert(session.to_string(), seq);
+        Ok(Json::object::<Vec<(String, Json)>, String, Json>(vec![
+            ("object".into(), Json::Str("state.loaded".into())),
+            ("path".into(), Json::Str(path.into())),
+            ("tokens".into(), Json::Num(info.len as f64)),
+            ("bytes".into(), Json::Num(info.bytes as f64)),
+        ]))
+    }
+}
 
 fn request_on(stream: &mut std::net::TcpStream) -> Result<Option<Request>> {
     let mut buf = Vec::new();
@@ -39,48 +347,97 @@ fn request_on(stream: &mut std::net::TcpStream) -> Result<Option<Request>> {
     }
 }
 
-pub fn cmd_serve(
-    positional: &[String],
-    opt_val: impl Fn(&str) -> Option<String>,
-) -> Result<String> {
+pub fn cmd_serve(positional: &[String], opt_val: impl Fn(&str) -> Option<String>) -> Result<String> {
     let path = positional
         .get(1)
         .cloned()
         .or_else(|| opt_val("--model"))
-        .ok_or_else(|| Error::msg("usage: sn serve <model.gguf> [--host H] [--port P]"))?;
+        .or_else(|| opt_val("-m"))
+        .ok_or_else(|| Error::msg("usage: sn serve <model.gguf> [--host H] [--port P] [--ctx N] [--parallel N]"))?;
     let host = opt_val("--host").unwrap_or_else(|| "127.0.0.1".into());
-    let port: u16 = opt_val("--port")
-        .unwrap_or_else(|| "8080".into())
-        .parse()
-        .map_err(|_| Error::msg("--port is not a number"))?;
-    let ctx = opt_val("--ctx")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(4096u32);
-
-    let gg = Gguf::open(&path).map_err(|e| Error::msg(format!("{path}: {e}")))?;
-    let tok = Tokenizer::load(&gg)?;
-    let id = path.rsplit('/').next().unwrap_or(&path).to_string();
-    let info = Info {
-        id: id.clone(),
-        n_vocab: gg.arr_len("tokenizer.ggml.tokens").unwrap_or(0) as u32,
-        n_ctx: ctx,
-        n_train_ctx: gg.opt_u32("tokenizer.ggml.n_ctx_train").unwrap_or(ctx),
-        add_bos: gg.opt_bool("tokenizer.ggml.add_bos_token").unwrap_or(false),
-        eos_ids: gg
-            .opt_u32("tokenizer.ggml.eos_token_id")
-            .map(|e| vec![e])
-            .unwrap_or_default(),
-        generated: format!(
-            "super nova, gguf {}",
-            gg.opt_str("general.name").unwrap_or("unknown")
-        ),
+    let port: u16 = opt_val("--port").unwrap_or_else(|| "8080".into()).parse().map_err(|_| Error::msg("--port is not a number"))?;
+    let ctx: usize = opt_val("--ctx").and_then(|v| v.parse().ok()).unwrap_or(4096);
+    let parallel: usize = opt_val("--parallel").and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    let chunk: usize = opt_val("--chunk").and_then(|v| v.parse().ok()).unwrap_or(512);
+    let kv = match opt_val("--kv") {
+        Some(v) => KvKind::parse(&v)?,
+        None => KvKind::F16,
     };
+    let alias = opt_val("--alias").unwrap_or_else(|| path.rsplit('/').next().unwrap_or(&path).to_string());
+    let api_keys: Vec<String> = match opt_val("--api-key") {
+        Some(v) => v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        None => Vec::new(),
+    };
+    let cors = opt_val("--cors").map(|v| v != "0" && v != "false").unwrap_or(false);
+
+    let g = Gguf::open(&path).map_err(|e| Error::msg(format!("{path}: {e}")))?;
+    let plan = Plan::build(Hyperparams::from_gguf(&g)?)?;
+    let tok = Tokenizer::load(&g)?;
+    let vocab = Vocab::load(&g)?;
+    let n_vocab = g.arr_len("tokenizer.ggml.tokens").unwrap_or(0) as u32;
+    let info = Info {
+        id: alias.clone(),
+        n_vocab,
+        n_ctx: ctx as u32,
+        n_train_ctx: g.opt_u32("tokenizer.ggml.n_ctx_train").unwrap_or(ctx as u32),
+        add_bos: g.opt_bool("tokenizer.ggml.add_bos_token").unwrap_or(false),
+        eos_ids: g.opt_u32("tokenizer.ggml.eos_token_id").map(|e| vec![e]).unwrap_or_default(),
+        generated: format!("super nova, gguf {}", g.opt_str("general.name").unwrap_or("unknown")),
+        api_keys,
+        cors,
+        parallel,
+    };
+
+    // Sessions own one sequence each, and the snapshot slots that make prefix reuse legal are the last
+    // ones — the deep boundary (end of the last turn) and the shallow one (end of the last prompt), so
+    // that `--parallel N` and `--snap` are checked here, at startup, rather than at request time.
+    let n_snap = opt_val("--snap")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2usize)
+        .max(1);
+    let cfg = EngineCfg {
+        n_ctx: ctx,
+        n_seq: parallel,
+        n_snap,
+        kv,
+        fusion: sn_hip::driver::launchable_fusion(),
+        drop_classes: Vec::new(),
+        drop_match: None,
+        n_chunk: chunk.max(1),
+        n_draft: opt_val("--draft").and_then(|v| v.parse().ok()).unwrap_or(0),
+    };
+    let t0 = Instant::now();
+    let eng = Engine::open(&g, &plan, &cfg)?;
+    let open_secs = t0.elapsed().as_secs_f64();
+    eprint!("{}", eng.cache_report());
+    let model_hash = sn_hip::driver::state_id(
+        path.as_str(),
+        g.file_len(),
+        g.tensors().len(),
+        g.opt_str("general.architecture").unwrap_or("?"),
+        n_vocab as u64,
+        info.n_train_ctx as u64,
+    );
+    let state_id = sn_hip::driver::StateId {
+        model: model_hash,
+        n_ctx: ctx as u64,
+        kv: kv.name().to_string(),
+    };
+    let server = Server {
+        eng,
+        tok: &tok,
+        vocab: &vocab,
+        chunk: chunk.max(1),
+        slots: vec![Slot::default(); parallel],
+        keys: HashMap::new(),
+        state_id,
+    };
+    let mut server = server;
 
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr).map_err(|e| Error::msg(format!("bind {addr}: {e}")))?;
     eprintln!(
-        "sn serve: {} ({} tokens) on http://{addr} — Ctrl-C to stop",
-        id, info.n_vocab
+        "sn serve: {alias} ({n_vocab} tokens, ctx {ctx}, {parallel} session(s)) on http://{addr} — open in {open_secs:.1} s, Ctrl-C to stop"
     );
     for stream in listener.incoming() {
         let mut stream = match stream {
@@ -90,37 +447,34 @@ pub fn cmd_serve(
                 continue;
             }
         };
+        let started = Instant::now();
         match request_on(&mut stream) {
             Ok(Some(req)) => {
-                let response = handle(&info, &tok, &req);
+                let method = req.method.clone();
+                let p = req.path.clone();
+                let body_len = req.body.len();
+                let write = &mut |bytes: &[u8]| stream.write_all(bytes);
+                let keep = match sn_serve::gen::dispatch(&info, &tok, &req, &mut server, write) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        eprintln!("sn serve: write: {e}");
+                        false
+                    }
+                };
                 eprintln!(
-                    "sn serve: {} {} -> {} ({} bytes)",
-                    req.method,
-                    req.path,
-                    response.status,
-                    response.body.len()
+                    "sn serve: {method} {p} body={body_len} in {:.1} ms{}",
+                    started.elapsed().as_secs_f64() * 1e3,
+                    if keep { "" } else { " (closing)" }
                 );
-                let out = response.header().into_bytes()
-                    .into_iter()
-                    .chain(response.body)
-                    .collect::<Vec<u8>>();
-                if let Err(e) = stream.write_all(&out) {
-                    eprintln!("sn serve: write: {e}");
+                if !keep {
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
                 }
-                let _ = stream.flush();
             }
             Ok(None) => {}
             Err(e) => {
-                let response = sn_serve::Response {
-                    status: 400,
-                    body: format!("{{\"error\":{{\"message\":\"{e}\",\"type\":\"invalid_request_error\"}}}}")
-                        .into_bytes(),
-                };
-                let out = response.header().into_bytes()
-                    .into_iter()
-                    .chain(response.body)
-                    .collect::<Vec<u8>>();
-                let _ = stream.write_all(&out);
+                let r = sn_serve::Response::error(400, "invalid_request_error", e.to_string());
+                let _ = stream.write_all(r.header().as_bytes());
+                let _ = stream.write_all(&r.body);
             }
         }
     }

@@ -25,6 +25,7 @@ fn post(path: &str, body: &[u8]) -> Request {
         method: "POST".into(),
         path: path.into(),
         query: Vec::new(),
+        headers: Vec::new(),
         body: body.to_vec(),
     }
 }
@@ -44,6 +45,9 @@ fn the_chat_corpus_round_trips_through_the_http_layer() {
         add_bos: false,
         eos_ids: vec![gg.opt_u32("tokenizer.ggml.eos_token_id").unwrap_or(0)],
         generated: "test".into(),
+        api_keys: Vec::new(),
+        cors: false,
+        parallel: 1,
     };
 
     let mut files: Vec<_> = std::fs::read_dir(&dir)
@@ -124,15 +128,18 @@ fn the_meta_endpoints_answer_what_a_client_needs_to_start() {
         add_bos: false,
         eos_ids: vec![gg.opt_u32("tokenizer.ggml.eos_token_id").unwrap_or(0)],
         generated: "test".into(),
+        api_keys: Vec::new(),
+        cors: false,
+        parallel: 1,
     };
-    let r = handle(&info, &tok, &Request { method: "GET".into(), path: "/health".into(), query: vec![], body: vec![] });
+    let r = handle(&info, &tok, &Request { method: "GET".into(), path: "/health".into(), query: vec![], headers: Vec::new(), body: vec![] });
     assert_eq!((r.status, r.body.as_slice()), (200, b"OK".as_ref()));
 
-    let r = handle(&info, &tok, &Request { method: "GET".into(), path: "/v1/models".into(), query: vec![], body: vec![] });
+    let r = handle(&info, &tok, &Request { method: "GET".into(), path: "/v1/models".into(), query: vec![], headers: Vec::new(), body: vec![] });
     let j = Json::parse(std::str::from_utf8(&r.body).unwrap()).unwrap();
     assert_eq!(j.at(&["data", "0", "id"]).and_then(|v| v.as_str()), Some("m.gguf"));
 
-    let r = handle(&info, &tok, &Request { method: "GET".into(), path: "/props".into(), query: vec![], body: vec![] });
+    let r = handle(&info, &tok, &Request { method: "GET".into(), path: "/props".into(), query: vec![], headers: Vec::new(), body: vec![] });
     let j = Json::parse(std::str::from_utf8(&r.body).unwrap()).unwrap();
     assert_eq!(
         j.at(&["eos", "0"]).and_then(|v| v.as_u32()),

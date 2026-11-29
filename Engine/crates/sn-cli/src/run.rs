@@ -286,10 +286,10 @@ pub fn cmd_run(positional: &[String], opt_val: &dyn Fn(&str) -> Option<String>) 
             (None, Some(p)) => Some(sn_core::grammar::schema_grammar(&std::fs::read_to_string(p)?)?),
             (None, None) => None,
         };
-        let dec = |ids: &[u32]| tk.decode(ids);
+        let mut dec = |ids: &[u32]| tk.decode(ids);
         let say0 = std::time::Instant::now();
         let done = match &grammar_src {
-            None => eng.generate_request(0, &prompt, chunk.max(1), &sp, &stop, n_new, &dec)?,
+            None => eng.generate_request(0, &prompt, chunk.max(1), &sp, &stop, n_new, &mut dec)?,
             Some(src) => {
                 let g = sn_core::grammar::Grammar::parse(src)?;
                 g.check()?;
@@ -305,7 +305,7 @@ pub fn cmd_run(positional: &[String], opt_val: &dyn Fn(&str) -> Option<String>) 
                     n_new,
                     &mut c,
                     &tk.vocab,
-                    &dec,
+                    &mut dec,
                 )?
             }
         };

@@ -13,7 +13,6 @@
 //! offsets), never per *token*: the per-token values reach it through pinned memory, which is the
 //! whole point of Phase 3's static program.
 
-
 use sn_core::error::{Error, Result};
 use sn_core::gguf::Gguf;
 use sn_core::num::Rope;
@@ -183,7 +182,9 @@ impl Engine {
         let n9 = mtp::register_phase9(&sub.dev, &mut reg)?;
         let n10 = sample::register_phase10(&sub.dev, &mut reg)?;
         if n4 == 0 || n5 == 0 || n6 == 0 || n8 == 0 || n9 == 0 || n10 == 0 {
-            return Err(Error::msg("a kernel image registered nothing - run Tools/build-kernels.sh"));
+            return Err(Error::msg(
+                "a kernel image registered nothing - run Tools/build-kernels.sh",
+            ));
         }
 
         let weights_len = sub.upload_weights(g)?;
@@ -203,7 +204,13 @@ impl Engine {
             )));
         }
         let n_draft = if spec { cfg.n_draft } else { 0 };
-        let mut slots = Slots::reserve_t(&mut layout.activations, plan, n_positions, cfg.n_chunk.max(1))?.0;
+        let mut slots = Slots::reserve_t(
+            &mut layout.activations,
+            plan,
+            n_positions,
+            cfg.n_chunk.max(1),
+        )?
+        .0;
         if n_draft > 0 {
             // The MTP front end, and a logits row for every position the verify step covers.
             slots.reserve_spec(&mut layout.activations, plan, n_draft + 1)?;
@@ -211,7 +218,14 @@ impl Engine {
         // Phase 10.4: the sampler chain's buffers. Always reserved — about 1.1 MB, and an engine that
         // cannot sample cannot serve a request that asks for a temperature.
         slots.reserve_sampler(&mut layout.activations, plan.hp.vocab)?;
-        let geom = CacheGeom::from_plan(plan, cfg.n_ctx, cfg.n_seq, cfg.n_snap.max(n_draft), cfg.kv, n_draft > 0);
+        let geom = CacheGeom::from_plan(
+            plan,
+            cfg.n_ctx,
+            cfg.n_seq,
+            cfg.n_snap.max(n_draft),
+            cfg.kv,
+            n_draft > 0,
+        );
         let cache_layout = CacheLayout::reserve(&mut layout.caches, plan, &geom)?;
         if std::env::var_os("SN_ARENA").is_some() {
             eprint!("{}", layout.activations.report());
@@ -226,7 +240,13 @@ impl Engine {
         // YaRN's truncated corr dims and the half-offset pairing are settled there and measured in
         // Docs/numerics.md §3, and re-deriving them on the device is a second implementation to
         // drift. `slots.pos` selects a row of it at run time.
-        let rope = Rope::new(plan.hp.n_rot, plan.hp.rope_base, &plan.hp.rope_sections, plan.hp.yarn_factor, plan.hp.ctx_orig);
+        let rope = Rope::new(
+            plan.hp.n_rot,
+            plan.hp.rope_base,
+            &plan.hp.rope_sections,
+            plan.hp.yarn_factor,
+            plan.hp.ctx_orig,
+        );
         {
             let np = plan.hp.n_rot / 2;
             let mut cos = Vec::with_capacity(n_positions * np);
@@ -255,7 +275,9 @@ impl Engine {
                 meta.append(seq, 0)?;
             }
             let bytes = meta.meta_bytes();
-            let p = sub.io_mut().ok_or_else(|| Error::msg("no pinned slot after io()"))?;
+            let p = sub
+                .io_mut()
+                .ok_or_else(|| Error::msg("no pinned slot after io()"))?;
             let b = p.as_mut_bytes();
             b[decode::PIN_POS..decode::PIN_POS + 4].copy_from_slice(&0u32.to_le_bytes());
             b[decode::PIN_TOKEN..decode::PIN_TOKEN + 4].copy_from_slice(&0u32.to_le_bytes());
@@ -271,16 +293,23 @@ impl Engine {
         let wmap = sub.weight_offsets().clone();
         // The same mapping keyed by **tensor name** as well, so a prefill program can be compiled
         // later (at the first chunk of a given length) without holding the mmap open.
-        let mut names: std::collections::HashMap<String, (u64, String)> = std::collections::HashMap::new();
+        let mut names: std::collections::HashMap<String, (u64, String)> =
+            std::collections::HashMap::new();
         for t in g.tensors() {
             names.insert(
                 t.name.clone(),
-                (*wmap.get(&t.offset).unwrap_or(&t.offset), sn_core::qtypes::name(t.ty).to_string()),
+                (
+                    *wmap.get(&t.offset).unwrap_or(&t.offset),
+                    sn_core::qtypes::name(t.ty).to_string(),
+                ),
             );
         }
         let resolve = move |name: &str| -> Result<(u64, String)> {
             let t = g.tensor(name)?;
-            Ok((*wmap.get(&t.offset).unwrap_or(&t.offset), sn_core::qtypes::name(t.ty).to_string()))
+            Ok((
+                *wmap.get(&t.offset).unwrap_or(&t.offset),
+                sn_core::qtypes::name(t.ty).to_string(),
+            ))
         };
         // `SN_VERIFY_WEIGHTS=1`: every name a program can ask for, checked to be the bytes the file
         // has **at the address the program will bake**. The repack moves tensors, and a name that
@@ -298,7 +327,9 @@ impl Engine {
             let mut checked = 0usize;
             let mut bad: Vec<String> = Vec::new();
             for t in g.tensors() {
-                let Some((off, _)) = names.get(&t.name) else { continue };
+                let Some((off, _)) = names.get(&t.name) else {
+                    continue;
+                };
                 let n = WIN.min(t.size as usize);
                 let got = wslab.read(&api, *off as usize, n)?;
                 let want = &data[t.offset as usize..t.offset as usize + n];
@@ -338,10 +369,28 @@ impl Engine {
         };
         let mut seqs = Vec::new();
         for seq in 0..cfg.n_seq {
-            let args = CacheArgs { layout: &cache_layout, seq, kind: cfg.kv, mtp: false };
-            let spec = decode::compile_with_caches(plan, &slots, bases, layout.activations.total(), cfg.fusion, &resolve, &args)?;
+            let args = CacheArgs {
+                layout: &cache_layout,
+                seq,
+                kind: cfg.kv,
+                mtp: false,
+            };
+            let spec = decode::compile_with_caches(
+                plan,
+                &slots,
+                bases,
+                layout.activations.total(),
+                cfg.fusion,
+                &resolve,
+                &args,
+            )?;
             if spec.pending() != 0 {
-                let mut names: Vec<&str> = spec.ops.iter().filter(|o| o.pending).map(|o| o.kernel.as_str()).collect();
+                let mut names: Vec<&str> = spec
+                    .ops
+                    .iter()
+                    .filter(|o| o.pending)
+                    .map(|o| o.kernel.as_str())
+                    .collect();
                 names.sort();
                 names.dedup();
                 return Err(Error::msg(format!(
@@ -357,7 +406,10 @@ impl Engine {
             // the report shows must stay the true one.
             let drop = |o: &crate::decode::OpSpec| -> bool {
                 cfg.drop_classes.iter().any(|c| c == o.class)
-                    || cfg.drop_match.as_deref().is_some_and(|m| o.label.contains(m))
+                    || cfg
+                        .drop_match
+                        .as_deref()
+                        .is_some_and(|m| o.label.contains(m))
             };
             if !cfg.drop_classes.is_empty() || cfg.drop_match.is_some() {
                 let spec2 = ProgramSpec {
@@ -379,20 +431,49 @@ impl Engine {
                 crate::program::stepped_launch(&sub.dev, stream, &program, &mut |_| {})?;
             }
             program.launch(&sub.dev, stream)?;
-            check("warmup sync", sub.dev.api.hipStreamSynchronize.unwrap()(stream), &sub.dev.api)?;
+            check(
+                "warmup sync",
+                sub.dev.api.hipStreamSynchronize.unwrap()(stream),
+                &sub.dev.api,
+            )?;
             let graph = Graph::capture(&sub.dev, stream, &program)?;
             sub.destroy_stream(stream);
-            seqs.push(SeqProgram { spec, program, graph });
+            seqs.push(SeqProgram {
+                spec,
+                program,
+                graph,
+            });
         }
 
         // Undo the warm-up's effect on the caches: every sequence starts empty.
         sub.caches()?.zero(&sub.dev.api)?;
 
         if std::env::var_os("SN_SNAP_DBG").is_some() {
-            eprintln!("SNAPDBG bases weights {:p} activations {:p} caches {:p}", sub.weights().map(|s| s.ptr()).unwrap_or(std::ptr::null_mut()), sub.activations().map(|s| s.ptr()).unwrap_or(std::ptr::null_mut()), sub.caches().map(|s| s.ptr()).unwrap_or(std::ptr::null_mut()));
+            eprintln!(
+                "SNAPDBG bases weights {:p} activations {:p} caches {:p}",
+                sub.weights()
+                    .map(|s| s.ptr())
+                    .unwrap_or(std::ptr::null_mut()),
+                sub.activations()
+                    .map(|s| s.ptr())
+                    .unwrap_or(std::ptr::null_mut()),
+                sub.caches()
+                    .map(|s| s.ptr())
+                    .unwrap_or(std::ptr::null_mut())
+            );
             eprintln!("SNAPDBG ACTUAL caches slab bytes = {} ; layout cache_bytes = {} ; n_snap = {} ; n_seq = {} ; state_bytes = {} conv_bytes = {} gdn_execs = {}", sub.caches().map(|c| c.len()).unwrap_or(0), cache_bytes, geom.n_snap, geom.n_seq, geom.state_bytes(), geom.conv_bytes(), cache_layout.gdn_exec.len());
-            if let (Ok(s0), Ok(c0)) = (cache_layout.snapshot_state(geom.n_seq - 1, geom.n_snap - 1), cache_layout.snapshot_conv(geom.n_seq - 1, geom.n_snap - 1)) {
-                eprintln!("SNAPDBG last snapshot seq {} slot {} state {} conv {} end {}", geom.n_seq - 1, geom.n_snap - 1, s0, c0, c0 + geom.conv_bytes() * cache_layout.gdn_exec.len());
+            if let (Ok(s0), Ok(c0)) = (
+                cache_layout.snapshot_state(geom.n_seq - 1, geom.n_snap - 1),
+                cache_layout.snapshot_conv(geom.n_seq - 1, geom.n_snap - 1),
+            ) {
+                eprintln!(
+                    "SNAPDBG last snapshot seq {} slot {} state {} conv {} end {}",
+                    geom.n_seq - 1,
+                    geom.n_snap - 1,
+                    s0,
+                    c0,
+                    c0 + geom.conv_bytes() * cache_layout.gdn_exec.len()
+                );
             }
         }
         // The rollback copy is one launch per region kind, which is only true if the live GDN
@@ -400,15 +481,20 @@ impl Engine {
         // the reservation order.
         let gdn_stride = {
             let s = cache_layout.gdn_live_stride()?;
-                if cache_layout.gdn_exec.len() > 1 {
-                    let a = cache_layout.state(cache_layout.gdn_exec[0], 0)?;
-                    let b = cache_layout.state(cache_layout.gdn_exec[1], 0)?;
+            if cache_layout.gdn_exec.len() > 1 {
+                // Checked for every sequence: a layout that steps correctly for sequence 0 and not
+                // for the rest would roll one session back onto another's state, which is a wrong
+                // answer with no symptom until the second conversation.
+                for seq in 0..cfg.n_seq {
+                    let a = cache_layout.state(cache_layout.gdn_exec[0], seq)?;
+                    let b = cache_layout.state(cache_layout.gdn_exec[1], seq)?;
                     if b - a != s {
                         return Err(Error::msg(format!(
-                            "GDN state regions are not uniformly strided ({a}, {b}, stride {s}) - the rollback copy cannot address them in one launch"
+                            "GDN state regions are not uniformly strided for sequence {seq} ({a}, {b}, stride {s}) - the rollback and session-snapshot copies cannot address them in one launch"
                         )));
                     }
                 }
+            }
             s
         };
         Ok(Engine {
@@ -433,7 +519,11 @@ impl Engine {
             sampled_range: 0..0,
             n_ctx: geom.n_ctx,
             n_draft,
-            mtp_exec: if n_draft > 0 { plan.execs.iter().position(|e| e.mtp != 0) } else { None },
+            mtp_exec: if n_draft > 0 {
+                plan.execs.iter().position(|e| e.mtp != 0)
+            } else {
+                None
+            },
             draft: None,
             verify: Vec::new(),
             gdn_stride,
@@ -470,7 +560,10 @@ impl Engine {
     /// the only host write a decode step makes.
     pub fn stage(&mut self, seq: usize, token: u32, pos: u32) -> Result<()> {
         self.sessions.append(seq, pos)?;
-        let pinned = self.sub.io_mut().ok_or_else(|| Error::msg("no pinned input slot"))?;
+        let pinned = self
+            .sub
+            .io_mut()
+            .ok_or_else(|| Error::msg("no pinned input slot"))?;
         let bytes = pinned.as_mut_bytes();
         bytes[decode::PIN_POS..decode::PIN_POS + 4].copy_from_slice(&pos.to_le_bytes());
         bytes[decode::PIN_TOKEN..decode::PIN_TOKEN + 4].copy_from_slice(&token.to_le_bytes());
@@ -486,9 +579,13 @@ impl Engine {
         // The greedy graph unless a request has asked for something else; `enable_sampler` is what
         // makes the other one exist, and it is called by the request layer, not by `open`.
         if self.sampled.is_empty() {
-            self.seqs[seq].graph.replay(&self.sub.dev, self.sub.stream)?;
+            self.seqs[seq]
+                .graph
+                .replay(&self.sub.dev, self.sub.stream)?;
         } else {
-            self.sampled[seq].graph.replay(&self.sub.dev, self.sub.stream)?;
+            self.sampled[seq]
+                .graph
+                .replay(&self.sub.dev, self.sub.stream)?;
         }
         self.sub.sync()
     }
@@ -508,7 +605,8 @@ impl Engine {
         let mut out = Vec::new();
         let mut range = 0..0;
         for seq in 0..self.seqs.len() {
-            let (spec, r) = sample::sampled_spec(&self.seqs[seq].spec, &self.slots, &self.bases, self.vocab)?;
+            let (spec, r) =
+                sample::sampled_spec(&self.seqs[seq].spec, &self.slots, &self.bases, self.vocab)?;
             // `sampled_spec`'s range is an index into the *spec*'s op list; a built program starts with
             // its pinned input nodes, so every program index is shifted by how many there are. Reading
             // a stale pinned slot is exactly what a wrong window produces, and it looks like a wrong
@@ -523,7 +621,11 @@ impl Engine {
             // Warm up outside the capture: the sampler kernels run here for the first time, and a module
             // load inside a stream capture is a hang nobody diagnoses.
             program.launch(&self.sub.dev, stream)?;
-            check("sampled warmup", self.sub.dev.api.hipStreamSynchronize.unwrap()(stream), &self.sub.dev.api)?;
+            check(
+                "sampled warmup",
+                self.sub.dev.api.hipStreamSynchronize.unwrap()(stream),
+                &self.sub.dev.api,
+            )?;
             let graph = Graph::capture(&self.sub.dev, stream, &program)?;
             self.sub.destroy_stream(stream);
             let shift = spec.inputs.len();
@@ -533,7 +635,11 @@ impl Engine {
                 spec.ops.len() + shift,
                 "the sampled program is not the spec plus its input nodes"
             );
-            out.push(SeqProgram { spec, program, graph });
+            out.push(SeqProgram {
+                spec,
+                program,
+                graph,
+            });
         }
         self.sampled = out;
         self.sampled_range = range;
@@ -566,29 +672,47 @@ impl Engine {
     /// Launch ops `from..to` of the sampled program without the graph. Gate and bisect path.
     pub fn launch_sampled_ops(&mut self, seq: usize, from: usize, to: usize) -> Result<()> {
         if self.sampled.is_empty() {
-            return Err(Error::msg("the sampled program is not built (enable_sampler)"));
+            return Err(Error::msg(
+                "the sampled program is not built (enable_sampler)",
+            ));
         }
-        self.sampled[seq].program.launch_range(&self.sub.dev, self.sub.stream, from, to)?;
+        self.sampled[seq]
+            .program
+            .launch_range(&self.sub.dev, self.sub.stream, from, to)?;
         self.sub.sync()
     }
 
     /// Stage one step's sampling parameters and the penalty window (the accepted tokens, newest last).
     /// `step` is the index of the token about to be sampled *within this request*, which is what makes
     /// the random stream a function of the request rather than of the process.
-    pub fn stage_sampler(&mut self, p: &sn_core::sampler::Params, history: &[u32], step: u32, mask_on: bool) -> Result<()> {
+    pub fn stage_sampler(
+        &mut self,
+        p: &sn_core::sampler::Params,
+        history: &[u32],
+        step: u32,
+        mask_on: bool,
+    ) -> Result<()> {
         let vocab = self.vocab;
         let staged = {
-            let pinned = self.sub.io_mut().ok_or_else(|| Error::msg("no pinned slot"))?;
+            let pinned = self
+                .sub
+                .io_mut()
+                .ok_or_else(|| Error::msg("no pinned slot"))?;
             let bytes = pinned.as_mut_bytes();
             let ring_n = sample::stage_params(bytes, p, vocab, step, mask_on, history.len());
             let start = history.len().saturating_sub(ring_n);
             sample::stage_ring(bytes, &history[start..], ring_n);
             ring_n
         };
-        if staged == 0 && p.penalty_last_n > 0 && (p.repeat != 1.0 || p.freq != 0.0 || p.present != 0.0) {
+        if staged == 0
+            && p.penalty_last_n > 0
+            && (p.repeat != 1.0 || p.freq != 0.0 || p.present != 0.0)
+        {
             // The window is on but nothing was staged: the penalties would be silently inert, which is
             // a wrong answer that looks like a stylistic preference.
-            return Err(Error::msg("penalties are enabled but no token history was staged"));
+            return Err(Error::msg(
+                "penalties are enabled but no token history was staged",
+            ));
         }
         Ok(())
     }
@@ -601,7 +725,9 @@ impl Engine {
         if mask.len() != want {
             return Err(Error::msg(format!(
                 "a grammar mask for {} tokens is {} bytes, got {}",
-                self.vocab, want, mask.len()
+                self.vocab,
+                want,
+                mask.len()
             )));
         }
         let dst = self.bases.activations + self.slots.s_mask as u64;
@@ -611,7 +737,10 @@ impl Engine {
     /// The chosen token's log-probability and the staged `top_logprobs` pairs the last replay left in
     /// pinned memory — written by the sample op, so they cost no logits read-back.
     pub fn sampled_logprob(&mut self) -> Result<(f32, Vec<(u32, f32)>)> {
-        let io = self.sub.io_mut().ok_or_else(|| Error::msg("no pinned slot"))?;
+        let io = self
+            .sub
+            .io_mut()
+            .ok_or_else(|| Error::msg("no pinned slot"))?;
         Ok(sample::read_logp(io.as_mut_bytes()))
     }
 
@@ -624,12 +753,23 @@ impl Engine {
             self.bases.activations + self.slots.s_pin as u64,
             self.bases.activations + self.slots.s_ring as u64,
         );
-        let io = self.sub.io_mut().ok_or_else(|| Error::msg("no pinned slot"))?;
+        let io = self
+            .sub
+            .io_mut()
+            .ok_or_else(|| Error::msg("no pinned slot"))?;
         let addr = io.addr();
         let api = self.sub.dev.api;
         for (dst, src, len) in [
-            (pin_dev, addr + sample::PIN_SAMP as u64, 4 * sample::PARAMS_WORDS),
-            (ring_dev, addr + sample::PIN_RING as u64, 4 * sample::MAX_RING),
+            (
+                pin_dev,
+                addr + sample::PIN_SAMP as u64,
+                4 * sample::PARAMS_WORDS,
+            ),
+            (
+                ring_dev,
+                addr + sample::PIN_RING as u64,
+                4 * sample::MAX_RING,
+            ),
         ] {
             check(
                 "hipMemcpyAsync(sampler inputs)",
@@ -674,16 +814,31 @@ impl Engine {
     /// is the Phase 8 answer to "what does a chunk cost": the same `ProgramSpec` report as decode,
     /// with the token dimension folded into each launch.
     pub fn prefill_spec(&self, seq: usize, t: usize) -> Option<&ProgramSpec> {
-        self.pf.iter().find(|p| p.seq == seq && p.t == t).map(|p| &p.spec)
+        self.pf
+            .iter()
+            .find(|p| p.seq == seq && p.t == t)
+            .map(|p| &p.spec)
     }
 
     /// Run ops `from..to` of the prefill program for a chunk, without the graph, and stop. Used by
     /// the prefill stage bisect: "the chunked forward is wrong, which execution is wrong" needs the
     /// same pause-anywhere property the decode stage bisect has.
-    pub fn prefill_launch_ops(&mut self, seq: usize, t: usize, from: usize, to: usize) -> Result<()> {
+    pub fn prefill_launch_ops(
+        &mut self,
+        seq: usize,
+        t: usize,
+        from: usize,
+        to: usize,
+    ) -> Result<()> {
         self.build_prefill(seq, t)?;
-        let i = self.pf.iter().position(|p| p.seq == seq && p.t == t).unwrap();
-        self.pf[i].program.launch_range(&self.sub.dev, self.sub.stream, from, to)?;
+        let i = self
+            .pf
+            .iter()
+            .position(|p| p.seq == seq && p.t == t)
+            .unwrap();
+        self.pf[i]
+            .program
+            .launch_range(&self.sub.dev, self.sub.stream, from, to)?;
         self.sub.sync()
     }
 
@@ -712,22 +867,46 @@ impl Engine {
         Ok(self.verify[i].spec.exec_ends.clone())
     }
 
-    pub fn verify_launch_ops(&mut self, seq: usize, t: usize, from: usize, to: usize) -> Result<()> {
+    pub fn verify_launch_ops(
+        &mut self,
+        seq: usize,
+        t: usize,
+        from: usize,
+        to: usize,
+    ) -> Result<()> {
         let i = self.verify_idx(seq, t)?;
-        self.verify[i].program.launch_range(&self.sub.dev, self.sub.stream, from, to)?;
+        self.verify[i]
+            .program
+            .launch_range(&self.sub.dev, self.sub.stream, from, to)?;
         self.sub.sync()
     }
 
-    pub fn verify_ops(&mut self, seq: usize, t: usize, from: usize, to: usize) -> Result<Vec<String>> {
+    pub fn verify_ops(
+        &mut self,
+        seq: usize,
+        t: usize,
+        from: usize,
+        to: usize,
+    ) -> Result<Vec<String>> {
         let i = self.verify_idx(seq, t)?;
         let p = &self.verify[i].program;
         let to = to.min(p.ops().len());
         Ok(p.ops()[from..to].iter().map(|o| o.describe()).collect())
     }
 
-    pub fn prefill_ops(&mut self, seq: usize, t: usize, from: usize, to: usize) -> Result<Vec<String>> {
+    pub fn prefill_ops(
+        &mut self,
+        seq: usize,
+        t: usize,
+        from: usize,
+        to: usize,
+    ) -> Result<Vec<String>> {
         self.build_prefill(seq, t)?;
-        let i = self.pf.iter().position(|p| p.seq == seq && p.t == t).unwrap();
+        let i = self
+            .pf
+            .iter()
+            .position(|p| p.seq == seq && p.t == t)
+            .unwrap();
         let p = &self.pf[i].program;
         let to = to.min(p.ops().len());
         Ok(p.ops()[from..to].iter().map(|o| o.describe()).collect())
@@ -743,7 +922,11 @@ impl Engine {
     /// `(execution, exclusive op end)` for a chunk program, building it if needed.
     pub fn prefill_exec_ends(&mut self, seq: usize, t: usize) -> Result<Vec<(usize, usize)>> {
         self.build_prefill(seq, t)?;
-        let i = self.pf.iter().position(|p| p.seq == seq && p.t == t).unwrap();
+        let i = self
+            .pf
+            .iter()
+            .position(|p| p.seq == seq && p.t == t)
+            .unwrap();
         Ok(self.pf[i].spec.exec_ends.clone())
     }
 
@@ -762,7 +945,9 @@ impl Engine {
         if let Some(g) = &self.pf[idx].graph {
             g.replay(&self.sub.dev, self.sub.stream)?;
         } else {
-            self.pf[idx].program.launch(&self.sub.dev, self.sub.stream)?;
+            self.pf[idx]
+                .program
+                .launch(&self.sub.dev, self.sub.stream)?;
             // Warm now, useful from the next chunk of this size on.
             self.sub.sync()?;
             let stream = self.sub.new_stream()?;
@@ -787,14 +972,36 @@ impl Engine {
         let arena = self.arena_bytes;
         let fusion = self.fusion;
         let resolve = |name: &str| -> Result<(u64, String)> {
-            self.wmap.get(name).cloned().ok_or_else(|| Error::msg(format!("{name}: not in the loaded model")))
+            self.wmap
+                .get(name)
+                .cloned()
+                .ok_or_else(|| Error::msg(format!("{name}: not in the loaded model")))
         };
         let spec = {
-            let args = CacheArgs { layout: &self.cache_layout, seq, kind: self.kv, mtp: false };
-            prefill::compile_chunk(&self.plan, &self.slots, bases, arena, fusion, &resolve, &args, t)?
+            let args = CacheArgs {
+                layout: &self.cache_layout,
+                seq,
+                kind: self.kv,
+                mtp: false,
+            };
+            prefill::compile_chunk(
+                &self.plan,
+                &self.slots,
+                bases,
+                arena,
+                fusion,
+                &resolve,
+                &args,
+                t,
+            )?
         };
         if spec.pending() != 0 {
-            let mut names: Vec<&str> = spec.ops.iter().filter(|o| o.pending).map(|o| o.kernel.as_str()).collect();
+            let mut names: Vec<&str> = spec
+                .ops
+                .iter()
+                .filter(|o| o.pending)
+                .map(|o| o.kernel.as_str())
+                .collect();
             names.sort();
             names.dedup();
             return Err(Error::msg(format!(
@@ -806,7 +1013,13 @@ impl Engine {
         let mut b = ProgramBuilder::new(&self.sub.dev);
         spec.build(&self.reg, &mut b, true)?;
         let program = b.finish();
-        self.pf.push(PrefillProgram { t, seq, spec, program, graph: None });
+        self.pf.push(PrefillProgram {
+            t,
+            seq,
+            spec,
+            program,
+            graph: None,
+        });
         Ok(())
     }
 
@@ -816,7 +1029,10 @@ impl Engine {
     pub fn stage_chunk(&mut self, seq: usize, ids: &[u32], positions: &[u32]) -> Result<()> {
         let t = ids.len();
         if t != positions.len() {
-            return Err(Error::msg(format!("stage_chunk: {t} ids but {} positions", positions.len())));
+            return Err(Error::msg(format!(
+                "stage_chunk: {t} ids but {} positions",
+                positions.len()
+            )));
         }
         if t == 0 {
             return Err(Error::msg("stage_chunk: an empty chunk"));
@@ -830,12 +1046,18 @@ impl Engine {
         }
         for &p in positions {
             if p as usize >= self.n_positions {
-                return Err(Error::msg(format!("position {p} is past the {} positions this engine was built for", self.n_positions)));
+                return Err(Error::msg(format!(
+                    "position {p} is past the {} positions this engine was built for",
+                    self.n_positions
+                )));
             }
             self.sessions.append(seq, p)?;
         }
         let meta = self.sessions.meta_bytes();
-        let pinned = self.sub.io_mut().ok_or_else(|| Error::msg("no pinned input slot"))?;
+        let pinned = self
+            .sub
+            .io_mut()
+            .ok_or_else(|| Error::msg("no pinned input slot"))?;
         let bytes = pinned.as_mut_bytes();
         let need = prefill::pinned_bytes(t, self.sessions.n_seq());
         if bytes.len() < need {
@@ -845,7 +1067,8 @@ impl Engine {
             )));
         }
         for (k, id) in ids.iter().enumerate() {
-            bytes[prefill::PIN_PF_IDS + 4 * k..prefill::PIN_PF_IDS + 4 * k + 4].copy_from_slice(&id.to_le_bytes());
+            bytes[prefill::PIN_PF_IDS + 4 * k..prefill::PIN_PF_IDS + 4 * k + 4]
+                .copy_from_slice(&id.to_le_bytes());
         }
         let po = prefill::PIN_PF_IDS + 4 * t;
         for (k, p) in positions.iter().enumerate() {
@@ -884,11 +1107,15 @@ impl Engine {
     pub fn bench_replay(&mut self, seq: usize, steps: usize) -> Result<f64> {
         let t = crate::program::Timer::new(&self.sub.dev)?;
         // One warm-up replay so the modules and the graph are resident, then the measured run.
-        self.seqs[seq].graph.replay(&self.sub.dev, self.sub.stream)?;
+        self.seqs[seq]
+            .graph
+            .replay(&self.sub.dev, self.sub.stream)?;
         self.sub.sync()?;
         t.begin(&self.sub.dev, self.sub.stream)?;
         for _ in 0..steps {
-            self.seqs[seq].graph.replay(&self.sub.dev, self.sub.stream)?;
+            self.seqs[seq]
+                .graph
+                .replay(&self.sub.dev, self.sub.stream)?;
         }
         let ms = t.end_ms(&self.sub.dev, self.sub.stream)?;
         self.sub.sync()?;
@@ -905,19 +1132,31 @@ impl Engine {
     /// calls this.
     pub fn read_f32(&self, off: usize, n: usize) -> Result<Vec<f32>> {
         let raw = self.sub.activations()?.read(&self.dev_api(), off, n * 4)?;
-        Ok(raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        Ok(raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
     }
 
     /// Read `n` f32 back from one sequence's GDN state region (`off` is a `CacheLayout::state`
     /// offset). Debug/bisect only.
     pub fn read_cache_f32(&self, off: u64, n: usize) -> Result<Vec<f32>> {
-        let raw = self.sub.caches()?.read(&self.dev_api(), off as usize, n * 4)?;
-        Ok(raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        let raw = self
+            .sub
+            .caches()?
+            .read(&self.dev_api(), off as usize, n * 4)?;
+        Ok(raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
     }
 
     /// The GDN state / conv region offsets of one execution for one sequence.
     pub fn gdn_regions(&self, exec: usize, seq: usize) -> Result<(u64, u64)> {
-        Ok((self.cache_layout.state(exec, seq)? as u64, self.cache_layout.conv(exec, seq)? as u64))
+        Ok((
+            self.cache_layout.state(exec, seq)? as u64,
+            self.cache_layout.conv(exec, seq)? as u64,
+        ))
     }
 
     /// Stage inputs once, then launch ops `from..to` of the sequence's program **without** the
@@ -927,7 +1166,9 @@ impl Engine {
     /// for timing a section of the program with events. Staging is separate because staging appends
     /// to the sequence's cache length: once per token, not once per range.
     pub fn launch_ops(&mut self, seq: usize, from: usize, to: usize) -> Result<()> {
-        self.seqs[seq].program.launch_range(&self.sub.dev, self.sub.stream, from, to)?;
+        self.seqs[seq]
+            .program
+            .launch_range(&self.sub.dev, self.sub.stream, from, to)?;
         self.sub.sync()
     }
 
@@ -944,7 +1185,10 @@ impl Engine {
     /// The token id the last replay's argmax wrote into the pinned slot. Four bytes, read from
     /// memory the device already maps - no copy, no CPU pass over the vocabulary.
     pub fn sampled(&mut self) -> Result<u32> {
-        let io = self.sub.io_mut().ok_or_else(|| Error::msg("no pinned slot to sample from"))?;
+        let io = self
+            .sub
+            .io_mut()
+            .ok_or_else(|| Error::msg("no pinned slot to sample from"))?;
         let b = io.as_mut_bytes();
         Ok(u32::from_le_bytes([
             b[decode::PIN_SAMPLE],
@@ -962,12 +1206,29 @@ impl Engine {
     /// The plain greedy decode: prefill, then one token per graph replay.
     ///
     /// `row_logits` is the opt-in 1 MB read-back described at [`Engine::generate_with`].
-    pub fn generate(&mut self, seq: usize, prompt: &[u32], n_new: usize, chunk: usize, on_token: impl FnMut(usize, u32, &[f32])) -> Result<Vec<u32>> {
+    pub fn generate(
+        &mut self,
+        seq: usize,
+        prompt: &[u32],
+        n_new: usize,
+        chunk: usize,
+        on_token: impl FnMut(usize, u32, &[f32]),
+    ) -> Result<Vec<u32>> {
         self.generate_with(seq, prompt, n_new, chunk, false, on_token)
     }
 
-    pub fn generate_with(&mut self, seq: usize, prompt: &[u32], n_new: usize, chunk: usize, row_logits: bool, on_token: impl FnMut(usize, u32, &[f32])) -> Result<Vec<u32>> {
-        Ok(self.generate_inner(seq, prompt, n_new, chunk, row_logits, &[], on_token)?.0)
+    pub fn generate_with(
+        &mut self,
+        seq: usize,
+        prompt: &[u32],
+        n_new: usize,
+        chunk: usize,
+        row_logits: bool,
+        on_token: impl FnMut(usize, u32, &[f32]),
+    ) -> Result<Vec<u32>> {
+        Ok(self
+            .generate_inner(seq, prompt, n_new, chunk, row_logits, &[], on_token)?
+            .0)
     }
 
     /// The raw-id form of the request-level stopping rules (design-plan §10.4 item 1): the same decode
@@ -979,7 +1240,7 @@ impl Engine {
     /// apart is deliberate: the golden checks and the Phase 9 comparisons go through this function and
     /// must keep stepping a fixed number of times, so `eos` is empty for them.
     // Eight positional arguments because a decode call is positional: slot, prompt, budget, chunk, read-back, stop ids, callback.
-        #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn generate_stopped(
         &mut self,
         seq: usize,
@@ -1016,7 +1277,11 @@ impl Engine {
         // guard only exists for the "prompt is one sentence" case. `chunk = 1` is still allowed on
         // purpose: it runs the chunk program one token at a time, which is how the prefill path is
         // bisected against the decode path (`sn gpu pfstages`, `--pp-check --chunk 1`).
-        let chunk = if chunk >= 2 && prompt.len() >= 8 { chunk } else { 0 };
+        let chunk = if chunk >= 2 && prompt.len() >= 8 {
+            chunk
+        } else {
+            0
+        };
         if chunk >= 1 {
             self.prefill(seq, prompt, chunk)?;
             pos = self.sessions.len(seq) as u32;
@@ -1040,7 +1305,9 @@ impl Engine {
                 }
             }
         }
-        let mut cur = *out.last().ok_or_else(|| Error::msg("no token sampled after the prompt"))?;
+        let mut cur = *out
+            .last()
+            .ok_or_else(|| Error::msg("no token sampled after the prompt"))?;
         let mut stopped = crate::generate::Reason::MaxTokens;
         for _ in 0..n_new {
             if pos as usize >= self.n_positions {
@@ -1055,7 +1322,11 @@ impl Engine {
             out.push(cur);
             // `--sp-check` reads the distribution each emitted token came from; the measurement path
             // passes `row_logits = false` and pays no host traffic (it is a 1 MB read-back).
-            let lg = if row_logits { self.logits()? } else { Vec::new() };
+            let lg = if row_logits {
+                self.logits()?
+            } else {
+                Vec::new()
+            };
             on_token(pos as usize, cur, &lg);
             if eos.contains(&cur) {
                 // Reported, and the token is kept: it is part of the transcript the next turn reuses.
@@ -1076,7 +1347,12 @@ impl Engine {
     /// (a) cost 88 MB per call per sequence and (b) wiped every other sequence's state while only
     /// resetting one session, which is a wrong-answer bug the moment `n_seq > 1`.
     pub fn reset(&mut self, seq: usize) -> Result<()> {
-        let n = self.cache_layout.geom.as_ref().map(|g| g.n_seq).unwrap_or(1);
+        let n = self
+            .cache_layout
+            .geom
+            .as_ref()
+            .map(|g| g.n_seq)
+            .unwrap_or(1);
         if seq >= n {
             return Err(Error::msg(format!("reset: sequence {seq} of {n}")));
         }
@@ -1094,7 +1370,10 @@ impl Engine {
         // Publish the new length immediately: the pinned meta rows are what the program reads, and a
         // caller who resets and then launches without staging must not run against the old length.
         let meta = self.sessions.meta_bytes();
-        let p = self.sub.io_mut().ok_or_else(|| Error::msg("no pinned slot"))?;
+        let p = self
+            .sub
+            .io_mut()
+            .ok_or_else(|| Error::msg("no pinned slot"))?;
         let b = p.as_mut_bytes();
         b[decode::PIN_META..decode::PIN_META + meta.len()].copy_from_slice(&meta);
         Ok(())
@@ -1136,9 +1415,12 @@ pub fn layout_report(l: &Layout) -> String {
         "activations: {}\ncaches: {}\nrope positions reserved: {}\n",
         human(l.activations.total()),
         human(l.caches.total()),
-        l.activations.slots().iter().find(|s| s.name == "rope_cos")
-        .map(|s| s.len / 4)
-        .unwrap_or(0)
+        l.activations
+            .slots()
+            .iter()
+            .find(|s| s.name == "rope_cos")
+            .map(|s| s.len / 4)
+            .unwrap_or(0)
     )
 }
 
@@ -1237,15 +1519,27 @@ impl Engine {
     /// same walks the prefill and decode paths compile, with the Phase 9 options turned on.
     pub fn spec_programs(&mut self, seq: usize) -> Result<()> {
         if self.n_draft == 0 {
-            return Err(Error::msg("this engine was opened with n_draft = 0 - no speculative programs"));
+            return Err(Error::msg(
+                "this engine was opened with n_draft = 0 - no speculative programs",
+            ));
         }
-        let il = self.mtp_exec.ok_or_else(|| Error::msg("the plan has no MTP block to draft with"))?;
+        let il = self
+            .mtp_exec
+            .ok_or_else(|| Error::msg("the plan has no MTP block to draft with"))?;
         let t = self.n_draft + 1;
         if !self.verify.iter().any(|p| p.seq == seq && p.t == t) {
             let spec = {
-                let args = CacheArgs { layout: &self.cache_layout, seq, kind: self.kv, mtp: false };
+                let args = CacheArgs {
+                    layout: &self.cache_layout,
+                    seq,
+                    kind: self.kv,
+                    mtp: false,
+                };
                 let resolve = |name: &str| -> Result<(u64, String)> {
-                    self.wmap.get(name).cloned().ok_or_else(|| Error::msg(format!("{name}: not in the loaded model")))
+                    self.wmap
+                        .get(name)
+                        .cloned()
+                        .ok_or_else(|| Error::msg(format!("{name}: not in the loaded model")))
                 };
                 prefill::compile_chunk_opts(
                     &self.plan,
@@ -1259,32 +1553,78 @@ impl Engine {
                 )?
             };
             if spec.pending() != 0 {
-                let mut names: Vec<&str> = spec.ops.iter().filter(|o| o.pending).map(|o| o.kernel.as_str()).collect();
+                let mut names: Vec<&str> = spec
+                    .ops
+                    .iter()
+                    .filter(|o| o.pending)
+                    .map(|o| o.kernel.as_str())
+                    .collect();
                 names.sort();
                 names.dedup();
-                return Err(Error::msg(format!("the verify program still has {} pending launches: {:?}", spec.pending(), names)));
+                return Err(Error::msg(format!(
+                    "the verify program still has {} pending launches: {:?}",
+                    spec.pending(),
+                    names
+                )));
             }
             let mut b = ProgramBuilder::new(&self.sub.dev);
             spec.build(&self.reg, &mut b, true)?;
-            self.verify.push(PrefillProgram { t, seq, spec, program: b.finish(), graph: None });
+            self.verify.push(PrefillProgram {
+                t,
+                seq,
+                spec,
+                program: b.finish(),
+                graph: None,
+            });
         }
         if self.draft.is_none() {
             let spec = {
-                let args = CacheArgs { layout: &self.cache_layout, seq, kind: self.kv, mtp: true };
-                let resolve = |name: &str| -> Result<(u64, String)> {
-                    self.wmap.get(name).cloned().ok_or_else(|| Error::msg(format!("{name}: not in the loaded model")))
+                let args = CacheArgs {
+                    layout: &self.cache_layout,
+                    seq,
+                    kind: self.kv,
+                    mtp: true,
                 };
-                mtp::compile_mtp(&self.plan, &self.slots, self.bases, self.arena_bytes, &resolve, &args, il)?
+                let resolve = |name: &str| -> Result<(u64, String)> {
+                    self.wmap
+                        .get(name)
+                        .cloned()
+                        .ok_or_else(|| Error::msg(format!("{name}: not in the loaded model")))
+                };
+                mtp::compile_mtp(
+                    &self.plan,
+                    &self.slots,
+                    self.bases,
+                    self.arena_bytes,
+                    &resolve,
+                    &args,
+                    il,
+                )?
             };
             if spec.pending() != 0 {
-                let mut names: Vec<&str> = spec.ops.iter().filter(|o| o.pending).map(|o| o.kernel.as_str()).collect();
+                let mut names: Vec<&str> = spec
+                    .ops
+                    .iter()
+                    .filter(|o| o.pending)
+                    .map(|o| o.kernel.as_str())
+                    .collect();
                 names.sort();
                 names.dedup();
-                return Err(Error::msg(format!("the draft program still has {} pending launches: {:?}", spec.pending(), names)));
+                return Err(Error::msg(format!(
+                    "the draft program still has {} pending launches: {:?}",
+                    spec.pending(),
+                    names
+                )));
             }
             let mut b = ProgramBuilder::new(&self.sub.dev);
             spec.build(&self.reg, &mut b, true)?;
-            self.draft = Some(PrefillProgram { t: 1, seq, spec, program: b.finish(), graph: None });
+            self.draft = Some(PrefillProgram {
+                t: 1,
+                seq,
+                spec,
+                program: b.finish(),
+                graph: None,
+            });
         }
         Ok(())
     }
@@ -1297,10 +1637,16 @@ impl Engine {
             return self.scan_draft_nan();
         }
         let (program, graph) = if draft {
-            let p = self.draft.as_mut().ok_or_else(|| Error::msg("no draft program"))?;
+            let p = self
+                .draft
+                .as_mut()
+                .ok_or_else(|| Error::msg("no draft program"))?;
             (&mut p.program, &mut p.graph)
         } else {
-            let p = self.verify.get_mut(idx).ok_or_else(|| Error::msg("no verify program"))?;
+            let p = self
+                .verify
+                .get_mut(idx)
+                .ok_or_else(|| Error::msg("no verify program"))?;
             (&mut p.program, &mut p.graph)
         };
         if graph.is_none() {
@@ -1314,15 +1660,25 @@ impl Engine {
                 let pos = self.bases.activations + self.slots.pos_rows as u64;
                 let rd = std::env::var_os("SN_OPS_READ").is_some();
                 let mut last: (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
-                crate::program::stepped_launch(&self.sub.dev, self.sub.stream, program, &mut move |i| {
-                    if rd {
-                        let (a, b) = (crate::program::dump_u32(&api, ids, n), crate::program::dump_u32(&api, pos, n));
-                        if (a.as_slice(), b.as_slice()) != (last.0.as_slice(), last.1.as_slice()) {
-                            eprintln!("  after op {i}: ids {a:?} pos {b:?}");
-                            last = (a, b);
+                crate::program::stepped_launch(
+                    &self.sub.dev,
+                    self.sub.stream,
+                    program,
+                    &mut move |i| {
+                        if rd {
+                            let (a, b) = (
+                                crate::program::dump_u32(&api, ids, n),
+                                crate::program::dump_u32(&api, pos, n),
+                            );
+                            if (a.as_slice(), b.as_slice())
+                                != (last.0.as_slice(), last.1.as_slice())
+                            {
+                                eprintln!("  after op {i}: ids {a:?} pos {b:?}");
+                                last = (a, b);
+                            }
                         }
-                    }
-                })?;
+                    },
+                )?;
             } else {
                 program.launch(&self.sub.dev, self.sub.stream)?;
             }
@@ -1332,7 +1688,10 @@ impl Engine {
             self.sub.destroy_stream(stream);
             *graph = Some(g?);
         } else {
-            graph.as_ref().unwrap().replay(&self.sub.dev, self.sub.stream)?;
+            graph
+                .as_ref()
+                .unwrap()
+                .replay(&self.sub.dev, self.sub.stream)?;
         }
         self.sub.sync()
     }
@@ -1379,13 +1738,19 @@ impl Engine {
         .into_iter()
         .map(|(n, o)| (n, base + o as u64))
         .collect();
-        let p = self.draft.as_mut().ok_or_else(|| Error::msg("no draft program"))?;
+        let p = self
+            .draft
+            .as_mut()
+            .ok_or_else(|| Error::msg("no draft program"))?;
         // Before anything is launched: is any watched buffer *already* holding something implausible?
         // A value flagged after op N is only evidence about op N if the buffer was clean before the
         // program ran - the trunk's own programs write to most of these slots too.
         for (name, addr) in &watch {
             let v = crate::program::dump_f32(&api, *addr, SCAN);
-            let pre = v.iter().filter(|x| !x.is_finite() || x.abs() > IMPLAUSIBLE).count();
+            let pre = v
+                .iter()
+                .filter(|x| !x.is_finite() || x.abs() > IMPLAUSIBLE)
+                .count();
             if pre != 0 {
                 eprintln!(
                     "NANSCAN pre: {name} already holds {pre} implausible values, e.g. {:?}",
@@ -1419,9 +1784,14 @@ impl Engine {
                     continue;
                 }
                 let v = crate::program::dump_f32(&api, *addr, SCAN);
-                let hit = v.iter().position(|x| !x.is_finite() || x.abs() > IMPLAUSIBLE);
+                let hit = v
+                    .iter()
+                    .position(|x| !x.is_finite() || x.abs() > IMPLAUSIBLE);
                 if let Some(first) = hit {
-                    let hits = v.iter().filter(|x| !x.is_finite() || x.abs() > IMPLAUSIBLE).count();
+                    let hits = v
+                        .iter()
+                        .filter(|x| !x.is_finite() || x.abs() > IMPLAUSIBLE)
+                        .count();
                     eprintln!(
                         "NANSCAN {name} first {} at element {first} of {hits} after op {i} {}; values {:?}",
                         if v[first].is_finite() { "implausible value" } else { "non-finite value" },
@@ -1429,7 +1799,13 @@ impl Engine {
                         &v[first.saturating_sub(2)..(first + 4).min(v.len())],
                     );
                     for k in i.saturating_sub(2)..=i {
-                        for (j, arg) in argv.get(k).map(|a| a.as_slice()).unwrap_or(&[]).iter().enumerate() {
+                        for (j, arg) in argv
+                            .get(k)
+                            .map(|a| a.as_slice())
+                            .unwrap_or(&[])
+                            .iter()
+                            .enumerate()
+                        {
                             if let crate::program::Arg::Ptr(addr) = arg {
                                 let addr = *addr;
                                 let is_w = addr >= wbase && addr < wbase + self.weights_len as u64;
@@ -1452,7 +1828,10 @@ impl Engine {
             }
         })?;
         self.sub.sync()?;
-        eprintln!("NANSCAN draft program: {} watched buffers went non-finite", seen.len());
+        eprintln!(
+            "NANSCAN draft program: {} watched buffers went non-finite",
+            seen.len()
+        );
         Ok(())
     }
 
@@ -1462,7 +1841,10 @@ impl Engine {
     fn stage_draft(&mut self, seq: usize, token: u32, pos: u32) -> Result<()> {
         self.sessions.append_mtp(seq, pos)?;
         let meta = self.sessions.mtp_meta_bytes();
-        let p = self.sub.io_mut().ok_or_else(|| Error::msg("no pinned slot"))?;
+        let p = self
+            .sub
+            .io_mut()
+            .ok_or_else(|| Error::msg("no pinned slot"))?;
         let b = p.as_mut_bytes();
         b[prefill::PIN_PF_IDS..prefill::PIN_PF_IDS + 4].copy_from_slice(&token.to_le_bytes());
         b[prefill::PIN_PF_IDS + 4..prefill::PIN_PF_IDS + 8].copy_from_slice(&pos.to_le_bytes());
@@ -1495,7 +1877,12 @@ impl Engine {
         // overwrites `slots.h`, and `slots.concat` is the only place the front end's input survives.
         let e = self.read_f32(self.slots.concat, d)?;
         let hh = self.read_f32(self.slots.concat + 4 * d, d)?;
-        let l2 = |v: &[f32]| -> f64 { v.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt() };
+        let l2 = |v: &[f32]| -> f64 {
+            v.iter()
+                .map(|x| (*x as f64) * (*x as f64))
+                .sum::<f64>()
+                .sqrt()
+        };
         eprintln!(
             "TOPK draft fed {fed} pos {pos}: top5 {} | max|logit| {:.3} flat {} | concat L2 enorm {:.4} hnorm {:.4}",
             top.iter().take(5).map(|(v, i)| format!("{i}:{v:.3}")).collect::<Vec<_>>().join(" "),
@@ -1510,7 +1897,10 @@ impl Engine {
     /// The argmax the last verify left in pinned memory for row `r` (row 0 is at `PIN_SAMPLE`).
     fn sampled_row(&mut self, r: usize) -> Result<u32> {
         let o = decode::PIN_SAMPLE + 4 * r;
-        let p = self.sub.io_mut().ok_or_else(|| Error::msg("no pinned slot"))?;
+        let p = self
+            .sub
+            .io_mut()
+            .ok_or_else(|| Error::msg("no pinned slot"))?;
         let b = p.as_mut_bytes();
         Ok(u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]))
     }
@@ -1534,7 +1924,13 @@ impl Engine {
         }
         let d = self.plan.hp.n_embd;
         let act = self.sub.activations()?;
-        act.copy_dev(&self.sub.dev.api, self.sub.stream, self.slots.h, self.slots.h + 4 * d * row, 4 * d)
+        act.copy_dev(
+            &self.sub.dev.api,
+            self.sub.stream,
+            self.slots.h,
+            self.slots.h + 4 * d * row,
+            4 * d,
+        )
     }
 
     /// Roll the GDN state back to the snapshot boundary `slot`: two launches (the state regions, then
@@ -1542,14 +1938,38 @@ impl Engine {
     /// destination is the slot the verify program wrote at that boundary; the source is the live
     /// region set. See `CacheLayout::gdn_live_stride` for why one launch per kind is enough.
     fn restore_gdn(&self, seq: usize, slot: usize) -> Result<()> {
-        let g = self.cache_layout.geom.as_ref().ok_or_else(|| Error::msg("no cache geometry"))?;
+        self.gdn_copy(seq, slot, false)
+    }
+
+    /// Move one sequence's whole GDN region set between the live cache and one snapshot slot, in
+    /// either direction. `restore_gdn` (slot -> live) is Phase 9's rollback; the other direction is
+    /// Phase 10.5's session snapshot, and it is the same two launches with the operands swapped —
+    /// which is only true because `sn_gdn_copy_f32` takes a stride per side.
+    fn gdn_copy(&self, seq: usize, slot: usize, to_snapshot: bool) -> Result<()> {
+        let g = self
+            .cache_layout
+            .geom
+            .as_ref()
+            .ok_or_else(|| Error::msg("no cache geometry"))?;
         let n = self.cache_layout.gdn_exec.len();
-        let base = self.cache_layout.state(self.cache_layout.gdn_exec[0], seq)? as u64;
+        let base = self
+            .cache_layout
+            .state(self.cache_layout.gdn_exec[0], seq)? as u64;
         let stride = self.gdn_stride / 4; // the kernel strides in f32
         if std::env::var_os("SN_SPEC_DEBUG").is_some() {
             let g0 = self.cache_layout.geom.as_ref().unwrap();
             eprintln!("DBG restore_gdn seq {seq} slot {slot}: n_regions {} state_bytes {} conv_bytes {} live_stride {} (align {})", self.cache_layout.gdn_exec.len(), g0.state_bytes(), g0.conv_bytes(), self.gdn_stride, self.gdn_stride % 16);
-            eprintln!("DBG   src_state {} src_conv {} dst_state {} dst_conv {}", self.cache_layout.state(self.cache_layout.gdn_exec[0], seq).unwrap(), self.cache_layout.conv(self.cache_layout.gdn_exec[0], seq).unwrap(), self.cache_layout.snapshot_state(seq, slot).unwrap(), self.cache_layout.snapshot_conv(seq, slot).unwrap());
+            eprintln!(
+                "DBG   src_state {} src_conv {} dst_state {} dst_conv {}",
+                self.cache_layout
+                    .state(self.cache_layout.gdn_exec[0], seq)
+                    .unwrap(),
+                self.cache_layout
+                    .conv(self.cache_layout.gdn_exec[0], seq)
+                    .unwrap(),
+                self.cache_layout.snapshot_state(seq, slot).unwrap(),
+                self.cache_layout.snapshot_conv(seq, slot).unwrap()
+            );
         }
         let mut b = ProgramBuilder::new(&self.sub.dev);
         let k = self
@@ -1558,7 +1978,13 @@ impl Engine {
             .ok_or_else(|| Error::msg("sn_gdn_copy_f32 is not registered"))?;
         // One region kind per launch. The snapshot side is contiguous (`words`), the live side is
         // interleaved state/conv (`gdn_stride`); see `sn_gdn_copy_f32` for why both are needed.
-        let copy = |b: &mut ProgramBuilder, what: &str, src: u64, dst: u64, words: usize, contig_src: bool| -> Result<()> {
+        let copy = |b: &mut ProgramBuilder,
+                    what: &str,
+                    src: u64,
+                    dst: u64,
+                    words: usize,
+                    contig_src: bool|
+         -> Result<()> {
             b.kernel(
                 &format!("gdn restore {what} s{seq}.slot{slot}"),
                 k,
@@ -1575,9 +2001,33 @@ impl Engine {
             )?;
             Ok(())
         };
-        copy(&mut b, "state", self.cache_layout.snapshot_state(seq, slot)? as u64, base, g.state_bytes() / 4, true)?;
+        let (src_s, dst_s) = if to_snapshot {
+            (base, self.cache_layout.snapshot_state(seq, slot)? as u64)
+        } else {
+            (self.cache_layout.snapshot_state(seq, slot)? as u64, base)
+        };
+        copy(
+            &mut b,
+            "state",
+            src_s,
+            dst_s,
+            g.state_bytes() / 4,
+            !to_snapshot,
+        )?;
         let cbase = self.cache_layout.conv(self.cache_layout.gdn_exec[0], seq)? as u64;
-        copy(&mut b, "conv", self.cache_layout.snapshot_conv(seq, slot)? as u64, cbase, g.conv_bytes() / 4, true)?;
+        let (src_c, dst_c) = if to_snapshot {
+            (cbase, self.cache_layout.snapshot_conv(seq, slot)? as u64)
+        } else {
+            (self.cache_layout.snapshot_conv(seq, slot)? as u64, cbase)
+        };
+        copy(
+            &mut b,
+            "conv",
+            src_c,
+            dst_c,
+            g.conv_bytes() / 4,
+            !to_snapshot,
+        )?;
         let p = b.finish();
         p.launch(&self.sub.dev, self.sub.stream)?;
         self.sub.sync()
@@ -1603,12 +2053,17 @@ impl Engine {
         mut on_token: impl FnMut(usize, u32, &[f32]),
     ) -> Result<(Vec<u32>, SpecStats)> {
         if self.n_draft == 0 {
-            return Err(Error::msg("generate_spec needs an engine opened with n_draft > 0"));
+            return Err(Error::msg(
+                "generate_spec needs an engine opened with n_draft > 0",
+            ));
         }
         let k = self.n_draft;
         let t = k + 1;
         self.spec_programs(seq)?;
-        let mut st = SpecStats { hist: vec![0; k + 1], ..Default::default() };
+        let mut st = SpecStats {
+            hist: vec![0; k + 1],
+            ..Default::default()
+        };
 
         // ---- prefill, exactly the Phase 8 path ----------------------------------------
         self.prefill(seq, prompt, chunk)?;
@@ -1644,7 +2099,13 @@ impl Engine {
                     continue;
                 }
                 self.stage_draft(seq, tok, pos)?;
-                if std::env::var_os("SN_SPEC_DEBUG").is_some() { eprintln!("DBG cycle {n} draft j={j} pos {pos} l0 {l0} mtp_len {}", self.sessions.mtp_len(seq), n=st.cycles); }
+                if std::env::var_os("SN_SPEC_DEBUG").is_some() {
+                    eprintln!(
+                        "DBG cycle {n} draft j={j} pos {pos} l0 {l0} mtp_len {}",
+                        self.sessions.mtp_len(seq),
+                        n = st.cycles
+                    );
+                }
                 self.replay_spec(true, 0)?;
                 if std::env::var_os("SN_SPEC_TOPK").is_some() {
                     self.draft_topk(tok, pos)?;
@@ -1661,20 +2122,34 @@ impl Engine {
             }
             let nd = drafts.len();
             if nd == 0 {
-                return Err(Error::msg(format!("generate_spec: position {p0} is past the context this engine was built for")));
+                return Err(Error::msg(format!(
+                    "generate_spec: position {p0} is past the context this engine was built for"
+                )));
             }
             st.drafted += nd;
             // ---- verify: the newest accepted token plus the drafts, one trunk pass --------------
-            let ids: Vec<u32> = std::iter::once(*out.last().unwrap()).chain(drafts.iter().copied()).collect();
+            let ids: Vec<u32> = std::iter::once(*out.last().unwrap())
+                .chain(drafts.iter().copied())
+                .collect();
             let positions: Vec<u32> = (0..ids.len()).map(|i| p0 + i as u32).collect();
             self.stage_chunk(seq, &ids, &positions)?;
             // The verify program published a GDN snapshot after token boundaries 0..nd-1. Record what
             // each means, so `Sessions::restore` is validating real facts and not a hope.
             for j in 0..nd {
-                self.sessions.note_snapshot(seq, j, l0 + j + 1, (p0 + j as u32) as i64)?;
+                self.sessions
+                    .note_snapshot(seq, j, l0 + j + 1, (p0 + j as u32) as i64)?;
             }
-            let vi = self.verify.iter().position(|p| p.seq == seq && p.t == t).unwrap();
-            if std::env::var_os("SN_SPEC_DEBUG").is_some() { eprintln!("DBG cycle {} verify t={t} ids {:?} pos {:?} l0 {l0}", st.cycles, ids, positions); }
+            let vi = self
+                .verify
+                .iter()
+                .position(|p| p.seq == seq && p.t == t)
+                .unwrap();
+            if std::env::var_os("SN_SPEC_DEBUG").is_some() {
+                eprintln!(
+                    "DBG cycle {} verify t={t} ids {:?} pos {:?} l0 {l0}",
+                    st.cycles, ids, positions
+                );
+            }
             self.replay_spec(false, vi)?;
 
             // ---- accept ------------------------------------------------------------------
@@ -1701,11 +2176,15 @@ impl Engine {
             // KV length first (host), then the GDN state at the boundary that matches it (device).
             // Doing it in the other order leaves a state whose length no session claims, which is
             // exactly the "silently plausible" class of bug Phase 8 named.
-            if std::env::var_os("SN_SPEC_DEBUG").is_some() { eprintln!("DBG cycle {} accepted {a}/{nd} -> rollback {a}", st.cycles); }
+            if std::env::var_os("SN_SPEC_DEBUG").is_some() {
+                eprintln!("DBG cycle {} accepted {a}/{nd} -> rollback {a}", st.cycles);
+            }
             if a < nd {
                 st.rolled_back += 1;
                 self.sessions.restore(seq, a)?;
-                if std::env::var_os("SN_SPEC_NORESTORE").is_none() { self.restore_gdn(seq, a)?; }
+                if std::env::var_os("SN_SPEC_NORESTORE").is_none() {
+                    self.restore_gdn(seq, a)?;
+                }
             }
             // The draft rows for the rejected drafts describe tokens that are not in the sequence.
             self.sessions.truncate_mtp(seq, nd - a)?;
@@ -1721,13 +2200,21 @@ impl Engine {
             // 1 MB read-back per emitted token is exactly the host traffic Phase 4 removed.
             for j in 0..a {
                 let tk = drafts[j];
-                let lg = if row_logits { self.read_f32(self.vlogits_row(j), vocab)? } else { Vec::new() };
+                let lg = if row_logits {
+                    self.read_f32(self.vlogits_row(j), vocab)?
+                } else {
+                    Vec::new()
+                };
                 out.push(tk);
                 on_token((p0 + 1 + j as u32) as usize, tk, &lg);
                 emitted += 1;
             }
             let next = self.sampled_row(a)?;
-            let lg = if row_logits { self.read_f32(self.vlogits_row(a), vocab)? } else { Vec::new() };
+            let lg = if row_logits {
+                self.read_f32(self.vlogits_row(a), vocab)?
+            } else {
+                Vec::new()
+            };
             out.push(next);
             on_token((p0 + 1 + a as u32) as usize, next, &lg);
             emitted += 1;
@@ -1765,4 +2252,566 @@ fn typical_accept(logits: &[f32], d: usize, tau: f32) -> bool {
     let var = (s2 / n as f64 - mean * mean).max(0.0);
     let std = var.sqrt();
     ((logits[d] - mx) as f64 - mean).abs() <= (tau as f64) * std
+}
+
+// ==============================================================================================
+// Phase 10.5 · sessions: prefix reuse at a snapshot boundary, and `/state` save/restore.
+//
+// A served multi-turn chat re-sends the whole conversation every turn. Re-running prefill for the
+// part that has not changed is the difference between a turn costing the previous conversation's
+// length and costing the new message's — and for a hybrid model the two halves of "the prefix" are
+// not interchangeable: the KV rows are only half the state, because the 42 GDN recurrences carry
+// everything they have read so far in one live matrix each (§4.3). So reuse has exactly one legal
+// shape here:
+//
+//   * the cache is rewound to a **snapshot boundary** — a length at which a GDN state copy exists
+//     that pairs with the KV rows below it — and prefill runs for the tokens after it, never for a
+//     prefix that was never snapshotted;
+//   * `cache::Sessions::adopt`/`check_pair` stay the assertion that a half prefix is refused.
+//
+// One slot per sequence is reserved for this (the last one; Phase 9's draft boundaries own the
+// others, which is why an engine that speculates needs `n_snap >= n_draft + 1`). The copy is the
+// same two launches as the rollback, in the other direction: 92 MB of f32 per direction against a
+// prefill that reads the 8.8 GB of weights for the same tokens.
+//
+// `/state` is the same two regions plus the lengths that make them meaningful, in one file with a
+// header naming the model, the context and the layout version — because a state loaded against a
+// different model or a different KV type is a wrong answer, not a slow one, and the only cure for a
+// silent one is a check that fails loudly.
+// ==============================================================================================
+
+/// The file header's magic and version. `load_state` refuses anything else.
+pub const STATE_MAGIC: &[u8; 4] = b"SNSV";
+pub const STATE_VERSION: u32 = 1;
+
+/// What a saved state has to agree with before it can be loaded. `model` is a hash of the checkpoint
+/// identity (path, size, tensor count, architecture, vocab, trained context) — enough that loading a
+/// state saved from a different file, or from the same file after a re-quant, fails loudly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateId {
+    pub model: u64,
+    pub n_ctx: u64,
+    pub kv: String,
+}
+
+/// FNV-1a over the fields that change the meaning of a cache row.
+pub fn state_id(
+    path: &str,
+    file_len: u64,
+    n_tensors: usize,
+    arch: &str,
+    n_vocab: u64,
+    n_ctx_train: u64,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for s in [path, arch] {
+        for b in s.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x1000_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    for v in [file_len, n_tensors as u64, n_vocab, n_ctx_train] {
+        for b in v.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x1000_0000_01b3);
+        }
+    }
+    h
+}
+
+/// What one `/state` file held, as `load_state` reports it.
+#[derive(Clone, Debug)]
+pub struct StateInfo {
+    pub len: usize,
+    pub last_pos: i64,
+    pub mtp_len: usize,
+    pub bytes: usize,
+    /// The ids the cache was built from. Part of the file on purpose: a loaded cache that the session
+    /// cannot describe is a cache it will never reuse, and re-prefilling 32 k tokens to discover that
+    /// is the exact cost `/state` exists to avoid.
+    pub ids: Vec<u32>,
+}
+
+impl Engine {
+    /// The snapshot slot the session mechanism owns: the last one. Phase 9 owns `0..n_draft`.
+    pub fn session_slot(&self) -> Option<usize> {
+        let n = self.cache_layout.geom.as_ref()?.n_snap;
+        if n == 0 || n <= self.n_draft {
+            return None;
+        }
+        Some(n - 1)
+    }
+
+    /// The second session slot, one boundary shallower than [`Engine::session_slot`], when the
+    /// engine has room for two. Sessions use it for the *prompt* boundary (see
+    /// [`Engine::take_session_snapshot`]) so a turn whose completion does not re-tokenize the way the
+    /// template re-renders it still gets its whole prior prompt cached.
+    pub fn session_slot_shallow(&self) -> Option<usize> {
+        let n = self.cache_layout.geom.as_ref()?.n_snap;
+        if n.saturating_sub(self.n_draft) < 2 {
+            return None;
+        }
+        Some(n - 2)
+    }
+
+    /// Publish the host lengths into the pinned meta rows. Needed after anything that changes a
+    /// length without staging a step (`rewind`, `load_state`).
+    fn publish_meta(&mut self) -> Result<()> {
+        let meta = self.sessions.meta_bytes();
+        let p = self
+            .sub
+            .io_mut()
+            .ok_or_else(|| Error::msg("no pinned slot"))?;
+        p.as_mut_bytes()[decode::PIN_META..decode::PIN_META + meta.len()].copy_from_slice(&meta);
+        Ok(())
+    }
+
+    /// Publish the current GDN state of one sequence into its session snapshot slot and record the
+    /// boundary it pairs with. Call this when a request finishes: the next turn's prefix then costs
+    /// a copy and a partial prefill instead of a full prefill.
+    pub fn take_session_snapshot(&mut self, seq: usize) -> Result<usize> {
+        let slot = match self.session_slot() {
+            Some(s) => s,
+            None => {
+                return Err(Error::msg(
+                    "session snapshots need n_snap > n_draft (an engine opened with --draft K needs --snap K+1)",
+                ))
+            }
+        };
+        let len = self.sessions.len(seq);
+        if len == 0 {
+            return Ok(0);
+        }
+        self.gdn_copy(seq, slot, true)?;
+        let last = self.sessions.last_pos(seq);
+        self.sessions.note_snapshot(seq, slot, len, last)?;
+        Ok(len)
+    }
+
+    /// The boundary the sequence's session snapshot sits at, 0 when there is none.
+    pub fn session_snapshot_len(&self, seq: usize) -> usize {
+        match self.session_slot() {
+            Some(slot) => self
+                .sessions
+                .snapshot_at(seq, slot)
+                .map(|s| s.len)
+                .unwrap_or(0),
+            None => 0,
+        }
+    }
+
+    /// [`Engine::take_session_snapshot`] at an explicit session slot — the deep one holds the end of
+    /// the last turn, the shallow one the end of the last *prompt*.
+    pub fn take_session_snapshot_at(&mut self, seq: usize, slot: usize) -> Result<usize> {
+        if !self.is_session_slot(slot) {
+            return Err(Error::msg(format!(
+                "snapshot slot {slot} is not a session slot (sessions own {} of the {} slots; an engine opened with --draft K needs --snap K+2 to keep a prompt boundary as well as a turn boundary)",
+                self.n_snap_slots(),
+                self.n_snap_total()
+            )));
+        }
+        let len = self.sessions.len(seq);
+        if len == 0 {
+            return Ok(0);
+        }
+        self.gdn_copy(seq, slot, true)?;
+        let last = self.sessions.last_pos(seq);
+        self.sessions.note_snapshot(seq, slot, len, last)?;
+        Ok(len)
+    }
+
+    /// A slot `take_session_snapshot_at` will accept.
+    fn is_session_slot(&self, slot: usize) -> bool {
+        Some(slot) == self.session_slot() || Some(slot) == self.session_slot_shallow()
+    }
+
+    fn n_snap_slots(&self) -> usize {
+        self.session_slot().map(|s| s + 1 - self.n_draft).unwrap_or(0)
+    }
+
+    fn n_snap_total(&self) -> usize {
+        self.cache_layout
+            .geom
+            .as_ref()
+            .map(|g| g.n_snap)
+            .unwrap_or(0)
+    }
+
+    /// The boundary recorded at one session slot, 0 when there is none.
+    pub fn session_snapshot_len_at(&self, seq: usize, slot: usize) -> usize {
+        self.sessions
+            .snapshot_at(seq, slot)
+            .map(|s| s.len)
+            .unwrap_or(0)
+    }
+
+    /// Reuse the cached prefix of `prompt` and prefill only what is new.
+    ///
+    /// `transcript` is every id this session has already put through the model (prompt plus what it
+    /// generated), i.e. the ids the cache is known to hold. The reuse boundary is
+    /// `min(session_snapshot_len, common_prefix(prompt, transcript))`, so a request that diverges
+    /// before the snapshot re-prefills everything rather than re-entering the cache at a token that
+    /// has no GDN state — the honest slow path, never a wrong answer. A prompt that is *shorter* than
+    /// or equal to the snapshot cannot resume from it either (nothing is left to prefill, so nothing
+    /// would produce the next token's logits) and also takes the full path.
+    ///
+    /// Returns how many prompt tokens the prefill skipped, which is what `usage.prompt_tokens_details.cached_tokens`
+    /// and `timings.cache_n` report.
+    pub fn reuse_prefix(
+        &mut self,
+        seq: usize,
+        prompt: &[u32],
+        transcript: &[u32],
+        chunk: usize,
+    ) -> Result<usize> {
+        if prompt.is_empty() {
+            return Err(Error::msg("reuse_prefix: an empty prompt"));
+        }
+        let common = prompt
+            .iter()
+            .zip(transcript.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        // Deepest boundary first, then the shallower one. The deep snapshot is the end of the last
+        // turn, which the next prompt only matches when the template re-renders the assistant turn to
+        // exactly the ids the model produced — re-tokenizing generated text does not reliably do that
+        // (leading spaces especially). The shallow snapshot is the end of the last *prompt*, which the
+        // next turn matches by construction, so a turn that fails the deep check still keeps its whole
+        // prior context cached and prefills only the new turn.
+        if std::env::var_os("SN_REUSE_DEBUG").is_some() {
+            eprintln!(
+                "reuse: seq {seq} prompt={} transcript={common} snapshot_lens={:?}",
+                prompt.len(),
+                (0..self.n_snap_total())
+                    .map(|s| (s, self.session_snapshot_len_at(seq, s)))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let mut slot = 0usize;
+        let mut snap = 0usize;
+        let mut order = vec![self.session_slot(), self.session_slot_shallow()];
+        order.sort_unstable();
+        order.dedup();
+        for s in order.into_iter().rev().flatten() {
+            let l = self.session_snapshot_len_at(seq, s);
+            if l > 0 && l <= common && l < prompt.len() {
+                slot = s;
+                snap = l;
+                break;
+            }
+        }
+        let usable = snap;
+        if usable == 0 {
+            self.reset(seq)?;
+            self.prefill(seq, prompt, chunk)?;
+            return Ok(0);
+        }
+        if usable != snap {
+            // The snapshot is behind the divergence point, so the KV rows it pairs with are the ones
+            // the new prompt agrees with; if it were *ahead* we would be reading rows the new prompt
+            // disagrees with, which is what the check above prevents.
+            return Err(Error::msg(format!(
+                "reuse_prefix: boundary {usable} is not the snapshot boundary {snap}"
+            )));
+        }
+        self.gdn_copy(seq, slot, false)?;
+        self.sessions.restore(seq, slot)?;
+        self.publish_meta()?;
+        self.prefill(seq, &prompt[usable..], chunk)?;
+        Ok(usable)
+    }
+
+    /// Reuse and prefill for a prompt that carries a stable conversation prefix shorter than itself
+    /// (`conversation_len`, from `sn_core::chat::render_conversation`): prefill to the boundary, take
+    /// the session snapshot there, then prefill the generation opener.
+    ///
+    /// Stopping *at* the boundary is the whole point. GDN cannot be rewound to a length it never
+    /// reached, so a boundary the next turn is guaranteed to agree with has to be a place this turn
+    /// actually paused — and the end of a turn's prompt is not that place, because the next turn
+    /// re-opens it (its last tokens are the opener for *this* answer, which a longer conversation
+    /// carries in the middle instead).
+    pub fn reuse_prefix_conversation(
+        &mut self,
+        seq: usize,
+        prompt: &[u32],
+        transcript: &[u32],
+        chunk: usize,
+        boundary: usize,
+    ) -> Result<usize> {
+        if boundary == 0 || boundary >= prompt.len() {
+            return self.reuse_prefix(seq, prompt, transcript, chunk);
+        }
+        let t = transcript.len().min(boundary);
+        let cached = self.reuse_prefix(seq, &prompt[..boundary], &transcript[..t], chunk)?;
+        if let Some(slot) = self.session_slot_shallow() {
+            self.take_session_snapshot_at(seq, slot)?;
+        }
+        self.prefill(seq, &prompt[boundary..], chunk)?;
+        Ok(cached)
+    }
+
+    /// The regions one sequence's state consists of, as `(kind, offset, bytes)` in file order.
+    fn state_regions(&self, seq: usize) -> Result<Vec<(&'static str, usize, usize)>> {
+        let g = self
+            .cache_layout
+            .geom
+            .as_ref()
+            .ok_or_else(|| Error::msg("no cache geometry"))?;
+        let len = self.sessions.len(seq);
+        let mlen = self.sessions.mtp_len(seq);
+        let row = g.kind.token_bytes(g.kv_values);
+        let mut out = Vec::new();
+        for &ex in &self.cache_layout.kv_exec {
+            let is_mtp = self.cache_layout.mtp_exec.contains(&ex);
+            let rows = if is_mtp { mlen } else { len };
+            out.push(("kv", self.cache_layout.kv(ex, seq)?, rows * row));
+        }
+        for &ex in &self.cache_layout.gdn_exec {
+            out.push(("state", self.cache_layout.state(ex, seq)?, g.state_bytes()));
+            out.push(("conv", self.cache_layout.conv(ex, seq)?, g.conv_bytes()));
+        }
+        Ok(out)
+    }
+
+    /// Write one session's cache to a file: header, then every KV row the session has filled, then
+    /// the GDN state and conv windows of every execution. Regions are streamed one at a time, so the
+    /// host never holds a second copy of the whole cache.
+    pub fn save_state(&self, seq: usize, path: &str, id: &StateId, ids: &[u32]) -> Result<usize> {
+        use std::io::{BufWriter, Write as _};
+        let g = self
+            .cache_layout
+            .geom
+            .as_ref()
+            .ok_or_else(|| Error::msg("no cache geometry"))?;
+        if seq >= g.n_seq {
+            return Err(Error::msg(format!(
+                "save_state: sequence {seq} of {}",
+                g.n_seq
+            )));
+        }
+        let regions = self.state_regions(seq)?;
+        let payload: usize = regions.iter().map(|(_, _, n)| *n).sum();
+        let mut f = BufWriter::new(
+            std::fs::File::create(path).map_err(|e| Error::msg(format!("{path}: {e}")))?,
+        );
+        let mut head: Vec<u8> = Vec::new();
+        head.extend_from_slice(STATE_MAGIC);
+        let put = |h: &mut Vec<u8>, v: u64| h.extend_from_slice(&v.to_le_bytes());
+        put(&mut head, STATE_VERSION as u64);
+        put(&mut head, id.model);
+        put(&mut head, id.n_ctx);
+        put(&mut head, g.n_ctx as u64);
+        put(&mut head, seq as u64);
+        put(&mut head, self.sessions.len(seq) as u64);
+        head.extend_from_slice(&self.sessions.last_pos(seq).to_le_bytes());
+        put(&mut head, self.sessions.mtp_len(seq) as u64);
+        head.extend_from_slice(&self.sessions.mtp_last_pos(seq).to_le_bytes());
+        put(&mut head, self.cache_layout.kv_exec.len() as u64);
+        put(&mut head, self.cache_layout.gdn_exec.len() as u64);
+        put(&mut head, g.kind.token_bytes(g.kv_values) as u64);
+        put(&mut head, g.state_bytes() as u64);
+        put(&mut head, g.conv_bytes() as u64);
+        put(&mut head, payload as u64);
+        put(&mut head, g.n_seq as u64);
+        put(&mut head, ids.len() as u64);
+        let mut kv = [b'?'; 8];
+        let name = g.kind.name().as_bytes();
+        kv[..name.len().min(8)].copy_from_slice(&name[..name.len().min(8)]);
+        head.extend_from_slice(&kv);
+        let header_len = head.len() as u64;
+        put(&mut head, header_len);
+        f.write_all(&head)
+            .map_err(|e| Error::msg(format!("{path}: {e}")))?;
+        let cache = self.sub.caches()?;
+        let api = self.dev_api();
+        let mut written = 0usize;
+        for (_, off, n) in &regions {
+            if *n == 0 {
+                continue;
+            }
+            // 8 MiB at a time: a 32 k session's KV half is gigabytes, and holding it twice is not a
+            // way to save it.
+            const STEP: usize = 8 << 20;
+            let mut at = 0usize;
+            while at < *n {
+                let take = STEP.min(*n - at);
+                let bytes = cache.read(&api, off + at, take)?;
+                f.write_all(&bytes)
+                    .map_err(|e| Error::msg(format!("{path}: {e}")))?;
+                at += take;
+            }
+            written += *n;
+        }
+        let mut idbuf: Vec<u8> = Vec::with_capacity(ids.len() * 4);
+        for i in ids {
+            idbuf.extend_from_slice(&i.to_le_bytes());
+        }
+        f.write_all(&idbuf).map_err(|e| Error::msg(format!("{path}: {e}")))?;
+        written += idbuf.len();
+        f.flush().map_err(|e| Error::msg(format!("{path}: {e}")))?;
+        Ok(header_len as usize + written)
+    }
+
+    /// Load a session's cache from a file written by [`Self::save_state`]. A header that does not
+    /// match this engine's model, context or KV type is an error naming what differed — the
+    /// alternative is a plausible completion built from another model's KV, which no caller would
+    /// ever trace back here.
+    pub fn load_state(&mut self, seq: usize, path: &str, id: &StateId) -> Result<StateInfo> {
+        use std::io::{BufReader, Read as _};
+        let g = self
+            .cache_layout
+            .geom
+            .as_ref()
+            .ok_or_else(|| Error::msg("no cache geometry"))?
+            .clone();
+        let mut f = BufReader::new(
+            std::fs::File::open(path).map_err(|e| Error::msg(format!("{path}: {e}")))?,
+        );
+        let mut head = vec![0u8; 4 + 16 * 8 + 8 + 8];
+        f.read_exact(&mut head)
+            .map_err(|e| Error::msg(format!("{path}: {e}")))?;
+        let word =
+            |i: usize| u64::from_le_bytes(head[4 + 8 * i..4 + 8 * i + 8].try_into().unwrap());
+        let bad = |why: &str| Err(Error::msg(format!("{path}: refusing to load — {why}")));
+        if &head[..4] != STATE_MAGIC {
+            return bad("not a SuperNova state file (bad magic)");
+        }
+        if word(0) != STATE_VERSION as u64 {
+            return bad(&format!(
+                "state file version {} is not this engine's {STATE_VERSION}",
+                word(0)
+            ));
+        }
+        if word(1) != id.model {
+            return bad(&format!(
+                "the state was saved from a different checkpoint (model hash {:016x}, this one {:#016x})",
+                word(1), id.model
+            ));
+        }
+        let (want_ctx, file_ctx, file_seq) = (id.n_ctx, word(2), word(3) as usize);
+        if want_ctx != file_ctx {
+            return bad(&format!(
+                "the state was saved with n_ctx {file_ctx}, this engine runs {want_ctx}"
+            ));
+        }
+        if file_seq != seq {
+            return bad(&format!(
+                "the state is sequence {file_seq}, asked to load into sequence {seq}"
+            ));
+        }
+        let (len, mtp_len) = (word(4) as usize, word(6) as usize);
+        let last_pos = i64::from_le_bytes(head[4 + 5 * 8..4 + 6 * 8].try_into().unwrap());
+        let mtp_last = i64::from_le_bytes(head[4 + 7 * 8..4 + 8 * 8].try_into().unwrap());
+        if word(7) as usize != self.cache_layout.kv_exec.len()
+            || word(8) as usize != self.cache_layout.gdn_exec.len()
+        {
+            return bad(&format!(
+                "the state has {}/{} cache executions, this plan has {}/{}",
+                word(7),
+                word(8),
+                self.cache_layout.kv_exec.len(),
+                self.cache_layout.gdn_exec.len()
+            ));
+        }
+        if word(9) as usize != g.kind.token_bytes(g.kv_values) {
+            return bad(&format!(
+                "the state's KV row is {} bytes, this engine's is {} ({})",
+                word(9),
+                g.kind.token_bytes(g.kv_values),
+                g.kind.name()
+            ));
+        }
+        if word(10) as usize != g.state_bytes() || word(11) as usize != g.conv_bytes() {
+            return bad("the state's GDN regions are not this model's");
+        }
+        let payload = word(12) as usize + word(15) as usize * 4;
+        if word(14) as usize != g.n_seq {
+            return bad(&format!(
+                "the state was taken on a {}-sequence engine, this one has {}",
+                word(14),
+                g.n_seq
+            ));
+        }
+        let mut kind = [0u8; 8];
+        kind.copy_from_slice(&head[4 + 15 * 8..4 + 15 * 8 + 8]);
+        let saved_kind = String::from_utf8_lossy(&kind)
+            .trim_end_matches('\0')
+            .to_string();
+        if saved_kind != g.kind.name() {
+            return bad(&format!(
+                "the state's KV type is {saved_kind}, this engine runs {}",
+                g.kind.name()
+            ));
+        }
+        if len > g.n_ctx || mtp_len > g.n_ctx {
+            return bad(&format!(
+                "the state holds {len}+{mtp_len} rows in a {} token region",
+                g.n_ctx
+            ));
+        }
+        let _ = word(13); // header length: fixed by the layout above, kept so a future v2 can vary it
+        let regions = self.state_regions(seq)?;
+        let n_ids = word(15) as usize;
+        if n_ids > g.n_ctx {
+            return bad(&format!("the file claims {n_ids} ids for a {} token window", g.n_ctx));
+        }
+        let mut id_bytes = vec![0u8; n_ids * 4];
+        let expect: usize = regions.iter().map(|(_, _, n)| *n).sum::<usize>() + id_bytes.len();
+        if expect != payload {
+            return bad(&format!(
+                "the state's payload is {payload} bytes, its lengths imply {expect}"
+            ));
+        }
+        // Load region by region. The cache slab is written before any length changes, so a short read
+        // leaves the session at its old state rather than half-loaded.
+        {
+            let cache = self.sub.caches()?;
+            let api = self.dev_api();
+            for (_, off, n) in &regions {
+                if *n == 0 {
+                    continue;
+                }
+                const STEP: usize = 8 << 20;
+                let mut at = 0usize;
+                let mut buf = vec![0u8; STEP.min(*n)];
+                while at < *n {
+                    let take = STEP.min(*n - at);
+                    if buf.len() < take {
+                        buf.resize(take, 0);
+                    }
+                    f.read_exact(&mut buf[..take])
+                        .map_err(|e| Error::msg(format!("{path}: short read at {at}: {e}")))?;
+                    cache.write(&api, off + at, &buf[..take])?;
+                    at += take;
+                }
+            }
+            if !id_bytes.is_empty() {
+                f.read_exact(&mut id_bytes)
+                    .map_err(|e| Error::msg(format!("{path}: short read in the ids: {e}")))?;
+            }
+        }
+        let ids = id_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect::<Vec<u32>>();
+        self.sessions.set_len(seq, len, last_pos)?;
+        self.sessions.set_mtp_len(seq, mtp_len, mtp_last)?;
+        // The loaded boundary is a snapshot boundary by construction (it is the length the file was
+        // written at), so the next turn can resume from it without another copy.
+        if let Some(slot) = self.session_slot() {
+            if len > 0 {
+                self.sessions.note_snapshot(seq, slot, len, last_pos)?;
+            }
+        }
+        self.publish_meta()?;
+        Ok(StateInfo {
+            ids,
+            len,
+            last_pos,
+            mtp_len,
+            bytes: payload,
+        })
+    }
 }

@@ -135,7 +135,8 @@ impl Default for RenderOpts {
 /// Why the template refused to render. Every one of these is an HTTP 400 in the server, with the
 /// message as the `error.message` — the same shape llama.cpp returns for the same request.
 /// The reference's own message for a message that has neither content nor tool_calls.
-pub const MSG_WITHOUT_CONTENT: &str = "Failed to parse messages: Expected 'content' or 'tool_calls' \
+pub const MSG_WITHOUT_CONTENT: &str =
+    "Failed to parse messages: Expected 'content' or 'tool_calls' \
  (ref: https://github.com/ggml-org/llama.cpp/issues/8367 & \
  https://github.com/ggml-org/llama.cpp/issues/12279)";
 
@@ -163,7 +164,9 @@ impl ChatError {
             ChatError::ContinueFinalWithoutAssistant => {
                 "continue_final_message requires a final assistant message".into()
             }
-            ChatError::MissingToolType(t) => format!("Failed to parse tools: Missing tool type: {t}"),
+            ChatError::MissingToolType(t) => {
+                format!("Failed to parse tools: Missing tool type: {t}")
+            }
             ChatError::UnsupportedToolType(t) => {
                 format!("Failed to parse tools: Unsupported tool type: {t}")
             }
@@ -266,7 +269,10 @@ pub fn opts_from_json(body: &Json) -> RenderOpts {
     let mut o = RenderOpts::default();
     let kwargs = body.get("chat_template_kwargs");
     for src in [Some(body), kwargs] {
-        if let Some(v) = src.and_then(|s| s.get("enable_thinking")).and_then(|v| v.as_bool()) {
+        if let Some(v) = src
+            .and_then(|s| s.get("enable_thinking"))
+            .and_then(|v| v.as_bool())
+        {
             o.enable_thinking = v;
         }
     }
@@ -292,7 +298,10 @@ pub fn check_request(msgs: &[Msg], opts: &RenderOpts) -> std::result::Result<(),
         return Err(ChatError::ContinueFinalWithGeneration);
     }
     if opts.continue_final
-        && msgs.last().map(|m| m.role == "assistant" && !m.calls.is_empty()) == Some(true)
+        && msgs
+            .last()
+            .map(|m| m.role == "assistant" && !m.calls.is_empty())
+            == Some(true)
     {
         return Err(ChatError::ContinueFinalWithToolCalls);
     }
@@ -340,14 +349,19 @@ fn tools_block(tools: &[Json], system_text: &str) -> String {
             (
                 "function".to_string(),
                 Json::Obj(vec![
-                    ("name".to_string(), f.get("name").cloned().unwrap_or(empty.clone())),
+                    (
+                        "name".to_string(),
+                        f.get("name").cloned().unwrap_or(empty.clone()),
+                    ),
                     (
                         "description".to_string(),
                         f.get("description").cloned().unwrap_or(empty),
                     ),
                     (
                         "parameters".to_string(),
-                        f.get("parameters").cloned().unwrap_or(Json::Obj(Vec::new())),
+                        f.get("parameters")
+                            .cloned()
+                            .unwrap_or(Json::Obj(Vec::new())),
                     ),
                 ]),
             ),
@@ -474,7 +488,11 @@ fn plain_assistant_frame(out: &mut String, m: &Msg) {
     frame(out, "assistant", &content);
 }
 
-pub fn render(msgs: &[Msg], tools: &[Json], opts: &RenderOpts) -> std::result::Result<String, ChatError> {
+pub fn render(
+    msgs: &[Msg],
+    tools: &[Json],
+    opts: &RenderOpts,
+) -> std::result::Result<String, ChatError> {
     if msgs.is_empty() {
         return Err(ChatError::NoMessages);
     }
@@ -599,6 +617,29 @@ pub fn render_request(body: &Json) -> Result<String> {
     render(&msgs, &tools, &opts).map_err(|e| Error::msg(format!("chat: {}", e.message())))
 }
 
+/// [`render_request`] with the generation opener suppressed: the conversation as it stands, without
+/// the token(s) that invite the model to answer. Returns `None` when suppressing changes nothing
+/// (`add_generation_prompt` was already off, or `continue_final_message` makes the prompt the
+/// conversation).
+///
+/// The point is a *cache boundary*. A conversation with the opener is what this turn is prompted with;
+/// the same conversation without it is what every longer conversation in this session begins with. So
+/// its token count is the only length in the middle of a turn that the next turn is guaranteed to
+/// share — and for a hybrid cache, a length that the next request can be relied on to agree with is
+/// exactly what a state snapshot has to be taken at.
+pub fn render_conversation(body: &Json) -> Result<Option<String>> {
+    let msgs = messages_from_json(body)?;
+    let tools = tools_from_json(body);
+    let mut opts = opts_from_json(body);
+    if !opts.add_generation_prompt || opts.continue_final {
+        return Ok(None);
+    }
+    opts.add_generation_prompt = false;
+    render(&msgs, &tools, &opts)
+        .map(Some)
+        .map_err(|e| Error::msg(format!("chat: {}", e.message())))
+}
+
 /// An optional `stop` list, checked against the detokenised output by the serve path.
 pub fn stop_sequences(body: &Json) -> Vec<String> {
     match body.get("stop") {
@@ -680,7 +721,12 @@ mod tests {
 
     #[test]
     fn roles_are_checked() {
-        let e = render(&[msg("user", "a"), msg("system", "b")], &[], &Default::default()).unwrap_err();
+        let e = render(
+            &[msg("user", "a"), msg("system", "b")],
+            &[],
+            &Default::default(),
+        )
+        .unwrap_err();
         assert!(matches!(e, ChatError::SystemNotFirst));
         let e = render(&[msg("function", "x")], &[], &Default::default()).unwrap_err();
         assert!(matches!(e, ChatError::UnexpectedRole(r) if r == "function"));
@@ -699,9 +745,8 @@ mod tests {
 
     #[test]
     fn argument_values_render_as_the_template_renders_them() {
-        let v =
-            Json::parse(r#"{"s":"multi\nline","n":5,"b":true,"o":{"k":"v"},"a":[1,2],"e":""}"#)
-                .unwrap();
+        let v = Json::parse(r#"{"s":"multi\nline","n":5,"b":true,"o":{"k":"v"},"a":[1,2],"e":""}"#)
+            .unwrap();
         let got: Vec<(String, String)> = v
             .as_obj()
             .unwrap()
@@ -767,4 +812,448 @@ mod tests {
             ea = end_answer(),
         );
         assert_eq!(p, expect);
-    }}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading a reply back (Phase 10.5)
+//
+// `render` turns messages into the prompt. This is the other half: the model's completion, in the
+// same framing, back into the fields the OpenAI response object has — `content`, `reasoning_content`
+// and `tool_calls`. It is written as the exact inverse of `render_call`/`thinking_frame` above, so
+// "what we render is what we parse" holds by construction rather than by agreement between two
+// files. The tags are built by `think()`/`call()`/... for the same reason they are built on the way
+// out: they are control tokens, and writing them out in source has already ended one session.
+//
+// The Python-literal reader (`py_to_json`) exists because `render_value` writes Python: `True`,
+// `None`, `{'k': 'v'}`, `[1, 2]`. A tool call whose `arguments` is not valid JSON is worse than a
+// missing call — every client parses that field — so the conversion is part of the contract, not a
+// nicety.
+// ---------------------------------------------------------------------------
+
+/// One assistant completion, split the way the response object wants it.
+#[derive(Clone, Debug, Default)]
+pub struct Reply {
+    /// What to show the user: everything outside the thinking block and the call blocks.
+    pub content: String,
+    /// `reasoning_content` — present (`Some`) only when the completion actually opened a think block.
+    pub reasoning: Option<String>,
+    /// The calls, in the order the model made them, with `arguments` as JSON text.
+    pub calls: Vec<ToolCall>,
+}
+
+impl Reply {
+    /// Whether the turn ended in calls, which is what `finish_reason: "tool_calls"` is decided on.
+    pub fn has_calls(&self) -> bool {
+        !self.calls.is_empty()
+    }
+}
+
+/// Every marker the completion can be interrupted by. The streaming splitter holds back a tail that
+/// is a prefix of one of these, so a half-seen tag never reaches the client as content.
+fn reply_markers() -> Vec<String> {
+    let mut v = vec![
+        think(),
+        end_think(),
+        call(),
+        end_call(),
+        tag("function"),
+        tag_end("function"),
+        tag("parameter"),
+        tag_end("parameter"),
+    ];
+    // The `<function=NAME>` and `<parameter=k>` forms: the fixed part is what a partial tag can be.
+    v.push("<function=".to_string());
+    v.push("<parameter=".to_string());
+    v.sort();
+    v
+}
+
+/// Split a completion into its thinking block, its calls, and its prose.
+///
+/// Rules, each matching what `render` writes:
+///
+/// * a think block is reasoning whether or not it is closed — a completion truncated mid-thought has
+///   reasoning and no content, which is the honest reading and never shows the client its reasoning as
+///   an answer;
+/// * a call block, open or closed, is a call: a name is enough to report one, and a client that gets
+///   `finish_reason: "tool_calls"` must find the call there;
+/// * everything else is content, with the block spans cut out of it.
+pub fn parse_reply(text: &str) -> Reply {
+    let mut r = Reply::default();
+    let open = think();
+    let close = end_think();
+    let mut rest = text.to_string();
+    if let Some(a) = rest.find(&open) {
+        let after = &rest[a + open.len()..];
+        match after.find(&close) {
+            Some(e) => {
+                r.reasoning = Some(after[..e].trim_matches('\n').to_string());
+                rest = format!("{}{}", &rest[..a], &after[e + close.len()..]);
+            }
+            None => {
+                r.reasoning = Some(after.trim_matches('\n').to_string());
+                rest = rest[..a].to_string();
+            }
+        }
+    }
+    // The calls, in order. Each block is `<call-tag>\n<function=NAME>\n(<parameter=k>\nv\n</parameter>\n)*\n</function>\n<end-call-tag>`,
+    // and the parser accepts it truncated anywhere after the name.
+    let (c, ec) = (call(), end_call());
+    let mut prose = String::new();
+    let mut at = 0usize;
+    while let Some(rel) = rest[at..].find(&c) {
+        let start = at + rel;
+        prose.push_str(&rest[at..start]);
+        let body_start = start + c.len();
+        let end = rest[body_start..]
+            .find(&ec)
+            .map(|e| body_start + e + ec.len());
+        let body_end = end.unwrap_or(rest.len());
+        r.calls.push(parse_call(&rest[body_start..body_end]));
+        at = body_end;
+    }
+    prose.push_str(&rest[at..]);
+    r.content = prose.trim_matches('\n').to_string();
+    r
+}
+
+/// One rendered call block, possibly truncated. The name comes from `<function=NAME>`; each
+/// `<parameter=k>` span becomes an argument, converted from the Python the renderer wrote.
+fn parse_call(block: &str) -> ToolCall {
+    let mut out = ToolCall::default();
+    let f_open = "<function=".to_string();
+    let Some(a) = block.find(&f_open) else {
+        return out;
+    };
+    let after = &block[a + f_open.len()..];
+    out.name = after
+        .split(['>', '\n'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    // The renderer writes the attribute form (`<parameter=key>`), so that is what is searched for.
+    let (p_open, p_close) = ("<parameter=".to_string(), tag_end("parameter"));
+    let mut at = 0usize;
+    let mut args: Vec<(String, Json)> = Vec::new();
+    while let Some(rel) = block[at..].find(&p_open) {
+        let start = at + rel;
+        let head = &block[start + p_open.len()..];
+        let Some(gt) = head.find('>') else { break };
+        let key = head[..gt].trim().to_string();
+        let body = &head[gt + 1..];
+        let Some(rel_end) = body.find(&p_close) else {
+            // A parameter the completion never closed: take what is there rather than dropping it.
+            if !body.trim().is_empty() {
+                args.push((key, py_to_json(body.trim())));
+            }
+            break;
+        };
+        args.push((key, py_to_json(body[..rel_end].trim())));
+        at = start + p_open.len() + gt + 1 + rel_end + p_close.len();
+    }
+    out.arguments = Json::Obj(args).dump();
+    out
+}
+
+/// The inverse of `render_value`: Python-style literal text to a JSON value. Anything unrecognised
+/// stays a string, because dropping an argument is worse than over-quoting it.
+pub fn py_to_json(s: &str) -> Json {
+    let t = s.trim();
+    if t.is_empty() {
+        return Json::Str(String::new());
+    }
+    match t {
+        "True" => return Json::Bool(true),
+        "False" => return Json::Bool(false),
+        "None" | "null" => return Json::Null,
+        _ => {}
+    }
+    let b = t.as_bytes();
+    match (b[0], b[b.len() - 1]) {
+        (b'\'' | b'"', q) if q == b[0] && t.len() >= 2 => {
+            // A quoted string: unescape the few escapes Python and JSON agree on.
+            let inner = &t[1..t.len() - 1];
+            let mut out = String::new();
+            let mut it = inner.chars();
+            while let Some(ch) = it.next() {
+                if ch != '\\' {
+                    out.push(ch);
+                    continue;
+                }
+                match it.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some('\'') => out.push('\''),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            }
+            return Json::Str(out);
+        }
+        (b'{', b'}') | (b'[', b']') => {
+            // A dict or list. The JSON parser handles a Python-literal body *except* for the
+            // keywords and single quotes, so try JSON first, then a light normalisation.
+            if let Ok(j) = Json::parse(t) {
+                return j;
+            }
+            return py_container(t);
+        }
+        _ => {}
+    }
+    if t.parse::<i64>().is_ok() {
+        return Json::Num(t.parse::<i64>().unwrap() as f64);
+    }
+    if let Ok(f) = t.parse::<f64>() {
+        return Json::Num(f);
+    }
+    Json::Str(t.to_string())
+}
+
+/// A `{...}` / `[...]` body the JSON parser refused — i.e. it spells its literals in Python.
+/// Outside quotes: single-quoted strings are re-quoted for JSON, and `True` / `False` / `None`
+/// become their JSON spellings at a word boundary. Inside quotes nothing changes, so a string value
+/// that happens to contain the word `True` survives.
+fn py_container(t: &str) -> Json {
+    let cs: Vec<char> = t.chars().collect();
+    let wordish = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(t.len());
+    let mut quote: Option<char> = None;
+    let mut i = 0usize;
+    while i < cs.len() {
+        let ch = cs[i];
+        if let Some(q) = quote {
+            if ch == '\\' {
+                let n = cs.get(i + 1).copied().unwrap_or('\\');
+                if q == '\'' && n == '\'' {
+                    // Python's `\'` inside a single-quoted string is just a quote; JSON needs none of it.
+                    out.push('\'');
+                } else {
+                    out.push('\\');
+                    out.push(n);
+                }
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                quote = None;
+                out.push('"');
+            } else if ch == '"' {
+                out.push_str("\\\"");
+            } else {
+                out.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if i == 0 || !wordish(cs[i - 1]) {
+            let hit = [("True", "true", 4usize), ("False", "false", 5), ("None", "null", 4)]
+                .into_iter()
+                .find(|(w, _, n)| {
+                    i + *n <= cs.len()
+                        && cs[i..i + *n].iter().copied().eq(w.chars())
+                        && !cs.get(i + *n).is_some_and(|c| wordish(*c))
+                });
+            if let Some((_, j, n)) = hit {
+                out.push_str(j);
+                i += n;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    match Json::parse(&out) {
+        Ok(j) => j,
+        // Something we cannot read stays a string: an over-quoted argument beats a missing one.
+        Err(_) => Json::Str(t.to_string()),
+    }
+}
+
+/// The streaming half: the same split, applied to a completion as it grows.
+///
+/// It re-parses the text it has seen on every push and emits only what it has not emitted before —
+/// the same "diff against what has already been decoded" rule `drive()` uses for stop sequences, and
+/// for the same reason: an incremental tag matcher is where a half-seen tag leaks into the answer.
+/// The tail that could still turn into a marker is held back, so a client never sees `<thi`.
+#[derive(Clone, Debug, Default)]
+pub struct ReplyStream {
+    seen: String,
+    sent_content: usize,
+    sent_reasoning: usize,
+    markers: Vec<String>,
+}
+
+impl ReplyStream {
+    pub fn new() -> ReplyStream {
+        ReplyStream {
+            markers: reply_markers(),
+            ..Default::default()
+        }
+    }
+
+    /// The longest suffix of `s` that is a proper prefix of one of the markers.
+    fn held(&self, s: &str) -> usize {
+        let mut best = 0usize;
+        for m in &self.markers {
+            let max = m.len() - 1;
+            for k in (1..=max).rev() {
+                if s.len() >= k && s.is_char_boundary(s.len() - k) && s.ends_with(&m[..k]) {
+                    if k > best {
+                        best = k;
+                    }
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    /// Feed the whole completion decoded so far; get the new reasoning and content bytes.
+    pub fn push(&mut self, text: &str) -> (String, String) {
+        self.seen = text.to_string();
+        let cut = self.seen.len() - self.held(&self.seen);
+        let r = parse_reply(&self.seen[..cut]);
+        let reasoning = r.reasoning.unwrap_or_default();
+        let (d_re, d_ct) = (
+            reasoning[self.sent_reasoning..].to_string(),
+            r.content[self.sent_content..].to_string(),
+        );
+        self.sent_reasoning = reasoning.len();
+        self.sent_content = r.content.len();
+        (d_re, d_ct)
+    }
+
+    /// Flush the held-back tail: what `finish` returns is the difference between the final parse and
+    /// what has been sent, and it is always safe to send once the text is complete.
+    pub fn finish(&mut self, text: &str) -> (String, String) {
+        self.seen = text.to_string();
+        let r = parse_reply(text);
+        let reasoning = r.reasoning.unwrap_or_default();
+        let out = (
+            reasoning[self.sent_reasoning..].to_string(),
+            r.content[self.sent_content..].to_string(),
+        );
+        self.sent_reasoning = reasoning.len();
+        self.sent_content = r.content.len();
+        out
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    /// The rendering helpers, so a test can state the round trip rather than re-type a call block:
+    /// `render_call` writes what `parse_call` reads, and a test that hard-codes the text would only
+    /// prove it matched itself.
+    fn rendered(name: &str, args_json: &str) -> String {
+        render_call(&ToolCall { name: name.into(), arguments: args_json.into() })
+    }
+
+    #[test]
+    fn a_think_block_is_reasoning_and_never_content() {
+        let text = format!("{}\nbecause 2+2=4\n{}\n\nThe answer is 4.\n", think(), end_think());
+        let r = parse_reply(&text);
+        assert_eq!(r.reasoning.as_deref(), Some("because 2+2=4"));
+        assert_eq!(r.content, "The answer is 4.");
+    }
+
+    #[test]
+    fn a_completion_still_inside_the_think_block_has_reasoning_and_no_answer() {
+        // Truncated mid-thought: showing the half-thought as the answer is the wrong reading, and it
+        // is also what makes a streamed reply look like it changed its mind.
+        let text = format!("{}\nworking out the al", think());
+        let r = parse_reply(&text);
+        assert_eq!(r.reasoning.as_deref(), Some("working out the al"));
+        assert_eq!(r.content, "");
+    }
+
+    #[test]
+    fn a_call_survives_the_render_parse_round_trip() {
+        let args = r#"{"city":"Paris","days":3,"metric":true,"units":null}"#;
+        let text = format!("Let me check.\n{}\n", rendered("weather", args));
+        let r = parse_reply(&text);
+        assert_eq!(r.content, "Let me check.");
+        assert!(r.has_calls());
+        assert_eq!(r.calls.len(), 1);
+        assert_eq!(r.calls[0].name, "weather");
+        let back = Json::parse(&r.calls[0].arguments).unwrap();
+        assert_eq!(back.get("city").and_then(|v| v.as_str()), Some("Paris"));
+        assert_eq!(back.get("days").and_then(|v| v.as_i64()), Some(3));
+        assert_eq!(back.get("metric"), Some(&Json::Bool(true)));
+        assert!(back.get("units").map(|v| v.is_null()).unwrap_or(false));
+    }
+
+    #[test]
+    fn python_literals_become_json_of_the_right_shape() {
+        assert_eq!(py_to_json("True"), Json::Bool(true));
+        assert_eq!(py_to_json("None"), Json::Null);
+        assert_eq!(py_to_json("3.5"), Json::Num(3.5));
+        assert_eq!(py_to_json("'hello'"), Json::Str("hello".into()));
+        let j = py_to_json("{'city': 'Paris', 'n': 2, 'ok': True, 'tags': ['a', 'b'], 'none': None}");
+        let o = j.as_obj().expect("an object");
+        assert!(o.iter().any(|(k, v)| k == "city" && v.as_str() == Some("Paris")));
+        assert!(o.iter().any(|(k, v)| k == "n" && v.as_i64() == Some(2)));
+        assert!(o.iter().any(|(k, v)| k == "ok" && *v == Json::Bool(true)));
+        assert!(o.iter().any(|(k, v)| k == "none" && v.is_null()));
+        let arr = o.iter().find(|(k, _)| k == "tags").unwrap().1.as_arr().expect("an array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0].as_str(), Some("a"));
+    }
+
+    #[test]
+    fn a_string_value_that_spells_a_python_keyword_is_left_alone() {
+        // The keyword swap happens outside quotes only: this argument's text must come back intact.
+        assert_eq!(
+            py_to_json("{'note': 'True story'}"),
+            Json::Obj(vec![("note".to_string(), Json::Str("True story".into()))])
+        );
+    }
+
+    #[test]
+    fn a_truncated_call_is_still_reported_as_a_call() {
+        // `finish_reason: "tool_calls"` with no call object is the shape of a broken client, so a
+        // call the completion never finished closing is a call with what it has.
+        let block = format!(
+            "{}\n{}{}\n{}Berlin\n",
+            call(),
+            tag_attr("function", "weather"),
+            ">",
+            tag_attr("parameter", "city")
+        );
+        let r = parse_reply(&block);
+        assert_eq!(r.calls.len(), 1);
+        assert_eq!(r.calls[0].name, "weather");
+        assert!(r.calls[0].arguments.contains("Berlin"));
+    }
+
+    #[test]
+    fn the_stream_holds_back_a_half_seen_marker() {
+        let mut s = ReplyStream::new();
+        // `\n<thi` could still become the think tag, so it is not content yet: holding it back is
+        // what stops a client from rendering "<thi" as the start of an answer.
+        assert_eq!(s.push("Hello <thi"), (String::new(), "Hello ".to_string()));
+        // Once the tag is real the text belongs to the reasoning channel, and the content already
+        // sent is not sent twice.
+        assert_eq!(s.push("Hello <think>\nbecause"), ("because".to_string(), String::new()));
+        // And the answer arrives only after the block closes.
+        let full = "Hello <think>\nbecause</think>\n\nIt is 4.";
+        // The prose in between is content, newlines included — it is the model's answer, not padding.
+        assert_eq!(s.push(full), (String::new(), "\n\nIt is 4.".to_string()));
+        assert_eq!(s.finish(full), (String::new(), String::new()));
+    }
+}

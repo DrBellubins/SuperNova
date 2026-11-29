@@ -153,9 +153,20 @@ impl Grammar {
             }
         }
         for name in order {
-            let idx = g.names.len() as u32;
-            g.names.push(name.clone());
-            g.bodies.push(EPS); // placeholder, filled below
+            // A name already declared — one of the two built-ins, or a grammar that repeats one —
+            // keeps its existing index. Appending a duplicate instead (which this did) pointed every
+            // reference at the duplicate's `EPS` placeholder while pass two filled the *original*
+            // slot: `ws ::= sp*` silently became `Eps*`, and no byte of whitespace was ever legal
+            // again — the defect behind every ignored JSON grammar test.
+            let idx = match g.names.iter().position(|n| *n == name) {
+                Some(i) => i as u32,
+                None => {
+                    let idx = g.names.len() as u32;
+                    g.names.push(name.clone());
+                    g.bodies.push(EPS); // placeholder, filled below
+                    idx
+                }
+            };
             g.rules.insert(name, g.mk(Node::Ref(idx)));
         }
         p.skip_ws();
@@ -351,21 +362,22 @@ impl Grammar {
                 }
             }
             Node::Seq(a, c) => {
+                // Brzozowski: `d(a;b) = d(a);b` plus `d(b)` **when `a` can be empty**. Both terms
+                // matter, and the second one is the whole reason `ws (x|y)` keeps accepting a space
+                // after a completed sub-value: at that point the head has already been consumed and
+                // the byte in hand belongs to the tail. Asking the *tail* whether it can be empty,
+                // and adding `EPS` in place of `d(b)` — which this did — drops that term, so the mask
+                // refuses the space and every whitespace-bearing JSON string dies at the first one.
                 let ea = self.expand(a);
                 let da = self.der_inner(ea, b, depth + 1);
-                if da == NOTHING {
-                    // Only the tail could match, and only if the head could be skipped.
-                    if self.nullable_of(a) {
-                        self.der_inner(self.expand(c), b, depth + 1)
-                    } else {
-                        NOTHING
-                    }
-                } else if self.nullable_of(c) {
-                    // The tail can end here, so the remainder is a stopping point too.
-                    self.mk_alt(vec![self.mk_seq(da, c), EPS])
-                } else {
-                    self.mk_seq(da, c)
+                let mut parts = Vec::new();
+                if da != NOTHING {
+                    parts.push(self.mk_seq(da, c));
                 }
+                if self.nullable_of(a) {
+                    parts.push(self.der_inner(self.expand(c), b, depth + 1));
+                }
+                self.mk_alt(parts)
             }
             Node::Alt(members) => self.mk_alt(
                 members
@@ -555,20 +567,38 @@ impl Grammar {
                 _ => {}
             }
         }
-        let dead: Vec<&str> = self
-            .names
+        // An unreferenced rule is legal GBNF, and a generated grammar reaches into a fixed prelude it
+        // may not need: a schema of only strings never mentions `json-number`. The mistake this was
+        // meant to catch — a mistyped rule name — is already refused where it happens, by `p_primary`
+        // ("rule X is used before it is declared"), so failing here only made `schema_grammar` refuse
+        // its own prelude. The list is still there for a caller that wants it: [`Grammar::dead_rules`].
+        Ok(())
+    }
+
+    /// The rules `root` cannot reach. A diagnostic, deliberately not an error (see [`Self::check`]).
+    pub fn dead_rules(&self) -> Vec<String> {
+        let mut seen = vec![false; self.bodies.len()];
+        let mut stack = vec![self.root];
+        while let Some(id) = stack.pop() {
+            match self.node(id) {
+                Node::Ref(r) => {
+                    if (r as usize) < self.bodies.len() && !seen[r as usize] {
+                        seen[r as usize] = true;
+                        stack.push(self.bodies[r as usize]);
+                    }
+                }
+                Node::Seq(a, b) => stack.extend([a, b]),
+                Node::Alt(m) => stack.extend(m),
+                Node::Star(a) | Node::Plus(a) | Node::Quest(a) => stack.push(a),
+                _ => {}
+            }
+        }
+        self.names
             .iter()
             .enumerate()
             .filter(|(i, _)| !seen[*i] && *i >= 2) // sp / space are predefined and may go unused
-            .map(|(_, n)| n.as_str())
-            .collect();
-        if !dead.is_empty() {
-            return Err(Error::msg(format!(
-                "grammar: unreachable rule(s) {} — a typo in a reference shows up here",
-                dead.join(", ")
-            )));
-        }
-        Ok(())
+            .map(|(_, n)| n.clone())
+            .collect()
     }
 }
 
@@ -872,7 +902,7 @@ json-char ::= [^"\\\x7F\x00-\x1F] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA
 json-number ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ([eE] [-+]? [0-9]+)?
 json-bool ::= "true" | "false"
 json-null ::= "null"
-json-value ::= ws (json-string | json-number | json-bool | json-null | json-arr | json-obj)
+json-value ::= ws (json-string | json-number | json-bool | json-null | json-arr | json-obj) ws
 json-arr ::= "[" ws (json-value (ws "," ws json-value)*)? ws "]"
 json-pair ::= json-string ws ":" json-value
 json-obj ::= "{" ws (json-pair (ws "," ws json-pair)*)? ws "}"
@@ -1070,7 +1100,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "the derivative drops a nullable head's tail: after `{\"k\":1` a space is refused, so a                  completed sub-value loses the `ws` that follows it (Docs/design-plan.md 10.4)"]
     fn recursive_json_grammar_accepts_and_refuses_where_it_should() {
         let g = Grammar::parse(&format!("{}root ::= json-value\n", JSON_PRELUDE)).unwrap();
         g.check().unwrap();
@@ -1108,7 +1137,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "same derivative defect as `recursive_json_grammar_accepts_and_refuses_where_it_should`"]
+    #[ignore = "schema grammars repeat a property pair with `( ws \",\" ws pair )*`, and after the second          occurrence of one the derivative refuses a key (Docs/design-plan.md 10.4 gap 3)"]
     fn a_schema_compiles_to_a_grammar_that_tracks_the_schema() {
         let src = schema_grammar(
             r#"{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}}}"#,
@@ -1133,7 +1162,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "same derivative defect as `recursive_json_grammar_accepts_and_refuses_where_it_should`"]
     fn derivatives_reach_a_bounded_number_of_states_on_the_json_grammar() {
         // The mask's cost argument: if derivatives blew up the node count, walking a 248k vocabulary
         // every step would be hopeless. Walk a realistic completion and keep the count honest.

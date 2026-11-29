@@ -120,7 +120,14 @@ pub struct CacheGeom {
 
 impl CacheGeom {
     /// Read the geometry out of the plan (which read it out of the GGUF).
-    pub fn from_plan(plan: &Plan, n_ctx: usize, n_seq: usize, n_snap: usize, kind: KvKind, mtp_kv: bool) -> CacheGeom {
+    pub fn from_plan(
+        plan: &Plan,
+        n_ctx: usize,
+        n_seq: usize,
+        n_snap: usize,
+        kind: KvKind,
+        mtp_kv: bool,
+    ) -> CacheGeom {
         let dm = &plan.hp.dims;
         CacheGeom {
             n_ctx: n_ctx.max(1),
@@ -184,6 +191,9 @@ pub struct CacheLayout {
     /// token, so its length is a different number from the trunk's and cannot share a meta row.
     /// Same four-word shape, different block.
     pub mtp_meta: usize,
+    /// The measured distance between two consecutive executions' live GDN state regions, for one
+    /// sequence. `None` until reserved. See [`CacheLayout::gdn_live_stride`].
+    pub live_gdn_stride: Option<usize>,
     total: usize,
 }
 
@@ -196,12 +206,18 @@ pub const META_WORDS: usize = 4;
 
 impl CacheLayout {
     pub fn new() -> CacheLayout {
-        CacheLayout { geom: None, ..Default::default() }
+        CacheLayout {
+            geom: None,
+            ..Default::default()
+        }
     }
 
     /// Reserve every cache region. Names are stable so `Arena::report` is diffable across runs.
     pub fn reserve(caches: &mut Arena, plan: &Plan, geom: &CacheGeom) -> Result<CacheLayout> {
-        let mut l = CacheLayout { geom: Some(geom.clone()), ..Default::default() };
+        let mut l = CacheLayout {
+            geom: Some(geom.clone()),
+            ..Default::default()
+        };
         for il in 0..plan.n_exec() {
             let ex = plan.exec(il);
             if ex.mtp != 0 {
@@ -218,7 +234,9 @@ impl CacheLayout {
             }
         }
         if l.kv_exec.is_empty() {
-            return Err(Error::msg("the plan has no full-attention executions: no KV cache to build"));
+            return Err(Error::msg(
+                "the plan has no full-attention executions: no KV cache to build",
+            ));
         }
 
         // Regions are block-aligned; a 256-token block of f16 KV is 512 KiB, so 256 B alignment is
@@ -226,7 +244,8 @@ impl CacheLayout {
         for (n, ex) in l.kv_exec.iter().enumerate() {
             let mut per_seq = Vec::new();
             for s in 0..geom.n_seq {
-                let off = caches.reserve(&format!("kv.e{ex}.s{s}"), geom.kv_region_bytes(), 4096)?;
+                let off =
+                    caches.reserve(&format!("kv.e{ex}.s{s}"), geom.kv_region_bytes(), 4096)?;
                 per_seq.push(off);
             }
             l.kv.push(per_seq);
@@ -236,7 +255,11 @@ impl CacheLayout {
             let mut st = Vec::new();
             let mut cv = Vec::new();
             for s in 0..geom.n_seq {
-                st.push(caches.reserve(&format!("gdn_state.e{ex}.s{s}"), geom.state_bytes(), 256)?);
+                st.push(caches.reserve(
+                    &format!("gdn_state.e{ex}.s{s}"),
+                    geom.state_bytes(),
+                    256,
+                )?);
                 cv.push(caches.reserve(&format!("gdn_conv.e{ex}.s{s}"), geom.conv_bytes(), 256)?);
             }
             l.state.push(st);
@@ -247,12 +270,27 @@ impl CacheLayout {
             let mut st = Vec::new();
             let mut cv = Vec::new();
             for k in 0..geom.n_snap {
-                st.push(caches.reserve(&format!("snap_state.s{s}.{k}"), geom.state_bytes() * l.gdn_exec.len().max(1), 256)?);
-                cv.push(caches.reserve(&format!("snap_conv.s{s}.{k}"), geom.conv_bytes() * l.gdn_exec.len().max(1), 256)?);
+                st.push(caches.reserve(
+                    &format!("snap_state.s{s}.{k}"),
+                    geom.state_bytes() * l.gdn_exec.len().max(1),
+                    256,
+                )?);
+                cv.push(caches.reserve(
+                    &format!("snap_conv.s{s}.{k}"),
+                    geom.conv_bytes() * l.gdn_exec.len().max(1),
+                    256,
+                )?);
             }
             l.snap_state.push(st);
             l.snap_conv.push(cv);
         }
+        l.live_gdn_stride = if l.gdn_exec.len() > 1 {
+            let a = l.state_for_exec(l.gdn_exec[0], 0)?;
+            let b = l.state_for_exec(l.gdn_exec[1], 0)?;
+            Some(b - a)
+        } else {
+            Some(geom.state_bytes() + geom.conv_bytes())
+        };
         l.pos_table_stride = geom.blocks() * BLOCK_TOKENS;
         l.meta_stride = META_WORDS;
         for s in 0..geom.n_seq {
@@ -280,9 +318,19 @@ impl CacheLayout {
     /// a caller bug (an attention kernel never runs against a GDN execution), and saying so beats
     /// reading whatever the first cache region happens to contain.
     fn exec_index(list: &[usize], exec: usize, what: &str) -> Result<usize> {
-        list.iter()
-            .position(|&e| e == exec)
-            .ok_or_else(|| Error::msg(format!("execution {exec} has no {what} cache (it is not in this plan's {} set)", list.len())))
+        list.iter().position(|&e| e == exec).ok_or_else(|| {
+            Error::msg(format!(
+                "execution {exec} has no {what} cache (it is not in this plan's {} set)",
+                list.len()
+            ))
+        })
+    }
+
+    /// The offset of one execution's state region for one sequence, by *execution* index (the lists
+    /// are keyed by execution, and this is the accessor that does not care about the index).
+    fn state_for_exec(&self, exec: usize, seq: usize) -> Result<usize> {
+        let i = Self::exec_index(&self.gdn_exec, exec, "GDN")?;
+        self.row(&self.state[i], seq, "gdn state")
     }
 
     pub fn kv(&self, exec: usize, seq: usize) -> Result<usize> {
@@ -301,11 +349,19 @@ impl CacheLayout {
     }
 
     pub fn snapshot_state(&self, seq: usize, slot: usize) -> Result<usize> {
-        self.row(self.snap_state.get(seq).map(|v| &v[..]).unwrap_or(&[]), slot, "snapshot state")
+        self.row(
+            self.snap_state.get(seq).map(|v| &v[..]).unwrap_or(&[]),
+            slot,
+            "snapshot state",
+        )
     }
 
     pub fn snapshot_conv(&self, seq: usize, slot: usize) -> Result<usize> {
-        self.row(self.snap_conv.get(seq).map(|v| &v[..]).unwrap_or(&[]), slot, "snapshot conv")
+        self.row(
+            self.snap_conv.get(seq).map(|v| &v[..]).unwrap_or(&[]),
+            slot,
+            "snapshot conv",
+        )
     }
 
     /// The GDN state / conv region of one execution **inside** one snapshot slot. A verify program
@@ -373,14 +429,20 @@ impl CacheLayout {
 
     pub fn pos_row(&self, seq: usize) -> Result<usize> {
         if seq >= self.geom()?.n_seq {
-            return Err(Error::msg(format!("sequence {seq} is outside a {} sequence layout", self.geom()?.n_seq)));
+            return Err(Error::msg(format!(
+                "sequence {seq} is outside a {} sequence layout",
+                self.geom()?.n_seq
+            )));
         }
         Ok(self.pos_table + seq * self.pos_table_stride * 4)
     }
 
     pub fn mtp_meta_row(&self, seq: usize) -> Result<usize> {
         if seq >= self.geom()?.n_seq {
-            return Err(Error::msg(format!("sequence {seq} is outside a {} sequence layout", self.geom()?.n_seq)));
+            return Err(Error::msg(format!(
+                "sequence {seq} is outside a {} sequence layout",
+                self.geom()?.n_seq
+            )));
         }
         Ok(self.mtp_meta + seq * self.meta_stride * 4)
     }
@@ -391,12 +453,18 @@ impl CacheLayout {
     /// one `sn_gdn_copy_f32` launch restore all 42 of them. `Engine::spec_programs` asserts the
     /// uniformity against the reserved offsets rather than trusting it.
     pub fn gdn_live_stride(&self) -> Result<usize> {
+        if let Some(s) = self.live_gdn_stride {
+            return Ok(s);
+        }
         Ok(self.geom()?.state_bytes() + self.geom()?.conv_bytes())
     }
 
     pub fn meta_row(&self, seq: usize) -> Result<usize> {
         if seq >= self.geom()?.n_seq {
-            return Err(Error::msg(format!("sequence {seq} is outside a {} sequence layout", self.geom()?.n_seq)));
+            return Err(Error::msg(format!(
+                "sequence {seq} is outside a {} sequence layout",
+                self.geom()?.n_seq
+            )));
         }
         Ok(self.meta + seq * self.meta_stride * 4)
     }
@@ -427,7 +495,10 @@ impl CacheLayout {
 
     fn row(&self, list: &[usize], i: usize, what: &str) -> Result<usize> {
         list.get(i).copied().ok_or_else(|| {
-            Error::msg(format!("{what}: index {i} is outside a {} entry region", list.len()))
+            Error::msg(format!(
+                "{what}: index {i} is outside a {} entry region",
+                list.len()
+            ))
         })
     }
 
@@ -534,7 +605,10 @@ impl Sessions {
     /// Append one row to the **draft** cache. Same append-only rule as the trunk's.
     pub fn append_mtp(&mut self, seq: usize, pos: u32) -> Result<usize> {
         if seq >= self.n_seq {
-            return Err(Error::msg(format!("sequence {seq} is outside {} sequences", self.n_seq)));
+            return Err(Error::msg(format!(
+                "sequence {seq} is outside {} sequences",
+                self.n_seq
+            )));
         }
         if pos as i64 <= self.mtp_last_pos[seq] {
             return Err(Error::msg(format!(
@@ -566,13 +640,26 @@ impl Sessions {
     /// Phase 9's snapshots happen inside the verify program (a chunk has to publish a state at every
     /// boundary it might accept), so `snapshot()` - which copies on the host's behalf - is not the only
     /// way a slot becomes meaningful. `restore` still validates against these.
-    pub fn note_snapshot(&mut self, seq: usize, slot: usize, len: usize, last_pos: i64) -> Result<Snapshot> {
+    pub fn note_snapshot(
+        &mut self,
+        seq: usize,
+        slot: usize,
+        len: usize,
+        last_pos: i64,
+    ) -> Result<Snapshot> {
         if slot >= self.n_snap {
-            return Err(Error::msg(format!("sequence {seq}: snapshot slot {slot} is outside {} slots", self.n_snap)));
+            return Err(Error::msg(format!(
+                "sequence {seq}: snapshot slot {slot} is outside {} slots",
+                self.n_snap
+            )));
         }
         let s = &mut self.snaps[seq];
         s.retain(|x| x.slot != slot);
-        let sn = Snapshot { slot, len, last_pos: last_pos as u32 };
+        let sn = Snapshot {
+            slot,
+            len,
+            last_pos: last_pos as u32,
+        };
         s.push(sn);
         Ok(sn)
     }
@@ -596,7 +683,10 @@ impl Sessions {
     /// nothing.
     pub fn reset(&mut self, seq: usize) -> Result<()> {
         if seq >= self.n_seq {
-            return Err(Error::msg(format!("reset: sequence {seq} of {}", self.n_seq)));
+            return Err(Error::msg(format!(
+                "reset: sequence {seq} of {}",
+                self.n_seq
+            )));
         }
         self.len[seq] = 0;
         self.last_pos[seq] = -1;
@@ -612,7 +702,9 @@ impl Sessions {
     pub fn append(&mut self, seq: usize, pos: u32) -> Result<usize> {
         let g = self.n_seq;
         if seq >= g {
-            return Err(Error::msg(format!("sequence {seq} is outside {g} sequences")));
+            return Err(Error::msg(format!(
+                "sequence {seq} is outside {g} sequences"
+            )));
         }
         if pos as i64 <= self.last_pos[seq] {
             return Err(Error::msg(format!(
@@ -641,9 +733,15 @@ impl Sessions {
             s.iter().map(|x| x.slot + 1).max().unwrap_or(0)
         };
         if slot >= self.n_snap {
-            return Err(Error::msg(format!("no free snapshot slot for sequence {seq}")));
+            return Err(Error::msg(format!(
+                "no free snapshot slot for sequence {seq}"
+            )));
         }
-        let sn = Snapshot { slot, len: self.len[seq], last_pos: self.last_pos[seq] as u32 };
+        let sn = Snapshot {
+            slot,
+            len: self.len[seq],
+            last_pos: self.last_pos[seq] as u32,
+        };
         s.push(sn);
         Ok(sn)
     }
@@ -651,14 +749,15 @@ impl Sessions {
     /// Roll a sequence back to a snapshot. The KV length and the GDN length are checked together -
     /// this is the assertion design-plan §7 Phase 6 asks for, in the one place that can fail.
     pub fn restore(&mut self, seq: usize, slot: usize) -> Result<Snapshot> {
-        let sn = *self
-            .snaps[seq]
+        let sn = *self.snaps[seq]
             .iter()
             .find(|x| x.slot == slot)
-            .ok_or_else(|| Error::msg(format!(
-                "sequence {seq}: snapshot slot {slot} was never taken (live slots: {:?})",
-                self.snaps[seq].iter().map(|x| x.slot).collect::<Vec<_>>()
-            )))?;
+            .ok_or_else(|| {
+                Error::msg(format!(
+                    "sequence {seq}: snapshot slot {slot} was never taken (live slots: {:?})",
+                    self.snaps[seq].iter().map(|x| x.slot).collect::<Vec<_>>()
+                ))
+            })?;
         // Both halves move back together, or neither does.
         if sn.len > self.len[seq] {
             return Err(Error::msg(format!(
@@ -675,24 +774,76 @@ impl Sessions {
     /// Adopt an existing (KV length, GDN length) pair, e.g. loaded from `/state` in Phase 10.
     /// A KV prefix with no matching GDN snapshot is rejected, not silently re-run: a hybrid model's
     /// attention prefix is meaningless without the linear-attention state at the same boundary.
-    pub fn adopt(&mut self, seq: usize, kv_len: usize, gdn_len: usize, last_pos: i64) -> Result<Snapshot> {
+    pub fn adopt(
+        &mut self,
+        seq: usize,
+        kv_len: usize,
+        gdn_len: usize,
+        last_pos: i64,
+    ) -> Result<Snapshot> {
         if kv_len != gdn_len {
             return Err(Error::msg(format!(
                 "sequence {seq}: refusing a KV prefix of {kv_len} tokens with GDN state at {gdn_len} tokens - a hybrid model's prefix cache needs both halves at the same boundary"
             )));
         }
-        let sn = *self
-            .snaps[seq]
+        let sn = *self.snaps[seq]
             .iter()
             .find(|x| x.len == gdn_len)
-            .ok_or_else(|| Error::msg(format!(
-                "sequence {seq}: no GDN snapshot at length {gdn_len}; snapshots are {:?}",
-                self.snaps[seq].iter().map(|x| (x.slot, x.len)).collect::<Vec<_>>()
-            )))?;
+            .ok_or_else(|| {
+                Error::msg(format!(
+                    "sequence {seq}: no GDN snapshot at length {gdn_len}; snapshots are {:?}",
+                    self.snaps[seq]
+                        .iter()
+                        .map(|x| (x.slot, x.len))
+                        .collect::<Vec<_>>()
+                ))
+            })?;
         self.len[seq] = kv_len;
         self.last_pos[seq] = last_pos.max(sn.last_pos as i64);
         self.active[seq] = Some(sn.slot);
         Ok(sn)
+    }
+
+    /// Adopt a length/position pair loaded from disk (`/state`, Phase 10.5). This is the only way a
+    /// length becomes true without the engine having appended it, so it is checked: positions stay
+    /// monotone and the length fits the region.
+    pub fn set_len(&mut self, seq: usize, len: usize, last_pos: i64) -> Result<()> {
+        if seq >= self.n_seq {
+            return Err(Error::msg(format!(
+                "sequence {seq} is outside {} sequences",
+                self.n_seq
+            )));
+        }
+        if len != 0 && last_pos < 0 {
+            return Err(Error::msg(format!(
+                "sequence {seq}: {len} cached rows cannot have last position {last_pos}"
+            )));
+        }
+        self.len[seq] = len;
+        self.last_pos[seq] = last_pos;
+        Ok(())
+    }
+
+    /// The draft side of [`Self::set_len`] (Phase 10.5 `/state`: a saved session restores both caches).
+    pub fn set_mtp_len(&mut self, seq: usize, len: usize, last_pos: i64) -> Result<()> {
+        if seq >= self.n_seq {
+            return Err(Error::msg(format!(
+                "sequence {seq} is outside {} sequences",
+                self.n_seq
+            )));
+        }
+        self.mtp_len[seq] = len;
+        self.mtp_last_pos[seq] = last_pos;
+        Ok(())
+    }
+
+    /// The snapshot recorded for one slot, if any (Phase 10.5 asks "is this sequence's session
+    /// snapshot still at the length I want" without walking the list).
+    pub fn snapshot_at(&self, seq: usize, slot: usize) -> Option<Snapshot> {
+        self.snaps
+            .get(seq)
+            .and_then(|v| v.iter().find(|x| x.slot == slot))
+            .copied()
     }
 
     /// The rule itself, exposed so a test and a caller outside this crate can state it.
@@ -742,7 +893,10 @@ impl Sessions {
                 "  seq {seq}: len {} last_pos {} snapshots {:?} active {:?}\n",
                 self.len[seq],
                 self.last_pos[seq],
-                self.snaps[seq].iter().map(|x| (x.slot, x.len)).collect::<Vec<_>>(),
+                self.snaps[seq]
+                    .iter()
+                    .map(|x| (x.slot, x.len))
+                    .collect::<Vec<_>>(),
                 self.active[seq]
             );
         }
@@ -807,7 +961,12 @@ mod tests {
     #[test]
     fn kv_rows_stay_vector_aligned() {
         for kind in [KvKind::F16, KvKind::Q8_0, KvKind::Q4_0] {
-            assert_eq!(kind.row_bytes(1024) % 64, 0, "{:?} rows must stay vector-aligned", kind);
+            assert_eq!(
+                kind.row_bytes(1024) % 64,
+                0,
+                "{:?} rows must stay vector-aligned",
+                kind
+            );
             assert_eq!(kind.qs_bytes(1024) % 64, 0);
             assert_eq!(kind.scale_bytes(1024) % 64, 0);
         }
@@ -831,12 +990,24 @@ mod tests {
         let mut a = Arena::new("caches");
         let plan = plan();
         let l = CacheLayout::reserve(&mut a, &plan, &g).unwrap();
-        let (a0, a1) = (l.kv(l.kv_exec[0], 0).unwrap(), l.kv(l.kv_exec[0], 1).unwrap());
+        let (a0, a1) = (
+            l.kv(l.kv_exec[0], 0).unwrap(),
+            l.kv(l.kv_exec[0], 1).unwrap(),
+        );
         assert_eq!(a1 - a0, g.kv_region_bytes());
         assert_eq!(a0 % 4096, 0);
-        assert_eq!(l.kv_row(l.kv_exec[0], 1, 3).unwrap(), a1 + 3 * g.kind.token_bytes(1024));
-        assert!(l.kv_row(l.kv_exec[0], 0, 1000).is_err(), "row past the region");
-        assert!(l.kv(l.gdn_exec[0], 0).is_err(), "a GDN execution has no KV region");
+        assert_eq!(
+            l.kv_row(l.kv_exec[0], 1, 3).unwrap(),
+            a1 + 3 * g.kind.token_bytes(1024)
+        );
+        assert!(
+            l.kv_row(l.kv_exec[0], 0, 1000).is_err(),
+            "row past the region"
+        );
+        assert!(
+            l.kv(l.gdn_exec[0], 0).is_err(),
+            "a GDN execution has no KV region"
+        );
     }
 
     #[test]
@@ -853,7 +1024,11 @@ mod tests {
             assert!(plan.exec(e).recurrent);
         }
         // MTP never gets a region here (Phase 9 owns that program).
-        assert!(l.kv_exec.iter().chain(l.gdn_exec.iter()).all(|&e| plan.exec(e).mtp == 0));
+        assert!(l
+            .kv_exec
+            .iter()
+            .chain(l.gdn_exec.iter())
+            .all(|&e| plan.exec(e).mtp == 0));
     }
 
     #[test]
@@ -875,8 +1050,14 @@ mod tests {
         let r = s.restore(0, sn.slot).unwrap();
         assert_eq!(r.len, 4);
         assert_eq!(s.active_snapshot(0), Some(sn.slot));
-        assert!(s.restore(0, 9).is_err(), "an unclaimed slot is not a snapshot");
-        assert!(s.restore(1, sn.slot).is_err(), "slot 0 of sequence 1 was never taken");
+        assert!(
+            s.restore(0, 9).is_err(),
+            "an unclaimed slot is not a snapshot"
+        );
+        assert!(
+            s.restore(1, sn.slot).is_err(),
+            "slot 0 of sequence 1 was never taken"
+        );
         // The assertion Phase 6 asks for.
         assert!(Sessions::check_pair(4, 4).is_ok());
         assert!(Sessions::check_pair(4, 3).is_err());
@@ -885,7 +1066,10 @@ mod tests {
         assert_eq!(sn1.len, 1);
         assert!(s.adopt(1, 1, 1, 0).is_ok());
         assert!(s.adopt(1, 5, 5, 4).is_err(), "no snapshot at length 5");
-        assert!(s.adopt(0, 4, 2, 1).is_err(), "a half prefix is rejected before the snapshot lookup");
+        assert!(
+            s.adopt(0, 4, 2, 1).is_err(),
+            "a half prefix is rejected before the snapshot lookup"
+        );
     }
 
     #[test]
@@ -897,7 +1081,12 @@ mod tests {
         let b = s.meta_bytes();
         assert_eq!(b.len(), 2 * META_WORDS * 4);
         let word = |seq: usize, f: usize| {
-            i32::from_le_bytes([b[(seq * META_WORDS + f) * 4], b[(seq * META_WORDS + f) * 4 + 1], b[(seq * META_WORDS + f) * 4 + 2], b[(seq * META_WORDS + f) * 4 + 3]])
+            i32::from_le_bytes([
+                b[(seq * META_WORDS + f) * 4],
+                b[(seq * META_WORDS + f) * 4 + 1],
+                b[(seq * META_WORDS + f) * 4 + 2],
+                b[(seq * META_WORDS + f) * 4 + 3],
+            ])
         };
         assert_eq!(word(0, META_LEN), 2);
         assert_eq!(word(0, META_N_SNAP), 1);
@@ -916,12 +1105,21 @@ mod tests {
         let c = s.snapshot(0).unwrap();
         assert!(a.slot < 2 && b.slot < 2 && c.slot < 2);
         assert_eq!(s.snapshots(0).len(), 2, "at most n_snap live slots");
-        assert!(s.snapshots(0).iter().any(|x| x.len == 3), "the newest survives");
+        assert!(
+            s.snapshots(0).iter().any(|x| x.len == 3),
+            "the newest survives"
+        );
         let mut a2 = Arena::new("c");
         let g = geom(8, 2, 2, KvKind::Q8_0);
         let l = CacheLayout::reserve(&mut a2, &plan(), &g).unwrap();
-        assert_ne!(l.snapshot_state(0, 0).unwrap(), l.snapshot_state(0, 1).unwrap());
-        assert_ne!(l.snapshot_state(0, 0).unwrap(), l.snapshot_state(1, 0).unwrap());
+        assert_ne!(
+            l.snapshot_state(0, 0).unwrap(),
+            l.snapshot_state(0, 1).unwrap()
+        );
+        assert_ne!(
+            l.snapshot_state(0, 0).unwrap(),
+            l.snapshot_state(1, 0).unwrap()
+        );
         assert!(l.snapshot_state(0, 5).is_err());
     }
 }

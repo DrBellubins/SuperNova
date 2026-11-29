@@ -22,6 +22,8 @@ use sn_core::bpe::Tokenizer;
 use sn_core::chat;
 use sn_core::json::Json;
 
+pub mod gen;
+
 /// Everything the routes need to know that is not the tokenizer: what to call the model in
 /// `/models`, and the context the client is told about in `/props`.
 #[derive(Clone, Debug)]
@@ -33,30 +35,42 @@ pub struct Info {
     pub add_bos: bool,
     pub eos_ids: Vec<u32>,
     pub generated: String,
+    /// `--api-key`, repeatable. Empty means no key is asked for; `/health` is always exempt.
+    pub api_keys: Vec<String>,
+    /// `--cors`: send the CORS headers (and answer `OPTIONS`). Off by default, as in the reference,
+    /// because a server on a shared host that answers `*` hands the box to any page the operator
+    /// opens in a browser.
+    pub cors: bool,
+    /// `--parallel`: the captured `n_seq` capacity, reported by `/props`.
+    pub parallel: usize,
 }
 
 #[derive(Clone, Debug)]
 pub struct Response {
     pub status: u16,
     pub body: Vec<u8>,
+    /// Whether `header()` adds the CORS lines. The dispatcher sets it from `Info`.
+    pub cors: bool,
 }
 
 impl Response {
-    fn json(status: u16, body: Json) -> Response {
+    pub fn json(status: u16, body: Json) -> Response {
         Response {
             status,
             body: body.dump().into_bytes(),
+            cors: false,
         }
     }
-    fn text(status: u16, body: &str) -> Response {
+    pub fn text(status: u16, body: &str) -> Response {
         Response {
             status,
             body: body.as_bytes().to_vec(),
+            cors: false,
         }
     }
     /// The envelope every OpenAI client parses. `type` is the machine-readable half: a client
     /// branches on `invalid_request_error` versus `server_error`, not on the message.
-    fn error(status: u16, kind: &str, message: impl AsRef<str>) -> Response {
+    pub fn error(status: u16, kind: &str, message: impl AsRef<str>) -> Response {
         Response::json(
             status,
             Json::Obj(vec![(
@@ -73,18 +87,27 @@ impl Response {
     pub fn header(&self) -> String {
         let (reason, ctype) = match self.status {
             200 => ("OK", "application/json; charset=utf-8"),
+            204 => ("No Content", "text/plain; charset=utf-8"),
             400 => ("Bad Request", "application/json; charset=utf-8"),
+            401 => ("Unauthorized", "application/json; charset=utf-8"),
+            403 => ("Forbidden", "application/json; charset=utf-8"),
             404 => ("Not Found", "application/json; charset=utf-8"),
             405 => ("Method Not Allowed", "application/json; charset=utf-8"),
             501 => ("Not Implemented", "application/json; charset=utf-8"),
+            503 => ("Service Unavailable", "application/json; charset=utf-8"),
             _ => ("Internal Server Error", "application/json; charset=utf-8"),
         };
         let text = matches!(self.status, 200) && self.body.first() == Some(&b'O');
+        let cors = if self.cors {
+            "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: content-type, authorization, x-api-key\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        } else {
+            ""
+        };
         format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{cors}Content-Length: {}\r\n\r\n",
             self.status,
             reason,
-            if text { "text/plain; charset=utf-8" } else { ctype },
+            if text || self.status == 204 { "text/plain; charset=utf-8" } else { ctype },
             self.body.len()
         )
     }
@@ -96,10 +119,20 @@ pub struct Request {
     pub method: String,
     pub path: String,
     pub query: Vec<(String, String)>,
+    /// Lower-cased header name to value. Kept because a request carries meaning in them: the API key,
+    /// `Connection: close`, and the session header all live there.
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
 
 impl Request {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
     pub fn query_value(&self, key: &str) -> Option<&str> {
         self.query
             .iter()
@@ -166,6 +199,7 @@ pub fn parse(raw: &[u8]) -> Option<std::result::Result<Request, String>> {
         method,
         path,
         query,
+        headers,
         body: raw[end + 4..end + 4 + len].to_vec(),
     }))
 }
@@ -294,6 +328,25 @@ fn apply_template(body: &Json) -> Response {
     }
 }
 
+/// Token counting without generation: the same template rendering as the chat route, and nothing
+/// else — which is exactly what it is for, and why it is free once 10.1 and 10.2 exist.
+fn input_tokens(info: &Info, tok: &Tokenizer, body: &Json) -> Response {
+    let prompt = match chat::render_request(body) {
+        Ok(p) => p,
+        Err(e) => return Response::error(400, "invalid_request_error", e.to_string()),
+    };
+    let ids = tok.encode(prompt.as_bytes(), true, false);
+    Response::json(
+        200,
+        Json::object::<Vec<(String, Json)>, String, Json>(vec![
+            ("object".into(), Json::Str("response.input_tokens".into())),
+            ("input_tokens".into(), Json::Num(ids.len() as f64)),
+            ("token_count".into(), Json::Num(ids.len() as f64)),
+            ("max_tokens".into(), Json::Num(info.n_ctx as f64)),
+        ]),
+    )
+}
+
 fn not_generated(path: &str) -> Response {
     Response::error(
         501,
@@ -324,8 +377,9 @@ pub fn handle(info: &Info, tok: &Tokenizer, req: &Request) -> Response {
         "/tokenize" if post => tokenize(info, tok, &body),
         "/detokenize" if post => detokenize(tok, &body),
         "/apply-template" | "/v1/apply-template" | "/api/apply-template" if post => apply_template(&body),
-        "/v1/chat/completions" | "/v1/completions" | "/completion" | "/v1/messages" if post => {
-            not_generated(path)
+        p if post && gen::is_generation_route(p) => not_generated(p),
+        "/v1/chat/completions/input_tokens" | "/v1/responses/input_tokens" if post => {
+            input_tokens(info, tok, &body)
         }
         _ => Response::error(
             404,
