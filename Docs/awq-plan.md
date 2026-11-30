@@ -37,6 +37,12 @@ is still right about *bytes* and wrong about *time*.
 resolves identically to the GGUF (§12B). The research text below is unchanged except for one
 addition it missed — §4.4.
 
+**Phase C closed the same day.** The encoding surface was already in place from B; what was missing
+was the *device's* reading of it. `sn_dq_q4_ag` (§7) is a one-thread-per-element dequantiser in the
+kernel image, `sn gpu dq` runs it over the uploaded bytes of every role's representative tensor, and
+`Tools/awq-kernel-check.py` chains it to the engine's scalar oracle and then to `Tools/awq_ref.py`
+over the same sample list: 120 rows / 614 400 values / 13 of 13 roles, bit-identical (§12C).
+
 ---
 
 ## 1. What the checkpoint is (measured)
@@ -430,6 +436,7 @@ already fixed, so geometry stays an argument, not a specialisation.
 | `sn_row_gather_q4_ag`, `_rows` | `sn_row_gather_q4_k` (`phase6.hip:111`), `_rows` (`phase8.hip:122`) | token embedding gather (4-bit head/gather changes the row stride: 4096 weights = 32 blocks = 2144 B vs Q4_K's 2304 B) |
 | `sn_gemv_f32` stays | — | for the f32-converted `ssm_beta_alpha`, routers, conv |
 | `dq::q4ag_dequant` / `q4ag_dot` / `q4ag_pad`-style packer, `Mat::row_bytes` arm | `dq::q4k_*` (`dq.rs:383-451`) | the CPU oracle and the check harness |
+| `sn_dq_q4_ag` — the device-side scalar dequantiser, **added in phase C** | nothing; it is the *reference*, one thread per element, byte loads only | `sn gpu dq` / `Tools/awq-kernel-check.py`: the bytes on the device must mean what the oracle says they mean, before a fast kernel exists to be blamed |
 | a new `.hip` translation unit or an extension of `phase5.hip`, plus `Tools/build-kernels.sh` | — | the fatbin list is globbed, but `kernels.rs` registration and the `phase10.fatbin`-sorts-first trap mean the loader must select images by name, not by order |
 
 `gemm::MATMUL_ROLES` does not change (same 13 roles). `model_shapes` gains the new dtype —
@@ -605,15 +612,74 @@ in `sn-core::hf`; the CLI is `sn convert hf --in <dir> --out <file> [--mtp quant
 **C · Encoding + oracle (2–3 days).** `qtypes` entry, `dq::q4ag_{dequant,dot}`, `Mat` arms,
 `supported_by_reference`. Gate: `cargo test -p sn-core` dequant/dot tests + `kernel-check.py`-style
 comparison of the scalar oracle against `Tools/awq_ref.py` over every role's representative tensor.
-*(Already in place from B: the type entry, `q4ag_{scale_zp,dequant,dot,encode}`, the `Mat` arms and
-`supported_by_reference`; `tests/awq_bridge.rs::q4ag_dot_matches_materialising_the_row` covers the
-fused block dot against a materialised row over 9 roles/rows of the real image, < 1e‑5 relative.
-What is left here is the `kernel-check.py`-style comparison of the *device* scalar oracle.)*
+— **DONE 2026-11-30, GATE PASSES.**
+
+The encoding half was already engine code when B closed (the type entry, `q4ag_{scale_zp,dequant,
+dot,encode}`, the `Mat::row_bytes`/`dot_row`/`dequant_row` arms, `supported_by_reference`, and
+`tests/awq_bridge.rs` covering the fused block dot against a materialised row over 9 roles/rows of
+the real image). What phase C added is the other half of that gate: a **device-side scalar oracle**
+for the new type, and the wiring that compares it against both of the other two readings of the
+same bytes.
+
+* `sn_dq_q4_ag` (`phase5.hip`) — one thread per element, byte loads only, no shared memory, no
+  algebraic rearrangement. It is deliberately not one of §7's six kernels and will never be called
+  by a forward: it exists so that a disagreement has nowhere to hide. Registered through
+  `PHASE5_SPECS`/`Phase5::resolve`, so an image built from a source without it fails to resolve.
+* `sn gpu dq --model <image> [--rows N] [--samples <file>]` (`sn-hip::gemm::dq_checks`) walks the
+  same representatives `sn gpu gemm` benches (`gemm::model_shapes`), uploads them through
+  `gemm::upload_shapes` — i.e. through `dq::device_size` and the offset arithmetic the real weight
+  upload uses — dequantises sampled rows on the device, and compares them **bit for bit** with
+  `dq::Mat::dequant_row` on the file's own bytes. `--rows` defaults to 6 rows per tensor chosen by
+  `sample_rows`, which always includes the first and the last row, because a wrong `row_bytes` is
+  invisible at row 0. The roles AWQ leaves unquantised (`ssm_beta_alpha` is f32 in this image) get
+  the narrowed version of the same claim — a byte round trip through the device — since there is no
+  encoding there to decode. Types the GGUF path uses (Q4_K/Q6_K) report `not covered`: their gate is
+  `sn gpu gemm`, and the command says so instead of quietly passing.
+* `Tools/awq-kernel-check.py` runs the two halves over one sample list: the engine writes the
+  `(tensor, row)` list it read (`--samples`), and `Tools/awq_ref.py --samples-file` re-derives
+  exactly those rows from the HF shards. So the claim is a chain — device ≡ `sn-core::dq` ≡ the
+  checkpoint — with the engine's own scalar reader as the middle term, which is the shape
+  `Tools/kernel-check.py` has had since Phase 4.
+* **Measured (RX 7700S, the phase B image).** 20 shape entries, **120 rows / 614 400 values, 0
+  mismatched**; `resolved 13 of 13 MATMUL_ROLES`, and all 13 roles covered on both halves — 72
+  bit-exact rows and 48 within half a step (the self-quantised draft block, `awq_ref.py`'s existing
+  exception) on the checkpoint half. `GATE 12C … PASS`. Widening it (`--rows 24`, 480 rows /
+  2 457 600 values) also reports 0 mismatched. The output buffer is zeroed before each launch, so a
+  kernel that never ran or wrote nothing fails as loudly as a wrong nibble would — the gate cannot
+  pass by doing nothing.
+* **What that does and does not buy.** It is a second, independent implementation of the §6 contract
+  — nibble order, the f16 scale read through `__half` instead of `f16_to_f32`, the 67-byte block
+  step, the row stride — agreeing with the Rust one to the bit on the card's own memory. It says
+  nothing about speed, and it deliberately asserts *equality*, not a tolerance: `(q − zp) · f16scale`
+  is exact in f32, so a differing 32-bit pattern is a defect. A phase D GEMV can now fail for one
+  reason only: its own arithmetic or its own scheduling.
+* **The alignment note phase D inherits.** A `q4_ag128` super-block is 67 B, so block *b* starts at
+  67·b and no block after the first is even 2-byte aligned — unlike Q6_K, whose 210 B super-blocks
+  are repacked to a 224 B device stride precisely so that vector loads land. `dq_checks` asserts
+  `dq::device_size(t) == t.size` for the type (no repack today, pinned in Rust by
+  `dq::q4_ag128_needs_no_device_repack_where_q6_k_does`, which sits next to the code that makes the
+  Q6_K case real), and the scalar kernel reads bytes so it is unaffected. Phase D has to choose:
+  pad to 80 B (+19 % of the bytes, which gives most of §2.1's win back) or keep 67 B and handle
+  unaligned fields explicitly. That is a decision to make with a measurement, not in this phase.
+* **Tests.** `crates/sn-hip/tests/awq_encoding.rs` (the device half, skip-if-no-device/image, and
+  the `sample_rows` contract); `sn-core` gains the no-repack/row-stride test; the dequant/dot/encode
+  unit tests and the bridge tests from B still pass. `cargo test --workspace` green, `cargo clippy
+  --workspace --all-targets` clean.
 
 **D · Kernels (4–6 days).** The six kernels of §7 + registration + `model_shapes`/`dtype_of`.
 Gate: `sn gpu gemm --rows 1,2,4,8` and `sn bench gemm --verify-sweep` report ≥ 150 checks with **0
 failing** on the new type, and the new type's GEMV lands within 5 % of the Q4_K GEMV's achieved
 GB/s (below that, the encoding is not the win the table predicts).
+
+Two things phase C leaves for D. The correctness floor is already in place — `sn gpu dq` proves the
+uploaded bytes mean the same thing on the device as they do in `sn-core::dq`, so a `--verify-sweep`
+failure after D is the kernel's arithmetic or scheduling, not the encoding (`dq_q4_ag` is registered
+in `PHASE5_SPECS`, and `Phase5::resolve` requires it). And the alignment choice §12C spells out:
+67-byte super-blocks are never 4-byte aligned, so either the kernels read bytes, or the type gains a
+padded device stride the way Q6_K's 210 → 224 does (which costs ~19 % of the bytes and most of
+§2.1's win with it). Measure the two GEMV shapes before deciding; `Tools/roofline.py` and
+`Tools/plan-check.py` both read the byte count from `qtypes::props`, so a padded *device* stride
+with an unpadded file stride is a `dq::device_size` change and needs no plan-model change.
 
 **E · End-to-end (2–3 days).** `sn run/serve/chat` on the converted file; re-frozen AWQ golden
 corpus; quality comparison vs the GGUF path; §9's load-time report; docs (`design-plan.md` §1

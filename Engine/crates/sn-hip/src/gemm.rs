@@ -346,6 +346,8 @@ pub struct Phase5 {
     pub read_bw: Kernel,
     pub peak_fma: Kernel,
     pub peak_wmma: Kernel,
+    /// The `q4_ag128` device-side scalar dequantiser (phase C's gate, not a production kernel).
+    pub dq_q4_ag: Kernel,
 }
 
 pub const PHASE5_SPECS: &[(&str, &str)] = &[
@@ -364,6 +366,10 @@ pub const PHASE5_SPECS: &[(&str, &str)] = &[
     ("peak_wmma", "sn_peak_wmma"),
     ("dbg_q4k_lane", "sn_dbg_q4k_lane"),
     ("dbg_args", "sn_dbg_args"),
+    // The phase C encoding oracle for the private AWQ block (`Docs/awq-plan.md` 12C): one thread
+    // per element, no arithmetic to get wrong. Registered like the rest so `Phase5::resolve` refuses
+    // an image built from a source that does not have it.
+    ("dq_q4_ag", "sn_dq_q4_ag"),
 ];
 
 /// Register every Phase 5 kernel under the name the decode program and the bench use.
@@ -410,6 +416,7 @@ impl Phase5 {
             read_bw: g("read_bw")?,
             peak_fma: g("peak_fma_f32")?,
             peak_wmma: g("peak_wmma")?,
+            dq_q4_ag: g("dq_q4_ag")?,
         })
     }
 
@@ -1181,6 +1188,201 @@ pub fn pair_checks(p5: &Phase5, g: &Gguf, ws: &mut WeightSlab, shapes: &[Shape],
         done = true;
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The encoding gate (`Docs/awq-plan.md` 12C): the device's reading of every role's representative
+// tensor against the host scalar oracle. Phase D's gate is "the fast kernel matches the oracle";
+// this one is "the bytes, on the device, mean what the oracle says they mean", with no kernel
+// arithmetic in the middle to hide a wrong nibble order, a wrong block stride, or a wrong
+// `row_bytes`.
+// ---------------------------------------------------------------------------------------------
+
+/// Rows of each representative the gate reads, unless `--rows` says otherwise.
+pub const DQ_ROWS_DEFAULT: usize = 6;
+
+/// The rows of a tensor the gate reads. Rows are the stride, so the two ends come first — a wrong
+/// `row_bytes` is invisible at row 0 and only visible at the last — then the row after the first and
+/// the row before the last (an off-by-one in the row stepping), then the middle, then an even spread
+/// across the tensor until `want` rows are in scope. Never more than `want`, never outside the
+/// tensor, deterministic.
+pub fn sample_rows(n_rows: usize, want: usize) -> Vec<usize> {
+    if n_rows == 0 {
+        return Vec::new();
+    }
+    if want <= 1 {
+        return vec![0];
+    }
+    let mut v: Vec<usize> = vec![0, n_rows - 1];
+    if want >= 3 {
+        v.push(1);
+    }
+    if want >= 4 {
+        v.push(n_rows.saturating_sub(2));
+    }
+    if want >= 5 {
+        v.push(n_rows / 2);
+    }
+    if want > 5 {
+        v.extend((1..=want - 5).map(|i| i * (n_rows - 1) / (want - 4)));
+    }
+    v.retain(|&r| r < n_rows);
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// One `(tensor, row)` the encoding gate read.
+#[derive(Clone, Debug)]
+pub struct DqRow {
+    pub role: String,
+    pub tensor: String,
+    pub type_name: String,
+    pub row: usize,
+    pub values: usize,
+    /// How the device's values were obtained: `device scalar kernel` (a launch of `sn_dq_q4_ag`),
+    /// `device bytes` (a round trip, for the unquantised types the scalar kernel does not decode),
+    /// or `not covered` (a type this gate is not about — phase 5's GEMV checks cover those).
+    pub via: &'static str,
+    /// Elements whose 32-bit pattern differs from the host oracle's. The gate is that this is 0.
+    pub nbad: usize,
+    pub max_abs: f32,
+    pub nmse: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DqReport {
+    pub rows: Vec<DqRow>,
+}
+
+impl DqReport {
+    pub fn failing(&self) -> Vec<&DqRow> {
+        self.rows.iter().filter(|r| r.nbad != 0).collect()
+    }
+    /// Roles actually exercised, in the folded form `awq_ref.py` reports coverage in.
+    pub fn roles(&self) -> Vec<(String, usize, usize, usize)> {
+        let mut m: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
+        for r in &self.rows {
+            if r.via == "not covered" {
+                continue;
+            }
+            let e = m.entry(r.role.clone()).or_insert((0, 0, 0));
+            e.0 += 1;
+            e.1 += r.values;
+            e.2 += r.nbad;
+        }
+        m.into_iter().map(|(k, v)| (k, v.0, v.1, v.2)).collect()
+    }
+    pub fn values(&self) -> usize {
+        self.rows.iter().filter(|r| r.via != "not covered").map(|r| r.values).sum()
+    }
+}
+
+/// Copy `n` f32 back from an arbitrary device address. The weight slab is not the scratch slab, so
+/// this does not go through `WeightSlab::get_f32`.
+fn read_f32(dev: &crate::hip::Device, addr: u64, n: usize) -> Result<Vec<f32>> {
+    let mut raw = vec![0u8; n * 4];
+    hipcheck(
+        "dq readback",
+        dev.api.hipMemcpy.unwrap()(raw.as_mut_ptr() as *mut c_void, addr as *const c_void, raw.len(), crate::hip::MEMCPY_DEVICE_TO_HOST),
+        &dev.api,
+    )?;
+    Ok(raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+}
+
+/// Every shape in `shapes` (the same representatives `sn gpu gemm` benches), dequantised on the
+/// device and compared **bit for bit** with `dq::Mat::dequant_row` on the file's own bytes.
+///
+/// The claim is deliberately not "the values are close": `(q - zp) * f16scale` is exact in f32 and
+/// `sn_dq_q4_ag` performs the same arithmetic as `q4ag_dequant`, so a differing 32-bit pattern is a
+/// defect, not noise. `max_abs`/`nmse` are reported anyway because a failure is much easier to read
+/// when it says whether one element or all of them moved.
+pub fn dq_checks(
+    p5: &Phase5,
+    g: &Gguf,
+    ws: &mut WeightSlab,
+    shapes: &[Shape],
+    dev: &crate::hip::Device,
+    stream: *mut c_void,
+    rows_per_shape: usize,
+) -> Result<DqReport> {
+    ws.rewind();
+    let mut out = Vec::new();
+    for (i, s) in shapes.iter().enumerate() {
+        let t = g.tensor(&s.tensor)?;
+        let waddr = ws.slab.addr() + ws.offsets[i] as u64;
+        // `q4_ag128` needs no device repack (unlike Q6_K's 210 -> 224): the file's bytes *are* the
+        // device layout. If that ever stops being true, this is where the gate says so.
+        if s.dtype == DType::Q4Ag && dq::device_size(t) != t.size as usize {
+            return Err(Error::msg(format!(
+                "{}: q4_ag128 has no device repack, so device_size({}) must equal the file's {} bytes",
+                s.tensor,
+                dq::device_size(t),
+                t.size
+            )));
+        }
+        let m = Mat::by_name(g, &s.tensor)?;
+        let row_bytes = m.row_bytes();
+        let scalar = s.dtype == DType::Q4Ag;
+        let raw_bytes = s.dtype == DType::F32;
+        let via = if scalar {
+            "device scalar kernel"
+        } else if raw_bytes {
+            "device bytes"
+        } else {
+            "not covered"
+        };
+        for &row in &sample_rows(m.ne1, rows_per_shape.max(1)) {
+            let mut want = vec![0f32; m.ne0];
+            m.dequant_row(row, &mut want);
+            let got = if scalar {
+                let off = ws.alloc(m.ne0 * 4)?;
+                ws.scratch.clear_range(&dev.api, off, m.ne0 * 4)?;
+                let grid = [((m.ne0 as u32).div_ceil(GEMV_BLOCK)).min(1024), 1, 1];
+                let mut b = ProgramBuilder::new(dev);
+                b.kernel(
+                    &format!("dq q4_ag {} row {row}", s.role_label()),
+                    &p5.dq_q4_ag,
+                    grid,
+                    0,
+                    &[
+                        Arg::Ptr(waddr),
+                        Arg::Ptr(ws.saddr(off)),
+                        Arg::I32(row as i32),
+                        Arg::I32(1),
+                        Arg::I32(m.ne0 as i32),
+                        Arg::I32(row_bytes as i32),
+                    ],
+                )?;
+                let p = b.finish();
+                p.launch(dev, stream)?;
+                crate::hip::check("dq_checks sync", dev.api.hipStreamSynchronize.unwrap()(stream), &dev.api)?;
+                ws.get_f32(off, m.ne0)?
+            } else if raw_bytes {
+                // No scalar decoder for unquantised types, and none is needed: the claim narrows to
+                // "the bytes that reached the device are the file's bytes at the resolved address",
+                // which is what every elementwise kernel that reads them depends on.
+                read_f32(dev, waddr + (row * row_bytes) as u64, m.ne0)?
+            } else {
+                out.push(DqRow { role: s.role_label(), tensor: s.tensor.clone(), type_name: s.type_name.clone(), row, values: 0, via, nbad: 0, max_abs: 0.0, nmse: 0.0 });
+                continue;
+            };
+            let nbad = got.iter().zip(want.iter()).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            out.push(DqRow {
+                role: s.role_label(),
+                tensor: s.tensor.clone(),
+                type_name: s.type_name.clone(),
+                row,
+                values: m.ne0,
+                via,
+                nbad,
+                max_abs: oracle::max_abs(&got, &want),
+                nmse: oracle::nmse(&got, &want),
+            });
+        }
+        ws.rewind();
+    }
+    Ok(DqReport { rows: out })
 }
 
 fn score_g(name: &str, got: &[f32], want: &[f32], gate: f64) -> Check {

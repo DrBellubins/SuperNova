@@ -938,3 +938,54 @@ extern "C" __global__ void sn_dbg_args(float* __restrict__ out, int k, int n,
         out[6] = (float)gridDim.x;
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// `q4_ag128` — the private AWQ-derived element type (`Docs/awq-plan.md` §6).
+//
+// The fast kernels for this type are phase D. This one is not one of them: it is the **device-side
+// scalar oracle** phase C's gate asks for (`Docs/awq-plan.md` 12C) — one thread per element, byte
+// loads only, no shared memory, no algebraic rearrangement, nothing clever. It exists to answer a
+// question that must be answered before a fast kernel can be trusted: do the bytes that reached the
+// device decode, *on the device*, to exactly the values `sn-core::dq::q4ag_dequant` says they
+// decode to on the host? A GEMV kernel that disagrees with the host oracle can be wrong about the
+// encoding, about the row stride, or about its own arithmetic; this kernel has no arithmetic to be
+// wrong about, so a failure here localises to the first two.
+//
+// Layout is `dq.rs`'s (`Q4AG_*`), re-derived from the checkpoint in `Docs/awq-plan.md` §1.2:
+//   block_q4_ag128 = { qs:u8[64] @0 (128 codes, low nibble of byte i is element 2i),
+//                      scale:f16 @64 (the checkpoint's own f16, copied bit-for-bit),
+//                      zp:u8 @66 (unsigned 0..15 — never the GPTQ -2^(b-1) convention) }
+// so value = (q - zp) * scale and the dequant is exact in f32.
+//
+// Note the stride: a block is 67 bytes, so block `b` of a row starts at 67b and **no** block after
+// the first is 2-byte aligned, let alone 4- or 16-byte aligned. Reading it with byte loads is
+// therefore deliberate, not laziness — the same reason `SN_Q6K_STRIDE` pads 210 to 224 is a
+// *staging* decision, and phase D has to make that decision explicitly for this type (pad to 80 B,
+// or keep 67 B and handle unaligned fields). `row_bytes` arrives as an argument so the gate covers
+// `dq::Mat::row_bytes`'s arithmetic for the new type, not just its nibble order.
+// ---------------------------------------------------------------------------------------------
+#define SN_Q4AG_BLOCK 128
+#define SN_Q4AG_BYTES 67
+#define SN_Q4AG_QS 0
+#define SN_Q4AG_SCALE 64
+#define SN_Q4AG_ZP 66
+
+/// Dequantise `nrows` rows starting at row `row0` of a k-contiguous `q4_ag128` tensor whose rows are
+/// `row_bytes` apart, writing `out` in element order. Grid-stride: the caller may launch any grid.
+extern "C" __global__ void sn_dq_q4_ag(const unsigned char* __restrict__ W, float* __restrict__ out,
+                                       int row0, int nrows, int row_elems, int row_bytes) {
+    const size_t total = (size_t)nrows * (size_t)row_elems;
+    const size_t step = (size_t)gridDim.x * blockDim.x;
+    for (size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x; e < total; e += step) {
+        const size_t r = e / (size_t)row_elems;          // row within this launch
+        const int i = (int)(e % (size_t)row_elems);      // element within the row
+        const unsigned char* b = W + (size_t)(row0 + r) * (size_t)row_bytes
+                                   + (size_t)(i / SN_Q4AG_BLOCK) * SN_Q4AG_BYTES;
+        const int j = i & (SN_Q4AG_BLOCK - 1);
+        const unsigned char qb = b[j >> 1];
+        const int q = (j & 1) ? (qb >> 4) : (qb & 0xF);
+        // Two byte loads, then the device's own f16 -> f32: `f16_to_f32` in `dq.rs` on the host.
+        const unsigned short sh = (unsigned short)b[SN_Q4AG_SCALE] | ((unsigned short)b[SN_Q4AG_SCALE + 1] << 8);
+        out[e] = ((float)q - (float)b[SN_Q4AG_ZP]) * sn_ld_f16(sh);
+    }
+}

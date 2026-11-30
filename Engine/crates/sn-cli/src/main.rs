@@ -37,6 +37,8 @@ usage:
   sn bench fusion [--reps N]               fused mhc_route vs the fork's node sequence (Phase 4)
   sn gpu gemm --model M [--roles]  (--roles: resolve the role table and stop, no launches)                    every GEMV/GEMM shape in the model vs sn-core's dequant (Phase 5)
   sn bench gemm --model M [--gemm-t L]     GEMV bandwidth sweep, auto-pick table, GEMM throughput (Phase 5)
+  sn gpu dq --model M [--rows N] [--samples F]  the q4_ag128 encoding gate: the device's reading of every
+                                         role's representative tensor vs sn-core's dequant (awq-plan 12C)
   sn gpu kernels                           every Phase 4 kernel against its scalar oracle
   sn gpu phase6 --model M                  every cache/recurrence kernel against its scalar oracle
   sn gpu stages --model M --golden ID      replay the decode program one execution at a time and
@@ -309,6 +311,7 @@ fn cmd_gpu(
         Some("kernels") => gpu::cmd_kernels(opt_val),
         Some("route") => gpu::cmd_route(positional, opt_val),
         Some("gemm") => gpu::cmd_gemm(opt_val, false, roles_only),
+        Some("dq") => gpu::cmd_dq(opt_val),
         Some("phase6") => gpu::cmd_phase6(opt_val),
         Some("prefill") => gpu::cmd_prefill(opt_val),
         Some("pfstages") => gpu::cmd_pfstages(positional, opt_val),
@@ -316,8 +319,9 @@ fn cmd_gpu(
         _ => Ok("sn gpu kernels
 sn gpu route --model <gguf> --dump <dir> [--execs 4-11]
 sn gpu gemm  --model <gguf>
+sn gpu dq    --model <image> [--rows N] [--samples <file>]
 sn gpu phase6 --model <gguf>
--sn gpu prefill --model <gguf>
+sn gpu prefill --model <gguf>
 sn gpu stages --model <gguf> --golden <id> [--step N]
 ".into()),
     }

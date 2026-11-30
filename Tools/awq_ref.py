@@ -408,6 +408,10 @@ def main():
     ap.add_argument("--hf", default="/home/justin/Documents/AI/Models/SenseLoop/awq")
     ap.add_argument("--sn", default="Engine/target/release/sn")
     ap.add_argument("--samples", type=int, default=0, help="cap the sample list (default: all)")
+    ap.add_argument("--samples-file",
+                    help="read '<tensor> <row>' pairs from a file (what `sn gpu dq --samples` writes) "
+                         "instead of the built-in ROLES list, so this oracle can be run over exactly "
+                         "the representatives the device gate read")
     ap.add_argument("--min-samples", type=int, default=40)
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
@@ -424,16 +428,31 @@ def main():
     tmp = tempfile.mkdtemp(prefix="awq-ref-")
 
     samples = []
-    for tpl, slots, rows in ROLES:
-        for b in slots:
-            name = tpl.format(b=b) if b is not None else tpl
-            ne = img.tensors.get(name)
-            if ne is None:
-                raise SystemExit(f"{args.image}: has no tensor {name}")
-            n_rows = ne[0][1] if len(ne[0]) > 1 else 1
-            for r in rows:
-                if r < n_rows:
-                    samples.append((name, r))
+    if args.samples_file:
+        # The device gate (`sn gpu dq`, awq-plan 12C) writes the list it read; running the oracle
+        # over the same list is what makes "device == scalar oracle == checkpoint" a chain rather
+        # than two unrelated samples.
+        with open(args.samples_file) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                name, row = line.split()
+                ne = img.tensors.get(name)
+                if ne is None:
+                    raise SystemExit(f"{args.image}: has no tensor {name}")
+                samples.append((name, int(row)))
+    else:
+        for tpl, slots, rows in ROLES:
+            for b in slots:
+                name = tpl.format(b=b) if b is not None else tpl
+                ne = img.tensors.get(name)
+                if ne is None:
+                    raise SystemExit(f"{args.image}: has no tensor {name}")
+                n_rows = ne[0][1] if len(ne[0]) > 1 else 1
+                for r in rows:
+                    if r < n_rows:
+                        samples.append((name, r))
     if args.samples:
         samples = samples[: args.samples]
     if len(samples) < args.min_samples:

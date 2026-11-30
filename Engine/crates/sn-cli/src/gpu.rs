@@ -502,6 +502,98 @@ pub fn cmd_gemm(
     Ok(format!("{out}\ncorrectness: {} checks, {fails} failing\n", checks.len()))
 }
 
+/// `sn gpu dq`: the encoding gate of `Docs/awq-plan.md` 12C. For every role's representative
+/// tensor, dequantise a few rows **on the device** (`sn_dq_q4_ag`, the scalar oracle in the kernel
+/// image, or a byte round trip for the unquantised types) and compare them bit for bit with
+/// `sn-core::dq` reading the file's own bytes. No kernel arithmetic is involved, so a failure
+/// localises to the encoding, the row stride, or the upload — which is everything phase D's fast
+/// kernels would otherwise be blamed for. `--samples <file>` writes the exact `(tensor, row)` list
+/// it read, which is what `Tools/awq-kernel-check.py` feeds to `Tools/awq_ref.py` so the two halves
+/// of the gate cover the same tensors.
+pub fn cmd_dq(opt_val: &dyn Fn(&str) -> Option<String>) -> Result<String> {
+    let path = opt_val("--model").ok_or_else(|| sn_core::Error::msg("dq needs --model <image>"))?;
+    let rows = match opt_val("--rows") {
+        None => sn_hip::gemm::DQ_ROWS_DEFAULT,
+        Some(v) => v.parse::<usize>().map_err(|e| sn_core::Error::msg(format!("--rows: {e}")))?,
+    };
+    let g = Gguf::open(&path)?;
+    let plan = Plan::build(Hyperparams::from_gguf(&g)?)?;
+    let sub = Substrate::open()?;
+    let mut reg = KernelRegistry::new();
+    for p in sn_hip::bench::image_paths() {
+        reg.add_image(&sub.dev, &p)?;
+    }
+    sn_hip::gemm::register_phase5(&sub.dev, &mut reg)?;
+    let p5 = sn_hip::gemm::Phase5::resolve(&reg)?;
+    let shapes = sn_hip::gemm::model_shapes(&g, &plan)?;
+    let prim = shapes.iter().filter(|s| !s.variant).count();
+    let weight_bytes: usize = shapes.iter().map(|s| s.bytes).sum();
+    let mut out = format!(
+        "{}\nmodel: {}\n{} shape entries ({prim} primaries), {weight_bytes} B of representative weights\n",
+        sub.dev.info,
+        path,
+        shapes.len()
+    );
+    let t = sn_hip::program::Timer::new(&sub.dev)?;
+    t.begin(&sub.dev, sub.stream)?;
+    let mut ws = sn_hip::gemm::upload_shapes(&g, &sub.dev, &shapes, 64 << 20)?;
+    out += &format!("uploaded the representatives in {:.2} s\n\n", t.end_ms(&sub.dev, sub.stream)? / 1e3);
+    let rep = sn_hip::gemm::dq_checks(&p5, &g, &mut ws, &shapes, &sub.dev, sub.stream, rows)?;
+
+    out += "device (scalar kernel, or a byte round trip for the unquantised types) vs sn_core::dq\n";
+    out += "on the file's own bytes — the gate is equality of the 32-bit patterns, not a tolerance\n";
+    out += &format!("  {:<7} {:<44} {:>7} {:>7} {:>6} {:>11}  {}\n", "verdict", "tensor", "row", "values", "nbad", "max diff", "via");
+    for r in &rep.rows {
+        out += &format!(
+            "  {:<7} {:<44} {:>7} {:>7} {:>6} {:>11.3e}  {}\n",
+            if r.via == "not covered" { "skip" } else if r.nbad == 0 { "exact" } else { "DIFF" },
+            r.tensor,
+            r.row,
+            r.values,
+            r.nbad,
+            r.max_abs,
+            r.via
+        );
+    }
+    let roles = rep.roles();
+    out += &format!("\nroles covered: {}\n", roles.len());
+    for (role, n, vals, bad) in &roles {
+        out += &format!("  {role:<40} {n:>3} rows  {vals:>9} values  {bad} mismatched\n");
+    }
+    let failing = rep.failing();
+    if rep.values() == 0 {
+        out += "\nnothing was covered: this file has no `q4_ag128` (and no f32) matmul role, so there is\nno encoding here for the device to be checked against. On a Q4_K/Q6_K GGUF the equivalent\ngate is `sn gpu gemm`; on an AWQ image (`sn convert hf`) this command is the phase C gate.\n";
+    }
+    out += &format!(
+        "\n{} rows, {} values, {} roles, {} failing\nGATE 12C (device == host oracle, bit for bit): {}\n",
+        rep.rows.len(),
+        rep.values(),
+        roles.len(),
+        failing.len(),
+        if rep.values() == 0 {
+            "n/a (nothing covered)"
+        } else if failing.is_empty() {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+    );
+    for r in failing.iter().take(20) {
+        out += &format!("  {} row {}: {nbad} of {} values differ ({via})\n", r.tensor, r.row, r.values, nbad = r.nbad, via = r.via);
+    }
+    if let Some(f) = opt_val("--samples") {
+        let body: String = rep
+            .rows
+            .iter()
+            .filter(|r| r.via != "not covered")
+            .map(|r| format!("{}\t{}\n", r.tensor, r.row))
+            .collect();
+        std::fs::write(&f, body).map_err(|e| sn_core::Error::msg(format!("--samples {f}: {e}")))?;
+        out += &format!("sample list written to {f} (for Tools/awq_ref.py --sample-file)\n");
+    }
+    Ok(out)
+}
+
 /// `sn bench fusion`: the fused route against the fork's node sequence.
 pub fn cmd_fusion(opt_val: &dyn Fn(&str) -> Option<String>) -> Result<String> {
     let num = |name: &str, d: usize| -> Result<usize> {

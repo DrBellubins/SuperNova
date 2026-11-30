@@ -893,6 +893,34 @@ mod tests {
     }
 
     #[test]
+    fn q4_ag128_needs_no_device_repack_where_q6_k_does() {
+        // §6 of `Docs/awq-plan.md`: a `q4_ag128` super-block is 67 B and the file's bytes *are* the
+        // device layout — there is no equivalent of the Q6_K 210 -> 224 padding. `gemm::dq_checks`
+        // refuses at runtime if that stops being true; this pins the rule next to the code that
+        // makes the other case real, and it records why the row stride is what the device kernel
+        // receives: `row_bytes` times rows is exactly the tensor, so a row addressing the device
+        // copy cannot drift.
+        for (n0, n1) in [(4096usize, 12288usize), (12288, 4096), (4096, 4096), (8192, 1024), (4096, 64)] {
+            let mut ne = [1u64; 4];
+            ne[0] = n0 as u64;
+            ne[1] = n1 as u64;
+            let size = n0 * n1 / Q4AG_BLOCK * Q4AG_BYTES;
+            let t = TensorInfo { name: "blk.0.q4ag".into(), n_dims: 2, ne, ty: ty::Q4_AG128, offset: 0, size: size as u64, stride: size as u64 };
+            assert_eq!(device_size(&t), size, "q4_ag128 must upload exactly what the file holds");
+            assert_eq!(device_size(&t), t.size as usize);
+            let data = vec![0u8; size];
+            let m = Mat { name: &t.name, ne0: n0, ne1: n1, ty: ty::Q4_AG128, data: &data };
+            assert_eq!(m.row_bytes() * n1, size, "row stride {}/128-block rows must tile the tensor exactly", n0 / Q4AG_BLOCK);
+        }
+        // The contrast, so the difference is not forgotten: Q6_K *is* repacked for the device.
+        let mut ne = [1u64; 4];
+        ne[0] = 4096;
+        ne[1] = 12288;
+        let q6 = TensorInfo { name: "blk.0.q6k".into(), n_dims: 2, ne, ty: ty::Q6_K, offset: 0, size: (4096 * 12288 / QK_K * Q6K_BLOCK) as u64, stride: 0 };
+        assert_eq!(device_size(&q6), 4096 * 12288 / QK_K * Q6K_BLOCK_PADDED);
+    }
+
+    #[test]
     fn q4ag_encode_round_trips_within_half_a_step() {
         // The self-quant path (the MTP block, awq-plan §10). What matters is that the decoder sees
         // the encoder's own block, and that the error stays inside half a quantisation step.

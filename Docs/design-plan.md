@@ -479,10 +479,13 @@ Engine/                       # the cargo workspace (`cargo` runs here, or via `
   crates/sn-serve/            # Phase 10: HTTP/1.1 (over `sn-core::sys`) + the OpenAI surface. No model
                               # logic: it calls `sn-core::{vocab,chat,grammar}` and `sn-hip::driver`
   crates/sn-cli/              # `sn run|dump|ref|info|hip|gpu|bench` + Phase 10 `serve|tokenize|detokenize|chat`
+                              # + `sn convert hf` (awq-plan 12B) and `sn gpu dq` (12C)
   target/hip/                 # build output: the fat binaries + .meta sidecars (gitignored)
 Tools/                        # build-kernels.sh, plan-check.py, roofline.py, golden-check.py,
                               # kernel-check.py, dequant_ref.py, pyref.py, tok/detok/sn-oracle (C);
-                              # Phase 10 adds openai-check.py (the SDK matrix) and chat-ref.c (template oracle)
+                              # Phase 10 adds openai-check.py (the SDK matrix) and chat-ref.c (template oracle);
+                              # the AWQ path adds awq_ref.py + plan-diff.py (awq-plan 12B) and
+                              # awq-kernel-check.py (12C, the device encoding gate)
 Docs/                         # design-plan.md, bench.md, numerics.md, baseline.md, serving.md, golden/ (frozen corpus)
 ```
 
