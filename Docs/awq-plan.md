@@ -393,6 +393,8 @@ mechanical follow-on once S1 proves the encoding. S2 must keep the memory profil
 cannot hold 5.6 GB of checkpoint bytes *and* 4.8 GB of repacked slab at the same time, which rules
 out "bulk-copy the shards, then repack on device" and rules in the existing streaming shape —
 per-tensor host read → repack → one `hipMemcpy`, with a `std::thread` pool over tensors.
+*(Phases B–E ran S1. S2 is specified in full as §12 Phase F, including the one sub-step that is worth
+doing before the rest of it.)*
 
 Both share the same `Model` seam: `tensors()`, `tensor_data(name)`, `kv/config`, `vocab`. Keep the
 GGUF reader as one implementation of it rather than repainting every call site; `sn-hip` only ever
@@ -920,9 +922,81 @@ not the engine.** Building the gate found three real bridge defects and fixed th
   33 % faster with the *current* picker. (4) `sn-core::score`'s `--against` path is the tool for
   re-running the quality comparison whenever the checkpoint question moves.
 
-**F · (Optional) native `Safetensors::open`** to remove the conversion step, once B–E are stable.
-Gate: byte-for-byte agreement between `S2`'s device slab and `S1`'s image for every tensor
-(a re-usable `SN_VERIFY_WEIGHTS`-style check).
+**F · Native safetensors loading — `sn run --model <hf-dir>`, no image (2–3 days).** §5's S2, promoted
+from "optional one-liner" to a phase, because the bridge (B–E) now exists and S2 is what makes the
+encoding useful to an operator rather than a build step. Scope, gates and the honest limits:
+
+* **What it removes.** The 4,852,323,840-byte intermediate (`Engine/target/phase-*/…-AWQ.gguf`), the
+  `sn convert` step, and the risk of running a stale image against a changed checkpoint. The engine
+  reads `model.safetensors.index.json` + `config.json` + `tokenizer.json` and builds the same device
+  slab. Disk: **−4.85 GB per model**. Conversion time is not measured (no timer around `sn convert`);
+  phase E's load trace says the upload itself is 1.15 s, and F's load-trace gate (item 4) is where the
+  read+repack-from-shards cost gets a number.
+* **What it does NOT change, and this is the important line.** Everything `sn convert hf` does after
+  reading a tensor stays: `hf::Namer::manifest()` (role → `Job`), the norm `+1`, `v_head_perm`, the
+  row/`kblk` permutations inside `repack_awq_gemm`, `q4ag_split`, the metadata synthesis. So **F is
+  orthogonal to the §12E blocker** — the two paths would produce the same wrong numbers, because they
+  consume the same weight *values*. F must not be sold as the fix for "the AWQ checkpoint is not the
+  reference model"; §12E's f32/per-role bisection is that fix. What F *does* retire is the small class
+  of defects that live in the *file* — metadata keys, tensor tables, dtype tags, offsets — and those are
+  already gated by `plan-diff.py` and `--verify-sweep`, so the expected finding is "nothing".
+* **What already exists (this is why it is 2–3 days, not a rewrite).** `safetensors::Checkpoint`
+  already opens shards by index and reads **one tensor at a time** (`open`, `info`, `read_into`, `read`,
+  308 lines); `hf::Namer::manifest() -> Vec<Spec>` is the whole role table with its `Job`s; `hf::convert`
+  is the only caller of both, and writing the file is a thin tail of it. `§3`'s table is still the
+  inventory of what has to move behind a seam.
+* **The seams to introduce (ordered by how much they cost).**
+  1. `sn-core::model::Source` — a small trait (`tensors() -> &[TensorInfo]`, `tensor_bytes(role)`,
+     `kv()`, `vocab()`), implemented by `gguf::Gguf` (unchanged) and a new `hf::HfDir`. §5 said this
+     from the start: keep GGUF as *one implementation* rather than repainting `sn-cli`.
+  2. **`Plan::weight_slot(il)`** — §4.1, still the only real model change. `Exec::tensor_block` is
+     GGUF's storage convention (`blk.52…55` for physical 28…31); the checkpoint stores each physical
+     layer once under `layers.{P}`. Resolve names from `Exec::physical` through a per-source rule, and
+     make `tensor_block` a property of the *image* source only. Everything name-built in
+     `sn-hip::{driver,decode,prefill,check}` goes through this.
+  3. `Hyperparams::from_hf(config.json, generation_config.json)` reusing `hf::read_configs`, plus
+     `budget::build` accepting a source whose tensor list comes from the role table (and *reporting*
+     the tensors it ignores — `model.visual.*` 0.912 GB, `mtp/*` when `--draft 0` — instead of the
+     GGUF rule "unattributed tensor ⇒ error").
+  4. `Vocab::from_hf_dir` fed by the existing `hf::read_token_tables` (measured byte-identical to the
+     GGUF's tables and `chat_template.jinja`), so this is plumbing, not parsing.
+  5. `sn-hip::Substrate::upload_weights` gains an `HfDir` branch: `read_into` → `Job` → one
+     `hipMemcpy`, with the `std::thread` pool over tensors. §5's memory constraint still holds and the
+     shape is already right: nothing bulk-copies, the largest single host buffer is `token_embd` /
+     `lm_head` at ~0.53 GB of encoded bytes, and phase E measured peak RSS **4.712 GiB against a
+     4.519 GiB slab** for the image path — an mmap'd shard set has the same profile.
+  6. `SN_VERIFY_WEIGHTS` cannot mean "device bytes == file bytes" for a source that widens (f32 norms,
+     `WidenRows`, `q4ag_split`); re-target it at the `dq::` oracle's values for those roles and keep
+     byte-identity where the bytes really are the file's.
+* **F.0 — the sub-step that *does* serve §12E: `--dequant-f32`.** With a direct source, a `Job`
+  variant that dequantises on load (f32 into the slab, no `q4_ag128`, no split planes) costs one arm in
+  the repack switch. That puts the *encoding* entirely outside the experiment — 24 GB of f32 weights
+  won't fit this card, so scope it per-role (`--dequant-f32 attn_q,ffn_gate,…`), which is exactly the
+  knob §12E's follow-up #1 needs for its per-role bisection. Do this first; it is a few hours and it is
+  the diagnostic, while the rest of F is convenience.
+* **Gates (machine-checkable, in order of cost).**
+  1. *Two paths, one result — CPU only, no GPU, runs in `cargo test`.* For the same checkpoint:
+     `Hyperparams::from_hf(cfg)` equals `Hyperparams::from_gguf(image)` **field by field**; the tensor
+     tables (names, `ne`, `ttype`, byte counts) are set-identical; and for every role the **bytes that
+     would be uploaded** digest identically (SHA-256 of the `Job` output on both paths). This is the
+     gate that makes the rest of F safe: it says F adds no numeric surface at all.
+  2. *Slab digests.* Extend the `SN_VERIFY_WEIGHTS`-style check to compare the device slab per role
+     between `--model <dir>` and `--model <image>`: equal digests, not a tolerance.
+  3. *Logits.* `sn run --model <dir> --ref-tokens 8` against `--model <image>` on the same prompt →
+     NMSE **0**, bit-identical. Stricter than §12E's 1e‑9 on purpose: same bytes, so any difference is
+     a loader bug, not rounding.
+  4. *Budget and memory.* `--verify-sweep` passes on the dir; peak RSS ≤ the image path + 64 MB;
+     `SN_LOAD_TRACE` gains a source column (per shard: bytes read; per role: repack ms) and its totals
+     stay within ±5 % of the image path's.
+  5. *Nothing moved.* `sn gpu gemm --rows 1,2,4,8`, `sn gpu prefill`, `sn gpu phase6` pass against
+     `--model <dir>`; `quant-ab.py <image> <dir>` reports |Δ| < 1 %; `openai-check.py` against
+     `sn serve --model <dir>` gives the same answers as against the image. The GGUF path stays
+     byte-for-byte as today (§13 non-goal).
+* **Deliberate non-goals for F.** No on-device repack (the host loop is measured to keep the copy
+  pipe busy); no reading `model.visual.*`; no bf16 compute; no download/stream-from-Hub; no GGUF
+  re-reading of the image (it stays a debug artifact — and `sn convert` stays, because F.1's image is
+  what `--ref-tokens`/golden gates in this plan compare against).
+
 
 ---
 
