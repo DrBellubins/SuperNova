@@ -36,6 +36,7 @@ pub mod oracle;
 pub mod paths;
 pub mod plan;
 pub mod qtypes;
+pub mod score;
 pub mod sampler;
 pub mod safetensors;
 pub mod stop;

@@ -76,13 +76,37 @@ pub struct Spec {
 
 /// A source tensor in AWQ's `gemm` layout: `qweight [k, n/8]` i32, `qzeros [G, n/8]` i32,
 /// `scales [G, n]` f16 (§1.2a).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct AwqGemmSrc {
     pub qweight: String,
     pub qzeros: String,
     pub scales: String,
     pub k: usize,
     pub n: usize,
+    /// `row_perm[src_column] = destination row`, both counted inside this part (the caller adds the
+    /// concatenation offset). Empty is the identity. It exists because the GGUF this image is
+    /// compared against reads GDN V heads in *tiled* order while the checkpoint stores them grouped
+    /// by K head — see [`v_head_perm`].
+    pub row_perm: Vec<u32>,
+    /// `kblk_perm[destination group] = source group`. Empty is the identity. Only whole 128-element
+    /// groups move: the GDN V permutation is head-aligned and a head is exactly one group here
+    /// (`linear_value_head_dim == AWQ_GROUP`, checked by [`v_group_perm`]).
+    pub kblk_perm: Vec<u32>,
+}
+
+/// Which GDN head reorder a role's rows or columns need (`v_head_perm`). A role, not a tensor: the
+/// reference converter decides it by name, and the AWQ packing must not change the answer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Gdn {
+    None,
+    /// `in_proj_qkv`: rows `[q, k, v]`, only `v` moves.
+    QkvRows,
+    /// `in_proj_z`: every row is a value row.
+    VRows,
+    /// `out_proj`: the input dimension is the value dimension.
+    VCols,
+    /// `in_proj_a` / `in_proj_b`: one row per value head.
+    BetaRows,
 }
 
 #[derive(Clone, Debug)]
@@ -104,6 +128,13 @@ pub enum Job {
     Copy { src: String, dtype: String },
     /// Widen bf16/f16/i32 to f32 element by element.
     Widen { parts: Vec<String>, dtype: String },
+    /// Widen, then add 1. Every norm weight of this architecture: the checkpoint stores the
+    /// un-shifted delta and the reference file (and therefore `forward.rs`'s rmsnorm) stores
+    /// `1 + delta`. See [`Namer::norm`].
+    WidenAdd1 { src: String, dtype: String },
+    /// Widen, then reorder fixed-size rows of each source (and concatenate the parts). The GDN conv
+    /// taps and the beta/alpha rows, which the reference file keeps in tiled V-head order.
+    WidenRows { parts: Vec<String>, dtype: String, row_elems: usize, perms: Vec<Vec<u32>> },
     /// Self-quantize an unquantized source (the draft block, §10).
     Quantize { src: String, dtype: String },
     /// The GDN per-head vectors (`A_log`, `dt_bias`): widened, *transposed*, and for `A_log` also
@@ -220,7 +251,7 @@ impl<'a> Namer<'a> {
                 n_dims: 2,
                 ty: ty::Q4_AG128,
                 job: Job::AwqGemm {
-                    parts: vec![AwqGemmSrc { qweight: qw, qzeros: qz, scales: sc, k, n }],
+                    parts: vec![AwqGemmSrc { qweight: qw, qzeros: qz, scales: sc, k, n, ..Default::default() }],
                 },
             }))
         } else if ck.has(&format!("{base}.weight")) {
@@ -272,7 +303,7 @@ impl<'a> Namer<'a> {
                 }
                 k = kk;
                 n += nn;
-                parts.push(AwqGemmSrc { qweight: qw, qzeros: qz, scales: sc, k: kk, n: nn });
+                parts.push(AwqGemmSrc { qweight: qw, qzeros: qz, scales: sc, k: kk, n: nn, ..Default::default() });
             } else if ck.has(&format!("{base}.weight")) {
                 let src = format!("{base}.weight");
                 let info = ck.info(&src)?;
@@ -320,6 +351,102 @@ impl<'a> Namer<'a> {
         }
     }
 
+    /// A norm weight, in the convention this engine and the reference file use.
+    ///
+    /// The checkpoint stores the *delta* around 1 and the GGUF stores `1 + delta`: the fork's
+    /// converter writes `data_torch + 1` for every `*norm.weight` except
+    /// `linear_attn.norm.weight` (`conversion/qwen.py`, in `modify_tensors`, just above the GDN
+    /// reorders). Measured on the two files: `blk.3.attn_q_norm.weight` is exactly `hf + 1`, and
+    /// `blk.1.ssm_norm.weight` — the one the rule excludes — is exactly `hf`. Getting this wrong is
+    /// not a rounding difference: every rmsnorm in the model is off by one, and the model emits
+    /// uniform garbage (`Docs/awq-plan.md` §12E).
+    fn norm(&self, ck: &Checkpoint, base: String, role: &str, out_name: String) -> Result<Option<Spec>> {
+        // A base name, not a source name: like `weight`, this reads `<base>.weight`.
+        let hf = format!("{base}.weight");
+        if !ck.has(&hf) {
+            return Ok(None);
+        }
+        let info = ck.info(&hf)?;
+        let ne = engine_dims(&info.shape)?;
+        let n_dims = ne.iter().filter(|&&x| x != 1).count() as u32;
+        Ok(Some(Spec {
+            name: out_name,
+            role: role.to_string(),
+            ne,
+            n_dims,
+            ty: ty::F32,
+            job: Job::WidenAdd1 { src: hf, dtype: info.dtype.clone() },
+        }))
+    }
+
+    /// The four GDN roles whose rows or columns the reference converter reorders into tiled V-head
+    /// order (`v_head_perm`). Applied on top of [`Self::weight`]/[`Self::weight_pair`], which have
+    /// already decided the element type: the reorder is a property of the *role*, not of the packing.
+    fn gdn(&self, spec: Option<Spec>, what: Gdn) -> Option<Spec> {
+        let mut s = spec?;
+        let hp = &self.plan.hp.dims;
+        match (&mut s.job, what) {
+            // in_proj_qkv: rows [q, k, v] with only v moved; in_proj_z: every row is v.
+            (Job::AwqGemm { parts }, Gdn::QkvRows) if parts.len() == 2 => {
+                parts[0].row_perm = self.v_row_perm(2 * hp.n_k_heads * hp.d_k);
+                parts[1].row_perm = self.v_row_perm(0);
+            }
+            (Job::AwqGemm { parts }, Gdn::VRows) => {
+                for p in parts.iter_mut() {
+                    p.row_perm = self.v_row_perm(0);
+                }
+            }
+            (Job::AwqGemm { parts }, Gdn::VCols) => {
+                for p in parts.iter_mut() {
+                    p.kblk_perm = v_group_perm(hp);
+                }
+            }
+            // in_proj_a / in_proj_b: one row per value head. Each row is the whole input dimension,
+            // because the role is a matmul and `weight` already decided the memory order is k-major.
+            (Job::Widen { parts, dtype }, Gdn::BetaRows) => {
+                let perm = v_head_perm(hp, 1);
+                s.job = Job::WidenRows {
+                    parts: parts.clone(),
+                    dtype: dtype.clone(),
+                    row_elems: self.plan.hp.n_embd,
+                    perms: parts.iter().map(|_| perm.clone()).collect(),
+                };
+            }
+            (Job::AwqGemm { parts }, Gdn::BetaRows) => {
+                for p in parts.iter_mut() {
+                    p.row_perm = invert(&v_head_perm(hp, 1));
+                }
+            }
+            _ => {}
+        }
+        Some(s)
+    }
+
+    /// `v_head_perm` in the direction the AWQ repack writes with, prefixed by the identity for the
+    /// q/k rows of `in_proj_qkv`.
+    fn v_row_perm(&self, prefix: usize) -> Vec<u32> {
+        v_row_perm(&self.plan.hp.dims, prefix)
+    }
+
+    /// The conv taps: `[d_qk + d_inner, d_conv]` channels, of which only the value channels move.
+    fn gdn_conv(&self, spec: Option<Spec>) -> Option<Spec> {
+        let mut s = spec?;
+        if let Job::Widen { parts, dtype } = &s.job {
+            let prefix = 2 * self.plan.hp.dims.n_k_heads * self.plan.hp.dims.d_k;
+            // Absolute row indices: `v_head_perm` counts inside the value region, the conv table
+            // counts over the whole [q, k, v] channel axis.
+            let mut perm: Vec<u32> = (0..prefix as u32).collect();
+            perm.extend(v_head_perm(&self.plan.hp.dims, self.plan.hp.dims.d_v).iter().map(|p| p + prefix as u32));
+            s.job = Job::WidenRows {
+                parts: parts.clone(),
+                dtype: dtype.clone(),
+                row_elems: self.plan.hp.d_conv,
+                perms: vec![perm],
+            };
+        }
+        Some(s)
+    }
+
     /// Every tensor for one physical block, in the order the plan will ask for them.
     fn add_block(&self, specs: &mut Vec<Spec>, slot: usize, recurrent: bool, mhc: bool) -> Result<()> {
         let out = |role: &str, kind: &str| -> String {
@@ -337,31 +464,43 @@ impl<'a> Namer<'a> {
             };
         }
 
-        add!(self.weight(self.main, &self.hf_base(slot, "input_layernorm"), "attn_norm", out("attn_norm", "weight"))?);
-        add!(self.weight(
+        add!(self.norm(self.main, self.hf_base(slot, "input_layernorm"), "attn_norm", out("attn_norm", "weight"))?);
+        add!(self.norm(
             self.main,
-            &self.hf_base(slot, "post_attention_layernorm"),
+            self.hf_base(slot, "post_attention_layernorm"),
             "post_attention_norm",
             out("post_attention_norm", "weight"),
         )?);
 
         if recurrent {
-            add!(self.weight_pair(
-                self.main,
-                [self.hf_base(slot, "linear_attn.in_proj_qkv"), self.hf_base(slot, "linear_attn.in_proj_z")],
-                "attn_qkv_gate",
-                out("attn_qkv_gate", "weight"),
-            )?);
-            add!(self.weight(self.main, &self.hf_base(slot, "linear_attn.out_proj"), "ssm_out", out("ssm_out", "weight"))?);
-            add!(self.weight_pair(
-                self.main,
-                [self.hf_base(slot, "linear_attn.in_proj_a"), self.hf_base(slot, "linear_attn.in_proj_b")],
-                "ssm_beta_alpha",
-                out("ssm_beta_alpha", "weight"),
-            )?);
-            // conv1d: HF `[d_inner, 1, d_conv]`, engine `[d_conv, d_inner]` — the same memory order,
-            // so this is a `Copy`/`Widen` with the dims reversed (§1.3).
-            add!(self.weight(self.main, &self.hf_base(slot, "linear_attn.conv1d"), "ssm_conv1d", out("ssm_conv1d", "weight"))?);
+            add!(self.gdn(
+                self.weight_pair(
+                    self.main,
+                    [self.hf_base(slot, "linear_attn.in_proj_qkv"), self.hf_base(slot, "linear_attn.in_proj_z")],
+                    "attn_qkv_gate",
+                    out("attn_qkv_gate", "weight"),
+                )?,
+                Gdn::QkvRows,
+            ));
+            add!(self.gdn(
+                self.weight(self.main, &self.hf_base(slot, "linear_attn.out_proj"), "ssm_out", out("ssm_out", "weight"))?,
+                Gdn::VCols,
+            ));
+            add!(self.gdn(
+                self.weight_pair(
+                    self.main,
+                    [self.hf_base(slot, "linear_attn.in_proj_a"), self.hf_base(slot, "linear_attn.in_proj_b")],
+                    "ssm_beta_alpha",
+                    out("ssm_beta_alpha", "weight"),
+                )?,
+                Gdn::BetaRows,
+            ));
+            // conv1d: HF `[d_inner, 1, d_conv]`, engine `[d_conv, d_inner]` — the same memory order
+            // *except* for the value channels, which the reference file keeps in tiled V-head order
+            // (§1.3, and `gdn_conv`).
+            add!(self.gdn_conv(
+                self.weight(self.main, &self.hf_base(slot, "linear_attn.conv1d"), "ssm_conv1d", out("ssm_conv1d", "weight"))?,
+            ));
             add!(self.weight(self.main, &self.hf_base(slot, "linear_attn.norm"), "ssm_norm", out("ssm_norm", "weight"))?);
             add!(self.param(self.main, self.hf_base(slot, "linear_attn.A_log"), "ssm_a", slot)?);
             add!(self.param(self.main, self.hf_base(slot, "linear_attn.dt_bias"), "ssm_dt.bias", slot)?);
@@ -375,7 +514,7 @@ impl<'a> Namer<'a> {
                 add!(self.weight(self.main, &self.hf_base(slot, suffix), role, out(role, "weight"))?);
             }
             for (role, suffix) in [("attn_q_norm", "self_attn.q_norm"), ("attn_k_norm", "self_attn.k_norm")] {
-                add!(self.weight(self.main, &self.hf_base(slot, suffix), role, out(role, "weight"))?);
+                add!(self.norm(self.main, self.hf_base(slot, suffix), role, out(role, "weight"))?);
             }
         }
 
@@ -448,6 +587,10 @@ impl<'a> Namer<'a> {
                 ty: if quant { ty::Q4_AG128 } else { ty::F32 },
                 job: if quant {
                     Job::Quantize { src, dtype: info.dtype.clone() }
+                } else if role.ends_with("norm") {
+                    // The draft block's norms follow the trunk's (+1), and the draft path reads them
+                    // the same way (`Namer::norm`).
+                    Job::WidenAdd1 { src, dtype: info.dtype.clone() }
                 } else {
                     Job::Widen { parts: vec![src], dtype: info.dtype.clone() }
                 },
@@ -552,6 +695,7 @@ impl<'a> Namer<'a> {
                         scales: "lm_head.scales".into(),
                         k: head.0,
                         n: head.1,
+                        ..Default::default()
                     }],
                 },
             });
@@ -567,7 +711,7 @@ impl<'a> Namer<'a> {
                 ne,
                 n_dims,
                 ty: ty::F32,
-                job: Job::Widen { parts: vec![hf.to_string()], dtype: info.dtype.clone() },
+                job: Job::WidenAdd1 { src: hf.to_string(), dtype: info.dtype.clone() },
             });
         }
 
@@ -661,22 +805,32 @@ fn repack_awq_gemm(part: &AwqGemmSrc, src: &[u8], qz: &[u8], sc: &[u8], dst: &mu
     debug_assert_eq!(src.len(), k * src_words * 4);
     debug_assert_eq!(qz.len(), groups * src_words * 4);
     debug_assert_eq!(sc.len(), groups * n * 2);
+    let dst_row = |src_col: usize| -> usize {
+        if part.row_perm.is_empty() {
+            src_col
+        } else {
+            part.row_perm[src_col] as usize
+        }
+    };
     for gi in 0..groups {
+        // Which *source* group supplies this destination group (a whole-group move, see the field
+        // comment on `AwqGemmSrc`).
+        let sg = if part.kblk_perm.is_empty() { gi } else { part.kblk_perm[gi] as usize };
         for jj in 0..src_words {
             let q0 = jj * 8; // first of the eight output columns this word covers
             for ki in 0..AWQ_GROUP {
                 let word = u32::from_le_bytes([
-                    src[((gi * AWQ_GROUP + ki) * src_words + jj) * 4],
-                    src[((gi * AWQ_GROUP + ki) * src_words + jj) * 4 + 1],
-                    src[((gi * AWQ_GROUP + ki) * src_words + jj) * 4 + 2],
-                    src[((gi * AWQ_GROUP + ki) * src_words + jj) * 4 + 3],
+                    src[((sg * AWQ_GROUP + ki) * src_words + jj) * 4],
+                    src[((sg * AWQ_GROUP + ki) * src_words + jj) * 4 + 1],
+                    src[((sg * AWQ_GROUP + ki) * src_words + jj) * 4 + 2],
+                    src[((sg * AWQ_GROUP + ki) * src_words + jj) * 4 + 3],
                 ]);
                 let kk = gi * AWQ_GROUP + ki;
                 let byte = (kk % AWQ_GROUP) / 2;
                 let shift = 4 * (kk % 2);
                 for c in 0..8 {
                     let nib = (word >> (4 * c)) & 0xF;
-                    let j = n_off + q0 + c;
+                    let j = n_off + dst_row(q0 + c);
                     let row = j * (groups * Q4AG_BYTES);
                     dst[row + gi * Q4AG_BYTES + Q4AG_QS + byte] &= !(0xFu8 << shift);
                     dst[row + gi * Q4AG_BYTES + Q4AG_QS + byte] |= (nib as u8) << shift;
@@ -686,17 +840,17 @@ fn repack_awq_gemm(part: &AwqGemmSrc, src: &[u8], qz: &[u8], sc: &[u8], dst: &mu
         // The per-group scale and zero point, once per output column.
         for jj in 0..src_words {
             let zword = u32::from_le_bytes([
-                qz[(gi * src_words + jj) * 4],
+                qz[(sg * src_words + jj) * 4],
                 qz[(gi * src_words + jj) * 4 + 1],
                 qz[(gi * src_words + jj) * 4 + 2],
                 qz[(gi * src_words + jj) * 4 + 3],
             ]);
             for c in 0..8 {
                 let jc = jj * 8 + c;
-                let row = (n_off + jc) * (groups * Q4AG_BYTES);
+                let row = (n_off + dst_row(jc)) * (groups * Q4AG_BYTES);
                 let b = row + gi * Q4AG_BYTES;
                 let sh = u16::from_le_bytes([
-                    sc[(gi * n + jc) * 2],
+                    sc[(sg * n + jc) * 2],
                     sc[(gi * n + jc) * 2 + 1],
                 ]);
                 dst[b + Q4AG_SCALE] = (sh & 0xFF) as u8;
@@ -772,7 +926,7 @@ fn repack_gdn_vector(dtype: &str, src: &[u8], exp_negate: bool, groups: usize, d
         let j = (i % groups) * per + i / groups;
         let mut v = f32::from_le_bytes(flat[j * 4..][..4].try_into().unwrap());
         if exp_negate {
-            v = -v.exp();
+            v = -((v as f64).exp() as f32);
         }
         dst[i * 4..][..4].copy_from_slice(&v.to_le_bytes());
     }
@@ -790,6 +944,94 @@ fn repack_widen(dtype: &str, parts: &[&[u8]], dst: &mut [u8]) -> Result<()> {
         Error::msg(format!("repack_widen: {dtype} produced {o} elements into a {}-byte destination", dst.len()))
     );
     Ok(())
+}
+
+/// Widen, then add 1: the norm convention of this architecture. `repack_widen` has already written
+/// f32, so this is an in-place pass over the destination.
+fn repack_widen_add1(dtype: &str, parts: &[&[u8]], dst: &mut [u8]) -> Result<()> {
+    repack_widen(dtype, parts, dst)?;
+    for w in dst.chunks_exact_mut(4) {
+        w.copy_from_slice(&(f32::from_le_bytes([w[0], w[1], w[2], w[3]]) + 1.0).to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Widen each part, then reorder its rows of `row_elems` elements, and concatenate. Used for the
+/// GDN conv taps (a channel permutation) and the beta/alpha rows (one element each).
+fn repack_widen_rows(dtype: &str, parts: &[&[u8]], row: usize, perms: &[&[u32]], dst: &mut [u8]) -> Result<()> {
+    let mut o = 0usize; // f32 elements written
+    for (p, perm) in parts.iter().zip(perms.iter()) {
+        let esz = crate::safetensors::elem_size(dtype).unwrap_or(4);
+        let rows = p.len() / esz / row;
+        require!(
+            perm.is_empty() || perm.len() == rows,
+            Error::msg(format!("repack_widen_rows: a {rows}-row permutation of length {}", perm.len()))
+        );
+        let mut tmp = vec![0u8; row * esz];
+        for r in 0..rows {
+            let src = if perm.is_empty() { r } else { perm[r] as usize };
+            tmp.copy_from_slice(&p[src * row * esz..(src + 1) * row * esz]);
+            widen_into(dtype, &tmp, &mut dst[(o + r * row) * 4..]);
+        }
+        o += rows * row;
+    }
+    require!(
+        o * 4 == dst.len(),
+        Error::msg(format!("repack_widen_rows: produced {o} elements into a {}-byte destination", dst.len()))
+    );
+    Ok(())
+}
+
+/// The inverse of a permutation, for the tables `repack_awq_gemm` (source -> destination) needs.
+fn invert(p: &[u32]) -> Vec<u32> {
+    let mut inv = vec![0u32; p.len()];
+    for (d, s) in p.iter().enumerate() {
+        inv[*s as usize] = d as u32;
+    }
+    inv
+}
+
+/// The GDN V-head reorder the reference converter applies (`conversion/qwen.py::_reorder_v_heads`):
+/// the checkpoint stores value heads **grouped by key head** — `(key_head, value_head_within_key,
+/// channel)` — and the GGUF (and this engine) reads them **tiled** — `(value_head_within_key,
+/// key_head, channel)`. Returns a `perm[destination] = source` table over `n_v_heads * head` rows;
+/// with `head = 1` it is the same permutation over the heads themselves (A_log, dt_bias, beta/alpha).
+fn v_head_perm(hp: &crate::plan::Dims, head: usize) -> Vec<u32> {
+    let (nk, nv) = (hp.n_k_heads, hp.n_v_heads);
+    let per = nv / nk.max(1);
+    let mut p = vec![0u32; nv * head];
+    for g in 0..nk {
+        for i in 0..per {
+            for d in 0..head {
+                p[(i * nk + g) * head + d] = ((g * per + i) * head + d) as u32;
+            }
+        }
+    }
+    p
+}
+
+/// `v_head_perm` lifted from heads-of-`AWQ_GROUP` weights to AWQ *groups*: valid exactly when a
+/// value head is one group wide, which is what `linear_value_head_dim == 128` means here.
+fn v_group_perm(hp: &crate::plan::Dims) -> Vec<u32> {
+    assert_eq!(
+        hp.d_v, AWQ_GROUP,
+        "the out_proj k-axis permutation needs value heads to be one AWQ group wide"
+    );
+    v_head_perm(hp, 1)
+}
+
+/// The identity for the key/query part of a GDN row axis, followed by the V reorder: the row axis of
+/// `in_proj_qkv` is `[q, k, v]` and only `v` moves (`conversion/qwen.py`, same function).
+fn v_row_perm(hp: &crate::plan::Dims, prefix: usize) -> Vec<u32> {
+    let v = v_head_perm(hp, hp.d_v);
+    // Invert to `perm[source] = destination`, the direction `repack_awq_gemm` writes with.
+    let mut inv = vec![0u32; v.len()];
+    for (d, s) in v.iter().enumerate() {
+        inv[*s as usize] = (prefix + d) as u32;
+    }
+    let mut p: Vec<u32> = (0..prefix as u32).collect();
+    p.extend(inv);
+    p
 }
 
 fn decode_count(dtype: &str, bytes: usize) -> usize {
@@ -1167,10 +1409,13 @@ pub fn convert(
             Job::Copy { src, .. } | Job::Quantize { src, .. } | Job::GdnVector { src, .. } => {
                 used.insert(src);
             }
-            Job::Widen { parts, .. } => {
+            Job::Widen { parts, .. } | Job::WidenRows { parts, .. } => {
                 for p in parts {
                     used.insert(p);
                 }
+            }
+            Job::WidenAdd1 { src, .. } => {
+                used.insert(src);
             }
         }
     }
@@ -1392,6 +1637,25 @@ fn do_spec(
             let n = crate::qtypes::n_elements(&spec.ne) as usize;
             let mut dst = vec![0u8; n * 4];
             repack_widen(dtype, &refs, &mut dst)?;
+            Ok((dst, 0.0))
+        }
+        Job::WidenAdd1 { src, dtype } => {
+            let b = ck(src)?.read(src)?;
+            let n = crate::qtypes::n_elements(&spec.ne) as usize;
+            let mut dst = vec![0u8; n * 4];
+            repack_widen_add1(dtype, &[b.as_slice()], &mut dst)?;
+            Ok((dst, 0.0))
+        }
+        Job::WidenRows { parts, dtype, row_elems, perms } => {
+            let mut bufs = Vec::with_capacity(parts.len());
+            for p in parts {
+                bufs.push(ck(p)?.read(p)?);
+            }
+            let refs: Vec<&[u8]> = bufs.iter().map(|b| b.as_slice()).collect();
+            let pl: Vec<&[u32]> = perms.iter().map(|p| p.as_slice()).collect();
+            let n = crate::qtypes::n_elements(&spec.ne) as usize;
+            let mut dst = vec![0u8; n * 4];
+            repack_widen_rows(dtype, &refs, *row_elems, &pl, &mut dst)?;
             Ok((dst, 0.0))
         }
         Job::GdnVector { src, dtype, exp_negate, groups } => {

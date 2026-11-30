@@ -268,6 +268,69 @@ pub struct Substrate {
     /// unmapped offset is the right answer.
     weight_map: std::collections::HashMap<u64, u64>,
     weights_padded: bool,
+    /// The `SN_LOAD_TRACE=1` table from the last weight upload (empty unless it was asked for).
+    load_report: String,
+}
+
+/// One row of the `SN_LOAD_TRACE=1` report: what one element type cost to stage and copy at open
+/// time (`Docs/awq-plan.md` §9, risk 6). Grouped by element type rather than by tensor because that
+/// is where the cost actually differs — the repack is a property of the encoding, not of the tensor.
+#[derive(Default)]
+struct LoadTrace {
+    rows: Vec<(String, usize, usize, usize, f64)>, // (type, tensors, file B, device B, seconds)
+}
+
+impl LoadTrace {
+    fn add(&mut self, ty: String, file_bytes: usize, dev_bytes: usize, secs: f64) {
+        if let Some(r) = self.rows.iter_mut().find(|r| r.0 == ty) {
+            r.1 += 1;
+            r.2 += file_bytes;
+            r.3 += dev_bytes;
+            r.4 += secs;
+        } else {
+            self.rows.push((ty, 1, file_bytes, dev_bytes, secs));
+        }
+    }
+
+    fn render(&self, path: &str, slab: usize) -> String {
+        // Peak RSS from the kernel's own high-water mark, not a sampling estimate: the argument this
+        // report exists to settle is whether streaming the repack per tensor keeps host memory flat.
+        let rss = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("VmHWM:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .map(|kb| crate::human(kb.parse::<usize>().unwrap_or(0) * 1024))
+            })
+            .unwrap_or_else(|| "n/a".into());
+        let mut out = format!("load trace ({path}):\n");
+        let (mut tf, mut td, mut ts) = (0usize, 0usize, 0f64);
+        for (ty, n, f, d, s) in &self.rows {
+            out += &format!(
+                "  {:<10} {:>4} tensors  {:>13} B file  {:>13} B device  {:>7.1} ms\n",
+                ty,
+                n,
+                crate::human(*f),
+                crate::human(*d),
+                s * 1e3
+            );
+            tf += f;
+            td += d;
+            ts += s;
+        }
+        out += &format!(
+            "  {:<10} {:>4}          {:>13} B file  {:>13} B device  {:>7.1} ms\n  slab {}  peak RSS {}\n",
+            "total",
+            self.rows.iter().map(|r| r.1).sum::<usize>(),
+            crate::human(tf),
+            crate::human(td),
+            ts * 1e3,
+            crate::human(slab),
+            rss
+        );
+        out
+    }
 }
 
 impl Substrate {
@@ -301,6 +364,7 @@ impl Substrate {
             data_start: 0,
             weight_map: std::collections::HashMap::new(),
             weights_padded: false,
+            load_report: String::new(),
         })
     }
 
@@ -325,6 +389,11 @@ impl Substrate {
     /// a second 2 GB pass over the slab at open time and a second resident copy; staging during the
     /// upload costs one host buffer the size of the largest Q6_K tensor and no extra device bytes.
     pub fn upload_weights(&mut self, g: &Gguf) -> Result<usize> {
+        // `SN_LOAD_TRACE=1` (§9's load-time report, awq-plan risk 6): per-encoding bytes and ms, and
+        // the process's peak RSS. Off by default, because it is a measurement instrument and it costs
+        // a clock read per tensor.
+        let trace = std::env::var("SN_LOAD_TRACE").is_ok();
+        let mut rep = LoadTrace::default();
         let align = g.alignment.max(32);
         let data = g.data_section();
         // Pass 1: the device layout. Same order as the file, same alignment rule, Q6_K rows grown.
@@ -354,6 +423,7 @@ impl Substrate {
         for (t, (goff, doff, size)) in g.tensors().iter().zip(plan.iter()) {
             let src = &data[*goff as usize..*goff as usize + t.size as usize];
             let dst = unsafe { base.add(*doff as usize) } as *mut c_void;
+            let t0 = std::time::Instant::now();
             if t.ty == sn_core::qtypes::ty::Q6_K {
                 let mut pad = vec![0u8; *size];
                 sn_core::dq::q6k_pad(src, &mut pad)?;
@@ -383,6 +453,12 @@ impl Substrate {
                 // One entry per moved tensor: 490 lookups at open time, none in a decode loop.
                 map.insert(*goff, *doff);
             }
+            if trace {
+                rep.add(sn_core::qtypes::name(t.ty), t.size as usize, *size, t0.elapsed().as_secs_f64());
+            }
+        }
+        if trace {
+            self.load_report = rep.render(&g.path().to_string_lossy(), total);
         }
         self.data_start = g.data_start;
         let len = slab.len();
@@ -390,6 +466,12 @@ impl Substrate {
         self.weight_map = map;
         self.weights_padded = true;
         Ok(len)
+    }
+
+    /// The `SN_LOAD_TRACE=1` report from the last [`Self::upload_weights`]; empty when the variable
+    /// was not set. `sn run` prints it after its own one-line weight summary.
+    pub fn load_report(&self) -> &str {
+        &self.load_report
     }
 
     /// The Phase 3 contract: the data section verbatim, one allocation, one copy, every address

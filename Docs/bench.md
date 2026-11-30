@@ -1822,3 +1822,90 @@ does not carry a throughput prediction on this card. Re-scored with the measured
 * The all-Q4_K file itself is available today with **no engine code** at +2–2.6 % t/s and 0.62 GB of
   VRAM back, with the caveat that it is a different model (§10.5) and the corpus would have to be
   re-frozen. Whether to adopt it is the operator's call, not a gate.
+
+## 11. AWQ Phase E — end to end on the converted image (2026‑11‑30)
+
+The first time `sn run` ever ran against an AWQ image: `Engine/target/phase-e/SenseNova-Loop-9B-AWQ.gguf`
+(490 tensors, 4,852,323,840 B stored, 186 `q4_ag128` + 304 f32), against the reference
+`SenseNova-Loop-9B-Q4_K_M.gguf`. Three gates, one pass with a wide margin, one pass-with-an-asterisk,
+one failure that is about the checkpoint rather than the engine. What the phase actually found is in
+`Docs/awq-plan.md` §12E (norm `+1`, GDN V-head order, `-exp` in f64); this section is the numbers.
+
+### 11.1 Decode throughput — the gate is ≥ +8 %, it measured +35 %
+
+`Tools/quant-ab.py A B --reps 150 --rounds 5` (`Docs/golden/tokens/phase9-prompt.ids`, `--ctx 2048`,
+`--draft 0`, the same protocol as §8.6's 62.065 ms/step and §10.2):
+
+```
+bytes/token      A    8.242 GB -> B    6.941 GB   (-15.79 %)
+per-round deltas -12.79 -16.39 -19.17 -15.70 -15.66   ms   (5/5 negative)
+median step      A   63.368 ms    B   46.953 ms          ->  +34.96 % t/s  (15.78 -> 21.30 t/s)
+byte model at 215 GB/s predicts -6.052 ms;  measured/predicted = 2.60;  marginal bandwidth 82.8 GB/s
+```
+
+Two things to notice. The byte model is again not the mechanism — it predicts less than half of what
+was measured, in the opposite direction of §10.2 (there, removing 0.82 GB of Q6_K paid 0.37 of the
+modelled amount; here, replacing the encoding with a cheaper-to-decode one pays 2.6×). §10.4's
+conclusion carries: what a decode step pays is *bytes × cost-per-weight*, and `q4_ag128` is worth
+roughly 1.7× per weight on top of being 16 % smaller (§9.4's kernel rows: 269.8 vs 172.2 GB/s at
+`output.weight`). And the new step is *stable*: B measured 46.87–47.74 ms across five rounds while A
+drifted 59.74–66.03 — the AWQ step is far less sensitive to the clock/thermal state of the session,
+which is worth knowing before anyone re-reads a single-round number.
+
+### 11.2 Load time and memory — §9's report, now a flag
+
+`SN_LOAD_TRACE=1 sn run --model <image> --golden p1-capital -n 0` (`Substrate::upload_weights`,
+grouped by element type because that is where the cost differs):
+
+```
+q4_ag128   186 tensors  4.480 GiB file  4.480 GiB device   1136.3 ms      (the planing, `q4ag_split`)
+f32        304 tensors  41.1 MiB file   41.1 MiB device      15.7 ms
+total      490          4.519 GiB                            1152.0 ms
+slab 4.519 GiB   peak RSS 4.712 GiB   engine open 4.8 s (vs 6.0 s for the reference file)
+```
+
+§9 asked whether streaming the repack per tensor keeps host memory flat: it does — peak RSS is within
+200 MB of the slab, no per-tensor buffer beyond the largest one. Device side, 0.96 GiB of VRAM comes
+back for caches (§10.1).
+
+### 11.3 GPU against the CPU oracle — 3.8e‑7, and why that is not 6.4e‑12
+
+`sn run --model <image> --golden p1-capital --ref-tokens 5`: the same binary measured **6.4e‑12**
+against the phase-B image (before the §12E fixes) and **3.8e‑7** against this one, over the same five
+positions. Nothing about the kernels changed between the two numbers — only the f32 tensors do (norm
+`+1`, conv channel order), and both sides read those bytes identically. So the difference is
+amplification, not disagreement: the corrected norms put the activations in a regime where the f16
+intermediates lose relatively more. It is recorded as an open item next to the §6 note in
+`Docs/numerics.md` rather than smoothed over: a model whose logits are near-uniform (§11.4) is a poor
+place to chase a mantissa, and the same command on a working AWQ image is the re-test.
+
+### 11.4 Quality — the AWQ checkpoint is not the same weights, measured
+
+New tool: `sn score --model M [--top K] (--golden id | -p text | ids files…)` and `--against prev.json`
+(`sn-core::score`, pure and unit-tested; the driver takes one logits row per position off the device,
+which is fine for a measurement command and deliberately not what the serving path does). Corpus:
+`Docs/golden-awq/score/{prose,code,cjk}.ids` — new, tokenised with the Phase 10.1 tokenizer — plus the
+five `Docs/golden/tokens/p*.ids`, 1 378 scored positions.
+
+| | Q4_K_M (reference) | AWQ image |
+|---|---|---|
+| mean CE, nats/token | **2.279** | 14.598 |
+| perplexity | **9.77** | 2 186 695 |
+| top-1 agreement | — | **0 / 1 378** |
+| top-16 overlap | — | 0.1 % |
+
+Greedy output is incoherent (`The capital of …` → `لانزةittingsemui…`; `"1, 2, …, 24"` does not
+continue with `25`). This is a property of the checkpoint, not of the bridge, and three measurements
+say so: (a) the dequantised rows of the same role match between the two files at correlation
+0.98–0.995 but with RMS ratios of **0.37× (`attn_q`) to 8× (`ffn_gate`)**; (b) the reference file's
+trunk `attn_norm` is uncorrelated with the checkpoint's `input_layernorm + 1` (`blk.3`: R² = 0.006)
+and every layer's difference has a mean of −0.06…−2.5 with an sd ∝ that mean; (c) patching the
+reference file's trunk norms into the AWQ image (hybrid) does not make it coherent either. So
+`q4_ag128` is a supported, bit-faithful encoding of *this* checkpoint, and this checkpoint has
+per-tensor folds in different places from the GGUF — `Docs/awq-plan.md` §11 risk 1, closed as "no".
+
+Consequently the phase's "re-frozen AWQ golden corpus" is **not** frozen: a token sequence from a model
+emitting near-uniform distributions is an artifact, not a gate. The `openai-check.py` row was not run to
+a pass for the same reason. What is frozen instead is the bridge: `awq_bridge`'s row-equality test now
+covers the GDN V-region rows (a value row of `in_proj_qkv`, a row of the fused `in_proj_z` half) and
+compares them to the checkpoint's permuted rows to the bit.

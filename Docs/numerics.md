@@ -194,3 +194,52 @@ against the Phase 2 dumps, because agreement with my own oracle proves only that
   deterministically, and differently whenever the launch's `sharedBytes` changes. `Engine/target/hip/*.meta`
   (written by `Tools/build-kernels.sh`) and `KernelRegistry::add_image` (which refuses the mismatch) are
   the guard; `decode::route_static_shared()` documents why the dynamic shared size must be 0.
+
+---
+
+## 6. The `q4_ag128` (AWQ) dequant contract (2026‑11‑30, AWQ phases B–E)
+
+A private element type is a numerics contract like any other, so it is written down here rather than
+only in code. `Docs/awq-plan.md` §1.2 has how it was *derived* (measured against the checkpoint, not
+guessed); this is the part the engine and its oracles must agree on.
+
+```
+one block = 128 k-contiguous weights
+  bytes 0..63    128 nibbles, k order, unsigned 0..15        (low nibble = even element)
+  bytes 64..65   f16 scale, copied bit-for-bit from the checkpoint's `scales`
+  byte  66       zero point, 0..15, kept as one byte
+  = 67 B / 128 weights = 4.1875 bpw
+```
+
+* **Value:** `w = (i32(q) − i32(zp)) · f32(f16(scale))`, accumulated in f32 — "quantised weights,
+  f32 accumulation" (§1, P3) with nothing re-quantized. The zero point is **unsigned**: the GPTQ
+  "minus 8" convention adds +0.02 of mean bias per group, this one measures 0.0001 against the
+  checkpoint's own dequantised values. `dq::q4ag_dequant` / `q4ag_dot` are the scalar definition,
+  `Tools/awq_ref.py` an independent Python reading of the *checkpoint*, and `sn gpu dq` checks the
+  device's reading of every `q4_ag128` role tensor against the oracle at gate 0 — equality, not a
+  tolerance, because dequant is exact by construction.
+* **File order ≠ device order.** 67-byte blocks leave no aligned vector load, so the device slab
+  holds each *row* planed: the 64-byte nibble planes of its blocks first, then the 3-byte headers
+  (`dq::q4ag_split`). Values, block boundaries and every byte count in `sn dump --plan` are the
+  file's; only the order inside a row changes. Same decision, opposite cost, as the Q6_K 224-byte
+  padding (§3.2 of `Docs/design-plan.md`, §5.4 here).
+* **Norm weights carry the `+1`.** For this architecture the reference converter writes
+  `1 + w` for every `*norm.weight` **except** `linear_attn.norm.weight`, and the runtime multiplies
+  by what the file says. An image built from a checkpoint therefore stores the shifted value too
+  (`hf::Namer::norm`, `Job::WidenAdd1`); the two facts that pin the rule are measured in
+  `Docs/awq-plan.md` §12E (`blk.3.attn_q_norm.weight` = `checkpoint + 1` exactly,
+  `blk.1.ssm_norm.weight` = `checkpoint` exactly). An rmsnorm weight is where a "copy the tensor"
+  bridge goes wrong without any gate noticing: both the CPU oracle and the kernels read the same
+  wrong bytes, and the model emits a near-uniform distribution (measured perplexity 2.2·10⁶ against
+  9.77 — see `Docs/bench.md` §11).
+* **GDN value heads are tiled, not grouped.** The checkpoint stores the value dimension of
+  `in_proj_qkv/z/a/b`, `out_proj` and `conv1d` as `(key_head, value_head_within_key, channel)`; the
+  reference file — and therefore `forward.rs`, `decode.rs` and the kernels — uses
+  `(value_head_within_key, key_head, channel)`. `hf::v_head_perm` is that permutation and it is
+  *gated bit-exactly*: with it applied, all 24 `blk.*.ssm_conv1d.weight` tensors are byte-identical
+  to the reference file's, without it none are.
+* **`ssm_a` is `-exp(A_log)`, evaluated in f64 and rounded once.** Torch's float32 `exp` and Rust's
+  differ by ~1 ulp, which showed up as a 2.4e‑7 spread against the reference file on 24 tensors; with
+  the f64 evaluation 15 of 24 are identical and the rest differ ≤ 2.4e‑7. Recorded rather than
+  hidden, because the AWQ path's `--ref-tokens` agreement (3.8e‑7 worst over 5 positions) is at the
+  same order and the two must not be confused.

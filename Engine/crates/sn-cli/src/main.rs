@@ -17,6 +17,7 @@ use sn_core::plan::{Hyperparams, Plan};
 
 mod chat;
 mod convert;
+mod score;
 mod serve;
 mod text;
 
@@ -56,6 +57,9 @@ usage:
 
   sn convert hf --in <checkpoint-dir> --out <image.gguf> [--mtp quantize|f32] [--jobs N]
                                          AWQ safetensors -> engine-native q4_ag128 image (AWQ phase B)
+  sn score --model M [--top K] [--against prev.json] [--out out.json]
+         (--golden id | -p TEXT | ids-file...)  cross-entropy/perplexity of a text under this model,
+                                         and a quality diff against another model's saved rows (awq E)
   sn tokenize --model M [--no-parse-special] [--join] [--stats] [file...]
                                          text -> token ids (Phase 10.1); stdin when no file
   sn detokenize --model M [ids-file]      token ids -> bytes (Phase 10.1)
@@ -110,6 +114,7 @@ fn run(argv: &[String]) -> sn_core::Result<String> {
         }
         Some("ref") => cmd_ref(argv, &positional, opt_val, flag),
         Some("run") => run::cmd_run(&positional, &opt_val),
+        Some("score") => score::cmd_score(argv, &opt_val),
         Some("hip") => hip::cmd_hip(&positional, opt_val, flag),
         Some("gpu") => cmd_gpu(&positional, &opt_val, flag("--roles")),
         Some("bench") => hip::cmd_bench(&positional, opt_val),

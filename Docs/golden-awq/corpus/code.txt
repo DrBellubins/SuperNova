@@ -1,0 +1,19 @@
+def f(x):
+    return x ** 2 + 1  # quadratic
+fn main() -> Result<(), Box<dyn Error>> {
+    Ok(())
+}
+SELECT a, b FROM t WHERE x >= 1 AND y != 2 ORDER BY z DESC LIMIT 10;
+if (a && !b) || (c || d) { e ^= f; g <<= 3; } // bitwise soup
+x = [1, 2, 3]; y = {k: v for k, v in x if k}; z = (1,)
+#include <stdio.h>
+int main(void){printf("%d\n",42);return 0;}
+		<Tab indented>    <four spaces>  <two spaces>
+git diff --stat HEAD~1..HEAD -- '*.rs' | awk '{print $1}' > stats.txt
+docker run -d --gpus all -p 8080:8080 --name sn registry.example/img:tag
+let s = "escaped \" quote, backslash \\, tab \t, newline \n";
+0xFF 0b1010 0o777 1e10 1E-10 .5 5. 0xdead_beef
+<html><body class="x">&amp;&lt;&gt;&#39;</body></html>
+a || b && !c | d ^ e & f >> g << h
+ERROR 2026-11-28T16:56:48Z [sn] kernel 'sn_gemv_q4_k' not found in image
+WARNING: unexpected token id -1 at position 12 (pos 12 -> 11751)

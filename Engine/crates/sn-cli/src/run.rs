@@ -202,6 +202,11 @@ pub fn cmd_run(positional: &[String], opt_val: &dyn Fn(&str) -> Option<String>) 
         open_secs
     );
     out += &eng.cache_report();
+    // `SN_LOAD_TRACE=1`: what the open actually cost, per element type (`Docs/awq-plan.md` §9).
+    let lr = eng.substrate().load_report();
+    if !lr.is_empty() {
+        out += lr;
+    }
     // Phase 7's VRAM half of the gate is a number about the *device*, not about the layout: what is
     // actually left after the weight slab and both arenas are allocated.
     let (free, total) = eng.substrate().free_device_memory()?;

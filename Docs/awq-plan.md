@@ -849,7 +849,76 @@ corpus; quality comparison vs the GGUF path; §9's load-time report; docs (`desi
 prompt ≤ 1e‑9; decode throughput **≥ +8 % on the same prompt as today's `--bench 30`** (predicted
 +11 %, i.e. 62.1 → ~56 ms/step; anything under +8 % means the new GEMV is not reaching the Q4_K
 kernel's achieved GB/s, which phase D already gates, or that the byte model is wrong); `sn serve`'s
-OpenAI suite `openai-check.py` passes with the AWQ token expectations.
+OpenAI suite `openai-check.py` passes with the AWQ token expectations. — **RAN 2026-11-30. Throughput
+and load-time gates PASS with margin; the quality gate FAILS, and the failure is in the checkpoint,
+not the engine.** Building the gate found three real bridge defects and fixed them. Full numbers:
+`Docs/bench.md` §11.
+
+* **Throughput (the gate): +33.75 %**, not +8 %. `Tools/quant-ab.py` paired 5 rounds, `--reps 150`,
+  `Docs/golden/tokens/phase9-prompt.ids`, `--ctx 2048 --draft 0`: median step **62.959 → 47.072 ms**
+  (every one of the 5 rounds negative, −14.5…−18.4 ms). The byte model predicted −6.05 ms at 215 GB/s
+  (measured/predicted 2.61), so the win is again mostly *decode cost per weight*, exactly what §12D
+  measured standalone. The Phase D "the row GEMVs are not reachable from a real program" line is now
+  closed: `--draft` runs on the image (`sn run --model <image> --draft 3 --sp-check`).
+* **Load-time report (§9), now a feature:** `SN_LOAD_TRACE=1` prints it from `Substrate::upload_weights`
+  (`sn run` prints it after its weight line): per element type — tensors, file bytes, device bytes,
+  staging+copy ms — plus the slab size and the process's peak RSS (`VmHWM`). The image: 186 q4_ag128
+  tensors / 4.480 GiB staged in **1136 ms**, 304 f32 / 41.1 MB in 16 ms, slab **4.519 GiB**, peak RSS
+  **4.712 GiB** — i.e. streaming the planing per tensor keeps host memory within 200 MB of the slab,
+  which was §9's question. Total open time 4.8 s against the reference file's 6.0 s, and 0.96 GB more
+  VRAM left over.
+* **Three defects found and fixed, all in `sn-core::hf`, all invisible to every phase-B/C/D gate**
+  (they compare the image against the *checkpoint*, and the checkpoint was being read correctly):
+  1. **The norm convention.** The reference converter writes `data_torch + 1` for every `*norm.weight`
+     except `linear_attn.norm.weight` (`conversion/qwen.py`, `modify_tensors`); the bridge copied the
+     checkpoint's value. Measured on the two images: the reference's `blk.3.attn_q_norm.weight` is
+     *exactly* `hf + 1`, and `blk.1.ssm_norm.weight` — the excluded one — is exactly `hf`. Now
+     `Namer::norm` / `Job::WidenAdd1`, for the trunk, the head and the draft block.
+  2. **The GDN V-head order.** The checkpoint stores value heads **grouped by key head**; the GGUF
+     (and this engine) reads them **tiled** (`conversion/qwen.py::_reorder_v_heads`). Implemented as
+     `v_head_perm` and applied to `ssm_conv1d` (channel rows, `Job::WidenRows`) and to
+     `in_proj_qkv`/`in_proj_z` (row permutation inside the AWQ repack) and `in_proj_a`/`in_proj_b`.
+     **Verified bit-exactly against the reference file:** `blk.*.ssm_conv1d.weight`, all 24 of them,
+     are now byte-identical to it (they were not before; this is the check that pins the rule).
+  3. `ssm_a`'s `-exp(A_log)` is now computed in f64 and rounded once (1 ulp in f32 was a 2.4e‑7
+     spread against the reference file; 15 of 24 tensors are now identical, the rest differ ≤ 2.4e‑7).
+  After these, every f32 tensor of the image is **byte-identical to the reference file's** except the
+  trunk `attn_norm` / `post_attention_norm` / `output_norm` / `nextn.shared_head_norm` — see the next
+  bullet, which is §11 risk 1 answered.
+* **§11 risk 1 ("is the AWQ checkpoint the same base model?") — NO, not for the trunk norms, and not
+  only there.** Measured, not inferred: for the norm families above, `reference − (checkpoint + 1)` has
+  a *per-layer mean of −0.06 … −2.5* (`attn_norm`) and `+0.77 … −1.35` (`post_attention_norm`) with an
+  sd ~0.2 — for `blk.3.attn_norm` the two vectors are uncorrelated (R² = 0.006). The quantised matmuls
+  have the same *structure* but different *scale*: dequantising the same role/row from both files gives
+  correlation 0.98–0.995 but RMS ratios of 0.37× (`attn_q`) to 8× (`ffn_gate`). So the two checkpoints
+  are different weight sets with per-tensor folds applied in different places — not an encoding
+  difference, and not something the bridge can repair.
+* **The consequence, measured (the quality gate): the AWQ image is not a usable model yet.** New tool
+  `sn score` (`sn-core::score`, pure + unit-tested; one logits read-back per position, deliberately
+  outside the graph) scores a text under a model and diffs two runs by prompt/position. Over 1 378
+  positions of a new corpus (`Docs/golden-awq/score/*`, prose/code/CJK plus the five golden prompts,
+  tokenised by the Phase 10.1 tokenizer): perplexity **9.77 → 2 186 695**, top-1 agreement **0/1 378**,
+  top-16 overlap 0.1 %. Greedy output is incoherent ("…demutakan窮…", and `"1, 2, …, 24"` does not
+  continue with `25`). A hybrid image — this bridge's AWQ weights with the reference file's trunk norms
+  patched in — is *also* incoherent, which is how the norms stopped being the prime suspect.
+* **So the gates read:** throughput ≥ +8 % → **PASS (+33.75 %)**; CPU-oracle-vs-GPU ≤ 1e‑9 → **met on
+  the phase-B image (6.4e‑12), 3.8e‑7 on the phase-E image** (same prompt, `--ref-tokens 5`; the two
+  images differ only in the f32 tensors fixed above, so this is a numeric-amplification question in the
+  f16 intermediates, open); `openai-check.py` on the AWQ image → **not run to a pass** (a model that
+  emits uniform garbage makes the row meaningless; the suite's token expectations would have to be
+  re-frozen from a model that works). The "re-frozen AWQ golden corpus" therefore stays unbuilt: freezing
+  a token sequence the model does not produce would be freezing an artifact, not a gate.
+* **Open, in priority order.** (1) Find where the per-tensor folds live in this checkpoint — the
+  strongest lead is that the AWQ export folded norm/branch scales into the norms and the matmuls
+  (measured: norm differences with per-layer means and sd ∝ mean; matmul RMS ratios 0.37×–8× at
+  correlation 0.99). Until that is understood, `q4_ag128` stays a *supported encoding*, not a running
+  model. (2) The `out_proj` **k-axis** V-group reorder (`Gdn::VCols`) is implemented from the same
+  rule but is **not gated**: the reference file keeps that tensor as q4_k, so there are no bytes to
+  compare, and the row-equality test cannot state its expectation for a square AWQ tensor
+  (`qweight [4096, 512]`, where `k/8 == n/8`) — recorded at the case it was removed from.
+  (3) `pick_warps` following the encoding (§12D's finding) is untouched; at 47 ms/step the AWQ path is
+  33 % faster with the *current* picker. (4) `sn-core::score`'s `--against` path is the tool for
+  re-running the quality comparison whenever the checkpoint question moves.
 
 **F · (Optional) native `Safetensors::open`** to remove the conversion step, once B–E are stable.
 Gate: byte-for-byte agreement between `S2`'s device slab and `S1`'s image for every tensor

@@ -40,7 +40,12 @@ fn image_path() -> Option<std::path::PathBuf> {
     if let Ok(p) = std::env::var("SUPERNOVA_AWQ_IMAGE") {
         return Some(std::path::PathBuf::from(p));
     }
-    sn_core::paths::resolve_file("Engine/target/phase-b/SenseNova-Loop-9B-AWQ.gguf")
+    // Phase E rebuilt the image with the corrected bridge (norm +1, GDN V-head order), so the newest
+    // image is the one to check; the phase-B file stays where it is for the record.
+    ["Engine/target/phase-e/SenseNova-Loop-9B-AWQ.gguf", "Engine/target/phase-b/SenseNova-Loop-9B-AWQ.gguf"]
+        .into_iter()
+        .filter_map(sn_core::paths::resolve_file)
+        .next()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -184,7 +189,27 @@ fn converted_image_matches_the_reference_tensor_table() {
 // ---------------------------------------------------------------------------------------------
 // 4. the values.
 
+/// The checkpoint's own reading of one **destination** row: the row the engine must hold at index
+/// `dst`, in the engine's k order. `row_perm` / `kblk_perm` are the tables the bridge wrote, so this
+/// reads the source row and source group they point at — without them a V-region row is compared
+/// against the wrong checkpoint row and the test says "wrong" about a correct image.
 fn gemm_row(ck: &Checkpoint, s: &AwqGemmSrc, row: usize) -> Vec<f32> {
+    let src_row = if s.row_perm.is_empty() {
+        row
+    } else {
+        s.row_perm.iter().position(|d| *d as usize == row).expect("row outside the permutation")
+    };
+    let src_k = |ki: usize| -> usize {
+        if s.kblk_perm.is_empty() {
+            ki
+        } else {
+            (s.kblk_perm[ki / GROUP] as usize) * GROUP + ki % GROUP
+        }
+    };
+    gemm_row_at(ck, s, src_row, src_k)
+}
+
+fn gemm_row_at(ck: &Checkpoint, s: &AwqGemmSrc, row: usize, src_k: impl Fn(usize) -> usize) -> Vec<f32> {
     let (qw, qz, sc) = (
         ck.read(&s.qweight).unwrap(),
         ck.read(&s.qzeros).unwrap(),
@@ -193,14 +218,15 @@ fn gemm_row(ck: &Checkpoint, s: &AwqGemmSrc, row: usize) -> Vec<f32> {
     let (n, k) = (s.n, s.k);
     let words = n / 8;
     let mut out = vec![0.0f32; k];
-    for ki in 0..k {
-        let g = ki / GROUP;
-        let w = u32::from_le_bytes(qw[(ki * words + row / 8) * 4..][..4].try_into().unwrap());
+    for (ki, slot) in out.iter_mut().enumerate() {
+        let sk = src_k(ki);
+        let g = sk / GROUP;
+        let w = u32::from_le_bytes(qw[(sk * words + row / 8) * 4..][..4].try_into().unwrap());
         let q = ((w >> (4 * (row % 8))) & 0xF) as f32;
         let z = u32::from_le_bytes(qz[(g * words + row / 8) * 4..][..4].try_into().unwrap());
         let zp = ((z >> (4 * (row % 8))) & 0xF) as f32;
         let bits = u16::from_le_bytes(sc[(g * n + row) * 2..][..2].try_into().unwrap());
-        out[ki] = (q - zp) * f16_to_f32(bits);
+        *slot = (q - zp) * f16_to_f32(bits);
     }
     out
 }
@@ -259,8 +285,18 @@ fn converted_rows_are_the_checkpoints_rows_to_the_bit() {
 
     // One row per packing, plus the row that sits at the seam of a fused pair: those two facts
     // (part-local source index, globally-offset destination) are what a wrong transpose gets wrong.
-    let cases: [(&str, usize); 7] = [
+    let cases: [(&str, usize); 9] = [
         ("blk.0.attn_qkv_gate.weight", 0),
+        // A row inside the value region of `in_proj_qkv` and one inside `in_proj_z`: these are the
+        // two places the GDN V-head reorder moves (and the two a "helpful" extra transpose breaks).
+        ("blk.0.attn_qkv_gate.weight", 4224),
+        ("blk.0.attn_qkv_gate.weight", 9216),
+        // NOTE: out_proj's moved axis is k, not n. It is deliberately not a case here: the
+        // reference file stores that tensor as q4_k, so there is nothing to compare bytes against,
+        // and this test's own reading of a *square* AWQ tensor (`qweight [4096, 512]`, where k/8 and
+        // n/8 are the same number) is exactly the case it cannot state unambiguously. The k-axis
+        // reorder is therefore implemented but not yet gated — the open item recorded in
+        // Docs/awq-plan.md §12E.
         ("blk.0.attn_qkv_gate.weight", 8192),
         ("blk.4.attn_qkv_gate.weight", 12287),
         ("blk.3.attn_q.weight", 4096),
