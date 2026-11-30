@@ -306,7 +306,9 @@ impl Substrate {
 
     /// Upload the model: one allocation, and a copy per tensor into the **device layout** - the
     /// data section with every Q6_K tensor's super-blocks padded from 210 to 224 bytes
-    /// (`sn-core::dq::Q6K_BLOCK_PADDED`, and one `q6k_pad`'s worth of reasoning behind it).
+    /// (`sn-core::dq::Q6K_BLOCK_PADDED`, and one `q6k_pad`'s worth of reasoning behind it), and
+    /// every `q4_ag128` tensor's blocks planed into nibble-and-header planes
+    /// (`sn-core::dq::q4ag_split`, AWQ phase D).
     ///
     /// That is the Phase 5 finding the plan deferred to a "staging decision": at 210 bytes no
     /// vector load inside a Q6_K row is aligned, which held 1.97 GB of this checkpoint - including
@@ -314,6 +316,10 @@ impl Substrate {
     /// (`Docs/bench.md` §3.2, §5.4). Padding costs 6.7 % of those bytes (+131 MB here) and breaks
     /// the "device address = base + GGUF offset" contract for everything after the first Q6_K
     /// tensor, so the mapping is kept here and `weights_addr` is the only way to ask.
+    ///
+    /// The `q4_ag128` planing is the same decision with the opposite cost: 67-byte blocks are never
+    /// 4-byte aligned, but planes reorder the bytes instead of growing them, so the offsets below are
+    /// unchanged and the map stays empty for those tensors. `Docs/awq-plan.md` §12D has the numbers.
     ///
     /// The alternative that was *not* taken: repacking on the device after a verbatim copy. It needs
     /// a second 2 GB pass over the slab at open time and a second resident copy; staging during the
@@ -354,6 +360,16 @@ impl Substrate {
                 check(
                     "hipMemcpy(weights q6_k padded)",
                     api.hipMemcpy.unwrap()(dst, pad.as_ptr() as *const c_void, *size, hip::MEMCPY_HOST_TO_DEVICE),
+                    api,
+                )?;
+            } else if t.ty == sn_core::qtypes::ty::Q4_AG128 {
+                // A permutation, not an expansion: `size` is `src.len()` here (`device_size` needs no
+                // arm for this type), and the planed rows are what every `q4_ag128` kernel reads.
+                let mut plane = vec![0u8; *size];
+                sn_core::dq::q4ag_split(src, t.ne[0] as usize, &mut plane)?;
+                check(
+                    "hipMemcpy(weights q4_ag128 planed)",
+                    api.hipMemcpy.unwrap()(dst, plane.as_ptr() as *const c_void, *size, hip::MEMCPY_HOST_TO_DEVICE),
                     api,
                 )?;
             } else {

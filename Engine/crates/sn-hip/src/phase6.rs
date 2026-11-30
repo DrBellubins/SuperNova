@@ -35,6 +35,10 @@ pub const PHASE6_BLOCK: u32 = crate::ops::BLOCK;
 
 pub const PHASE6_SPECS: &[(&str, DType, u32)] = &[
     ("sn_row_gather_q4_k", DType::Any, PHASE6_BLOCK),
+    // The same gather for an AWQ image's `q4_ag128` token table (`Docs/awq-plan.md` §7): 4-bit
+    // blocks change the row stride (2144 B at k = 4096, not Q4_K's 2304), so this is a separate
+    // kernel and not a flag on the other one.
+    ("sn_row_gather_q4_ag", DType::Any, PHASE6_BLOCK),
     ("sn_qk_head_norm_f32", DType::F32, PHASE6_BLOCK),
     ("sn_kv_append", DType::Any, PHASE6_BLOCK),
     ("sn_attn_decode_f32", DType::F32, ATTN_BLOCK),
@@ -64,6 +68,8 @@ pub fn register_phase6(dev: &Device, reg: &mut KernelRegistry) -> Result<usize> 
 #[derive(Clone, Copy, Debug)]
 pub struct Phase6 {
     pub row_gather_q4_k: Kernel,
+    /// The same gather for an AWQ image's `q4_ag128` token table.
+    pub row_gather_q4_ag: Kernel,
     pub qk_head_norm: Kernel,
     pub kv_append: Kernel,
     pub attn_decode: Kernel,
@@ -86,6 +92,7 @@ impl Phase6 {
         };
         Ok(Phase6 {
             row_gather_q4_k: g("sn_row_gather_q4_k")?,
+            row_gather_q4_ag: g("sn_row_gather_q4_ag")?,
             qk_head_norm: g("sn_qk_head_norm_f32")?,
             kv_append: g("sn_kv_append")?,
             attn_decode: g("sn_attn_decode_f32")?,
@@ -155,6 +162,47 @@ pub fn phase6_checks(p6: &Phase6, h: &mut Harness, dims: &sn_core::plan::Dims, d
         let got = h.get_f32(y, k)?;
         let want = oracle::row_gather_q4k(&raw, k);
         out.push(score("row_gather_q4_k embd row", &got, &want, 1e-10));
+    }
+
+    // ---- embedding row gather, `q4_ag128` (AWQ image) ----------------------------------
+    {
+        // One row of the token table: 32 blocks of 128 elements, 67 B each. The bytes below are the
+        // **file's** layout; `q4ag_split` turns them into the planed device rows the kernel reads,
+        // so one check covers the kernel's nibble order, its header addressing *and* the repack the
+        // weight upload performs. The expected values come from `dq::q4ag_dequant` on the file
+        // bytes, and the arithmetic is exact in f32, so the gate is equality (0), not a tolerance -
+        // the same rule `sn gpu dq` has held since phase C.
+        use sn_core::dq;
+        let k = 4096usize;
+        let nb = k / dq::Q4AG_BLOCK;
+        let rb = nb * dq::Q4AG_BYTES;
+        let bytes = pattern(0x52, rb);
+        let mut raw: Vec<u8> = bytes.iter().map(|v| (*v as i32 & 0xFF) as u8).collect();
+        for b in 0..nb {
+            // A real f16 scale (0.01 / 0.008 / ... alternating) and an in-range zero point: arbitrary
+            // bytes in the scale field are inf/NaN, and a NaN result says nothing about the kernel.
+            let scale: u16 = if b % 2 == 0 { 0x2CCD } else { 0x3C00 }; // ~0.008, 0.0156 in f16
+            raw[b * dq::Q4AG_BYTES + dq::Q4AG_SCALE] = (scale & 0xFF) as u8;
+            raw[b * dq::Q4AG_BYTES + dq::Q4AG_SCALE + 1] = (scale >> 8) as u8;
+            raw[b * dq::Q4AG_BYTES + dq::Q4AG_ZP] = (b % 16) as u8;
+        }
+        let mut want = vec![0f32; k];
+        for b in 0..nb {
+            let blk = &raw[b * dq::Q4AG_BYTES..b * dq::Q4AG_BYTES + dq::Q4AG_BYTES];
+            dq::q4ag_dequant(blk, &mut want[b * dq::Q4AG_BLOCK..][..dq::Q4AG_BLOCK]);
+        }
+        let mut plane = vec![0u8; rb];
+        dq::q4ag_split(&raw, k, &mut plane)?;
+        assert_eq!(plane.len(), raw.len(), "planing must not change the byte count");
+
+        let w = h.alloc(rb)?;
+        h.put_bytes(w, &plane)?;
+        let y = h.alloc(k * 4)?;
+        let id = h.alloc(4)?;
+        h.put_bytes(id, &le32(0i32))?;
+        h.run("row_gather_q4_ag", &p6.row_gather_q4_ag, [1, 1, 1], 0, &[h.addr(w), h.addr(id), h.addr(y), i(k)])?;
+        let got = h.get_f32(y, k)?;
+        out.push(score("row_gather_q4_ag embd row (planed bytes)", &got, &want, 0.0));
     }
 
     // ---- per-head Q/K norm ---------------------------------------------------------------

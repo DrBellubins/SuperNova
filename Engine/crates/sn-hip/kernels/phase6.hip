@@ -136,6 +136,40 @@ extern "C" __global__ void sn_row_gather_q4_k(const unsigned char* __restrict__ 
 // ----------------------------------------------------------------------------------------------
 // full attention, decode (T = 1)
 // ----------------------------------------------------------------------------------------------
+// the `q4_ag128` embedding row (AWQ image; `Docs/awq-plan.md` §7's `sn_row_gather_q4_ag`)
+//
+// Same job, same grid and thread mapping as `sn_row_gather_q4_k` above: dequantise one row of the
+// token table into `y` (4096 values), the row index read from device memory so the graph never has
+// to be rebuilt per token. The bytes are the **planed device layout** `dq::q4ag_split` writes into
+// the weight slab (see the long note above `sn_dq_q4_ag` in `phase5.hip`): the nibble plane starts
+// at the row start, the 3-byte header plane at `k/2`. This matters for the row stride in a way the
+// GEMV does not show: at 4 bits the row is 2144 B, not Q4_K's 2304 B, which is exactly the change
+// §7 warns about for the gather.
+// ----------------------------------------------------------------------------------------------
+
+#define SN_Q4AG_K 128
+#define SN_Q4AG_BYTES 67
+#define SN_Q4AG_HDR 3
+
+extern "C" __global__ void sn_row_gather_q4_ag(const unsigned char* __restrict__ W, const unsigned int* __restrict__ id,
+                                               float* __restrict__ y, int k) {
+    const long row = (long)*id;
+    const int nb = k / SN_Q4AG_K;
+    const unsigned char* wr = W + row * (long)nb * SN_Q4AG_BYTES;
+    const unsigned char* hdr = wr + (k >> 1);
+    const int lo = threadIdx.x * 16;
+    const int hi = lo + 16;
+    for (int v = lo; v < hi; v++) {
+        if (v >= k) break;
+        // Element 2i is the low nibble of nibble byte i, 2i+1 the high one (`dq::q4ag_dequant`).
+        const int q = (wr[v >> 1] >> ((v & 1) * 4)) & 0xFu;
+        const unsigned char* hb = hdr + (v / SN_Q4AG_K) * SN_Q4AG_HDR;
+        const float s = sn6_ld_f16(hb);
+        y[v] = ((float)q - (float)hb[2]) * s;
+    }
+}
+
+// ----------------------------------------------------------------------------------------------
 
 /// Per-head Q/K RMS norm with the checkpoint's `attn_q_norm` / `attn_k_norm` gains (§2.3: "q =
 /// rms(q,1e-6) * attn_q_norm", over the 256 head dims, per head) - before rope, and the gate half

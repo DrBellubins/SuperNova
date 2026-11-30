@@ -259,6 +259,81 @@ pub fn q4ag_encode(src: &[f32], dst: &mut [u8]) -> f32 {
     worst
 }
 
+// ---------------------------------------------------------------------------------------------
+// The **device** layout of `q4_ag128` (AWQ phase D, `Docs/awq-plan.md` §12D)
+//
+// A file block is 67 B, so block `b` of a row sits at 67b and is 2-aligned at best — no vector load
+// inside a row is aligned, exactly the Q6_K problem that `q6k_pad` answers by giving super-blocks a
+// 224-byte *device* stride. Padding this type would cost bytes: 72 B per block (+7.5 %) for
+// 8-alignment, 80 B (+19 %) for 16-alignment, and +19 % of the weight bytes is most of the
+// §2.1 win the whole AWQ path is measured against.
+//
+// A permutation costs nothing. Per row, put all the nibble planes first and all the headers after:
+//
+// ```text
+//   [ 64*nb bytes: block b's 64 nibble bytes at 64b ]
+//   [  3*nb bytes: block b's header at 3b = scale:f16 LE, zp:u8 ]
+// ```
+//
+// `row_bytes` stays `67*nb` and the tensor's byte count is unchanged, so `device_size`, the offset
+// arithmetic in `upload_weights`, the plan model and `Tools/roofline.py`'s byte count never hear
+// about it. Alignment falls out of the model's shapes: every `k` here is a multiple of 128, so the
+// nibble plane (64nb = 2048/4096/6144 B) and the header plane (3nb) and every row start (67nb =
+// 2144/4288/6432 B) are all 16-byte multiples, and with the 256-aligned slab offsets `upload_weights`
+// uses, every load the kernel wants exists — a wavefront covers eight whole blocks (512 B) per
+// iteration, the same pattern `sn_gemv_q4_k` uses.
+//
+// `Mat` and the CPU oracle keep reading the *file* layout; only the device bytes are planed. That is
+// what makes `sn gpu dq` and `sn gpu gemm` the check they claim to be: planed bytes through the
+// vector kernel vs wire bytes through `dq::Mat`, with `q4ag_split` as the one thing in between.
+// ---------------------------------------------------------------------------------------------
+
+/// Nibble bytes per `q4_ag128` block (the first plane of a device row).
+pub const Q4AG_NIB: usize = Q4AG_BLOCK / 2;
+/// Header bytes per block in the second plane: the f16 scale LE, then the zero point.
+pub const Q4AG_HDR: usize = 3;
+
+/// Bytes a `q4_ag128` row occupies in the file *and* on the device.
+pub fn q4ag_row_bytes(row_elems: usize) -> usize {
+    row_elems / Q4AG_BLOCK * Q4AG_BYTES
+}
+
+/// Rewrite a whole `q4_ag128` tensor from the file's 67-byte blocks into the planed device rows
+/// above. A permutation: `dst` must be at least `src.len()` bytes and `q4ag_split` returns exactly
+/// that, which is why `device_size` needs no arm for this type while `q6k_pad` does.
+pub fn q4ag_split(src: &[u8], row_elems: usize, dst: &mut [u8]) -> Result<usize> {
+    if row_elems == 0 || row_elems % Q4AG_BLOCK != 0 {
+        return Err(Error::msg(format!(
+            "q4ag_split: {row_elems} elements per row is not a whole number of {}-element blocks",
+            Q4AG_BLOCK
+        )));
+    }
+    let row_bytes = q4ag_row_bytes(row_elems);
+    if src.len() % row_bytes != 0 {
+        return Err(Error::msg(format!(
+            "q4ag_split: {} bytes is not a whole number of {row_bytes}-byte rows ({row_elems} elements)",
+            src.len()
+        )));
+    }
+    if dst.len() < src.len() {
+        return Err(Error::msg(format!(
+            "q4ag_split: destination needs {} bytes, has {}",
+            src.len(),
+            dst.len()
+        )));
+    }
+    let nb = row_elems / Q4AG_BLOCK;
+    let nib = nb * Q4AG_NIB;
+    for (from, to) in src.chunks_exact(row_bytes).zip(dst.chunks_exact_mut(row_bytes)) {
+        for b in 0..nb {
+            let blk = &from[b * Q4AG_BYTES..b * Q4AG_BYTES + Q4AG_BYTES];
+            to[b * Q4AG_NIB..b * Q4AG_NIB + Q4AG_NIB].copy_from_slice(&blk[..Q4AG_NIB]);
+            to[nib + b * Q4AG_HDR..nib + b * Q4AG_HDR + Q4AG_HDR].copy_from_slice(&blk[Q4AG_NIB..]);
+        }
+    }
+    Ok(src.len())
+}
+
 /// A 2-D weight tensor in file layout: `ne0` input features contiguous, `ne1` output rows.
 ///
 /// Row `j` starts at `j * row_bytes()`; for the K-quants a row is a whole number of super-blocks
@@ -892,14 +967,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn q4_ag128_needs_no_device_repack_where_q6_k_does() {
-        // §6 of `Docs/awq-plan.md`: a `q4_ag128` super-block is 67 B and the file's bytes *are* the
-        // device layout — there is no equivalent of the Q6_K 210 -> 224 padding. `gemm::dq_checks`
-        // refuses at runtime if that stops being true; this pins the rule next to the code that
-        // makes the other case real, and it records why the row stride is what the device kernel
-        // receives: `row_bytes` times rows is exactly the tensor, so a row addressing the device
-        // copy cannot drift.
+        #[test]
+    fn q4_ag128_is_planed_for_the_device_without_growing_where_q6_k_grows() {
+        // `Docs/awq-plan.md` §12D's alignment decision. Q6_K's device layout is a *padded* one:
+        // `device_size` grows 210 to 224 per super-block. `q4_ag128`'s is a *permutation* (see the
+        // `q4ag_split` note above): the byte count is unchanged, so `device_size` needs no arm — and
+        // the row stride stays `67 * nb`, so a row addressing the device copy cannot drift. Both
+        // halves of that are pinned here, next to the code that makes the Q6_K case real.
         for (n0, n1) in [(4096usize, 12288usize), (12288, 4096), (4096, 4096), (8192, 1024), (4096, 64)] {
             let mut ne = [1u64; 4];
             ne[0] = n0 as u64;
@@ -911,6 +985,44 @@ mod tests {
             let data = vec![0u8; size];
             let m = Mat { name: &t.name, ne0: n0, ne1: n1, ty: ty::Q4_AG128, data: &data };
             assert_eq!(m.row_bytes() * n1, size, "row stride {}/128-block rows must tile the tensor exactly", n0 / Q4AG_BLOCK);
+
+            // The permutation itself: every field of every block lands where the device kernels read
+            // it, and no byte is lost or duplicated. `phase5.hip`'s row dots, `sn_dq_q4_ag` and the
+            // row gathers all assume exactly this addressing; `sn gpu dq` compares the result against
+            // this module's `q4ag_dequant`, so the repack is the one link the gate cannot fudge.
+            let row_bytes = q4ag_row_bytes(n0);
+            let nb = n0 / Q4AG_BLOCK;
+            let mut src: Vec<u8> = Vec::with_capacity(size);
+            for r in 0..n1 {
+                for b in 0..nb {
+                    // Distinguishable bytes: nibbles from a per-(row,block) ramp, scale and zp
+                    // varying per block so a swapped field cannot pass.
+                    for i in 0..Q4AG_NIB {
+                        src.push((((r * 7 + b * 31 + i) % 251) as u8).wrapping_mul(3));
+                    }
+                    src.extend_from_slice(&0x3c00u16.wrapping_add(b as u16).to_le_bytes());
+                    src.push((r * 3 + b) as u8 % 16);
+                }
+            }
+            let mut dst = vec![0u8; size];
+            assert_eq!(q4ag_split(&src, n0, &mut dst).unwrap(), size, "a permutation must not change the byte count");
+            assert_ne!(src, dst, "the device layout is not the file layout, or the kernels would not need it");
+            let mut src_sorted = src.clone();
+            let mut dst_sorted = dst.clone();
+            src_sorted.sort_unstable();
+            dst_sorted.sort_unstable();
+            assert_eq!(src_sorted, dst_sorted, "q4ag_split must move bytes, never create or drop them");
+            for r in 0..n1 {
+                for b in 0..nb {
+                    let file = &src[r * row_bytes + b * Q4AG_BYTES..r * row_bytes + b * Q4AG_BYTES + Q4AG_BYTES];
+                    let dev_row = r * row_bytes;
+                    for i in 0..Q4AG_NIB {
+                        assert_eq!(dst[dev_row + b * Q4AG_NIB + i], file[i], "row {r} block {b} nibble {i}");
+                    }
+                    let hb = dev_row + n0 / 2 + b * Q4AG_HDR;
+                    assert_eq!(&dst[hb..hb + Q4AG_HDR], &file[Q4AG_NIB..], "row {r} block {b} header");
+                }
+            }
         }
         // The contrast, so the difference is not forgotten: Q6_K *is* repacked for the device.
         let mut ne = [1u64; 4];

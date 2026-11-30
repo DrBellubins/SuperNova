@@ -70,6 +70,9 @@ pub const PHASE8_BLOCK: u32 = BLOCK;
 
 pub const PHASE8_SPECS: &[(&str, DType, u32)] = &[
     ("sn_row_gather_q4_k_rows", DType::Any, PHASE8_BLOCK),
+    // The AWQ image's token table: same per-element walk on planed `q4_ag128` rows, and a different
+    // row stride (2144 B at k = 4096), so a separate kernel (`Docs/awq-plan.md` §7).
+    ("sn_row_gather_q4_ag_rows", DType::Any, PHASE8_BLOCK),
     ("sn_qk_head_norm_rows_f32", DType::F32, PHASE8_BLOCK),
     ("sn_kv_append_rows", DType::Any, PHASE8_BLOCK),
     ("sn_attn_prefill_f32", DType::F32, ATTN_PREFILL_BLOCK),
@@ -118,7 +121,7 @@ fn f(v: f32) -> crate::program::Arg {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm(b: &mut Builder, label: &str, tensor: &str, x: usize, y: usize, k: usize, n: usize, t: usize) -> Result<()> {
     let (off, ty) = (b.weights)(tensor)?;
-    let have = matches!(ty.as_str(), "q4_k" | "q6_k" | "f32");
+    let have = matches!(ty.as_str(), "q4_k" | "q6_k" | "f32" | "q4_ag128");
     // Phase 9: a *verify* chunk is 2-4 tokens. The tiled GEMM's reuse only starts to pay at T >= 8
     // (`gemm::pick_path` says as much, and §3.4 measures where its limit really is: the per-index
     // weight fill, not the arithmetic). For 2-4 tokens the right kernel is the streaming GEMV with
@@ -337,11 +340,11 @@ pub fn compile_chunk_opts(
 
     // ---- embedding: T rows in one launch ---------------------------------------------
     let (emb_off, emb_ty) = weights("token_embd.weight")?;
-    let have_gather = emb_ty == "q4_k";
+    let have_gather = matches!(emb_ty.as_str(), "q4_k" | "q4_ag128");
     b.push(
         "embd rows",
         "input",
-        if have_gather { "sn_row_gather_q4_k_rows" } else { "row_gather_rows" },
+        if emb_ty == "q4_ag128" { "sn_row_gather_q4_ag_rows" } else if have_gather { "sn_row_gather_q4_k_rows" } else { "row_gather_rows" },
         !have_gather,
         [((d / (PHASE8_BLOCK as usize * 16)).max(1)) as u32, t as u32, 1],
         PHASE8_BLOCK,
@@ -870,6 +873,8 @@ use crate::kernels::Kernel;
 #[derive(Clone, Copy, Debug)]
 pub struct ChunkKernels {
     pub gather: Kernel,
+    /// The AWQ image's multi-row embedding gather.
+    pub gather_q4_ag: Kernel,
     pub qk_norm: Kernel,
     pub kv_append: Kernel,
     pub attn: Kernel,
@@ -889,6 +894,7 @@ impl ChunkKernels {
         };
         Ok(ChunkKernels {
             gather: g("sn_row_gather_q4_k_rows")?,
+            gather_q4_ag: g("sn_row_gather_q4_ag_rows")?,
             qk_norm: g("sn_qk_head_norm_rows_f32")?,
             kv_append: g("sn_kv_append_rows")?,
             attn: g("sn_attn_prefill_f32")?,
@@ -934,6 +940,51 @@ pub fn chunk_checks(k: &ChunkKernels, p6: &crate::phase6::Phase6, h: &mut Harnes
     let d = 4096usize; // the embedding width the gather is used at
 
     // ---- embedding rows -----------------------------------------------------------------
+    {
+        // The `q4_ag128` version (AWQ image): three rows of a planed token table, expected values
+        // from `dq::q4ag_dequant` on the file's own bytes. Gate is equality - `(q - zp) * f16scale`
+        // is exact in f32, so a differing value is a defect (same rule as `sn gpu dq`).
+        use sn_core::dq;
+        let t = 3usize;
+        let nb = d / dq::Q4AG_BLOCK;
+        let rb = nb * dq::Q4AG_BYTES;
+        let bytes = t * rb;
+        let raw: Vec<u8> = (0..bytes).map(|i| (i as u64).wrapping_mul(2654435761) as u8 >> 1).collect();
+        let mut raw = raw;
+        for b in 0..(t * nb) {
+            let scale: u16 = if b % 2 == 0 { 0x2CCD } else { 0x3C00 };
+            let at = b * dq::Q4AG_BYTES;
+            raw[at + dq::Q4AG_SCALE] = (scale & 0xFF) as u8;
+            raw[at + dq::Q4AG_SCALE + 1] = (scale >> 8) as u8;
+            raw[at + dq::Q4AG_ZP] = (b % 16) as u8;
+        }
+        let w = h.alloc(bytes)?;
+        let mut planes = Vec::new();
+        for r in 0..t {
+            // Each row is planed on its own, exactly as `Substrate::upload_weights` planes a tensor.
+            let mut plane = vec![0u8; rb];
+            dq::q4ag_split(&raw[r * rb..(r + 1) * rb], d, &mut plane)?;
+            h.put_bytes(w + r * rb, &plane)?;
+            planes.push(plane);
+        }
+        let ids = h.alloc(t * 4)?;
+        for (row, id) in [2u32, 0, 1].iter().enumerate() {
+            h.put_bytes(ids + row * 4, &id.to_le_bytes())?;
+        }
+        let y = h.alloc(t * d * 4)?;
+        h.run("gather_rows_q4_ag", &k.gather_q4_ag, [1, t as u32, 1], 0, &[h.addr(w), h.addr(ids), h.addr(y), i(d), l(d)])?;
+        for (row, id) in [2u32, 0, 1].iter().enumerate() {
+            let src = &raw[(*id as usize) * rb..(*id as usize + 1) * rb];
+            let mut want = vec![0f32; d];
+            for b in 0..nb {
+                let blk = &src[b * dq::Q4AG_BYTES..b * dq::Q4AG_BYTES + dq::Q4AG_BYTES];
+                dq::q4ag_dequant(blk, &mut want[b * dq::Q4AG_BLOCK..][..dq::Q4AG_BLOCK]);
+            }
+            let got = h.get_f32(y + row * d * 4, d)?;
+            out.push(score(&format!("row_gather_q4_ag_rows[{row}]"), &got, &want, 0.0));
+        }
+    }
+
     {
         let t = 3usize;
         let bytes = 3 * (d / 256) * 144;

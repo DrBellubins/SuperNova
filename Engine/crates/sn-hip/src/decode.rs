@@ -602,8 +602,14 @@ fn compile_inner(
     let (emb_off, emb_ty) = weights("token_embd.weight")?;
     // Phase 6 has the gather for the type this checkpoint stores; anything else stays an honest
     // pending name rather than a wrong-typed launch.
-    let have_gather = cache.is_some() && emb_ty == "q4_k";
-    let gather_name = if have_gather { "sn_row_gather_q4_k".to_string() } else { format!("row_gather_{emb_ty}") };
+    let have_gather = cache.is_some() && matches!(emb_ty.as_str(), "q4_k" | "q4_ag128");
+    let gather_name = if !have_gather {
+        format!("row_gather_{emb_ty}")
+    } else if emb_ty == "q4_ag128" {
+        "sn_row_gather_q4_ag".to_string()
+    } else {
+        "sn_row_gather_q4_k".to_string()
+    };
     b.push(
         "embd row",
         "input",
@@ -1250,7 +1256,9 @@ impl<'a> Builder<'a> {
             None => Arg::U64(0),
         };
         let wpr = crate::gemm::pick_warps(n, k, crate::gemm::PICK_CUS);
-        let have = matches!(ty.as_str(), "q4_k" | "q6_k" | "f32");
+        // `q4_ag128` joined the list in AWQ phase D (`Docs/awq-plan.md` §12D): the kernels exist, so
+        // an AWQ image is no longer an honest pending name.
+        let have = matches!(ty.as_str(), "q4_k" | "q6_k" | "f32" | "q4_ag128");
         self.push(
             label,
             "gemv",
@@ -1398,7 +1406,9 @@ impl<'a> Builder<'a> {
             let up = format!("blk.{blk}.ffn_up.weight");
             let (g1, t1) = (self.weights)(&gate)?;
             let (g2, t2) = (self.weights)(&up)?;
-            if t1 == "q4_k" && t2 == "q4_k" {
+            // The fusion needs both matrices at one type. That is true of `q4_k` on the GGUF path and
+            // of `q4_ag128` on an AWQ image (which has no Q4_K/Q6_K split at all, §1.2).
+            if t1 == t2 && matches!(t1.as_str(), "q4_k" | "q4_ag128") {
                 let wpr = crate::gemm::pick_warps(ffn, d, crate::gemm::PICK_CUS);
                 let norm_w = if self.fusion.norm_into_gemv {
                     self.w(&format!("blk.{blk}.post_attention_norm.weight"))?
@@ -1408,7 +1418,7 @@ impl<'a> Builder<'a> {
                 self.push(
                     &format!("gemv ffn_gate+up blk.{blk}"),
                     "gemv",
-                    "gemv_q4_k_pair",
+                    &format!("gemv_{t1}_pair"),
                     false,
                     crate::gemm::gemv_grid(2 * ffn, wpr),
                     crate::ops::GEMV_BLOCK,

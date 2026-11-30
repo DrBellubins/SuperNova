@@ -333,6 +333,11 @@ impl std::fmt::Display for Path {
 pub struct Phase5 {
     pub gemv_q4_k: Kernel,
     pub gemv_q6_k: Kernel,
+    /// The AWQ block's decode GEMV / pair / multi-row / prefill GEMM (`Docs/awq-plan.md` §7).
+    pub gemv_q4_ag: Kernel,
+    pub gemv_q4_ag_pair: Kernel,
+    pub gemv_q4_ag_rows: Kernel,
+    pub gemm_q4_ag: Kernel,
     /// `ffn_gate` + `ffn_up` in one launch (Phase 7's `gemv_multi_gate_up`).
     pub gemv_q4_k_pair: Kernel,
     /// One weight pass, `T` token rows (Phase 9's speculative verify).
@@ -353,6 +358,14 @@ pub struct Phase5 {
 pub const PHASE5_SPECS: &[(&str, &str)] = &[
     ("gemv_q4_k", "sn_gemv_q4_k"),
     ("gemv_q6_k", "sn_gemv_q6_k"),
+    // The `q4_ag128` family (AWQ phase D). The **registry names** carry the qtype name, not the
+    // family's: `decode::Builder::gemv` / `prefill::gemm` derive the name they resolve from the
+    // tensor's element type (`gemv_{ty}`, `gemm_{ty}`), which is how a checkpoint's own types pick
+    // their kernels without a per-type branch at every call site. The symbols keep §7's names.
+    ("gemv_q4_ag128", "sn_gemv_q4_ag"),
+    ("gemv_q4_ag128_pair", "sn_gemv_q4_ag_pair"),
+    ("gemv_q4_ag128_rows", "sn_gemv_q4_ag_rows"),
+    ("gemm_q4_ag128", "sn_gemm_q4_ag"),
     ("gemv_q4_k_pair", "sn_gemv_q4_k_pair"),
     ("gemv_q4_k_rows", "sn_gemv_q4_k_rows"),
     ("gemv_q6_k_rows", "sn_gemv_q6_k_rows"),
@@ -405,6 +418,10 @@ impl Phase5 {
         Ok(Phase5 {
             gemv_q4_k: g("gemv_q4_k")?,
             gemv_q6_k: g("gemv_q6_k")?,
+            gemv_q4_ag: g("gemv_q4_ag128")?,
+            gemv_q4_ag_pair: g("gemv_q4_ag128_pair")?,
+            gemv_q4_ag_rows: g("gemv_q4_ag128_rows")?,
+            gemm_q4_ag: g("gemm_q4_ag128")?,
             gemv_q4_k_pair: g("gemv_q4_k_pair")?,
             gemv_q4_k_rows: g("gemv_q4_k_rows")?,
             gemv_q6_k_rows: g("gemv_q6_k_rows")?,
@@ -424,16 +441,28 @@ impl Phase5 {
         match d {
             DType::Q4K => Ok(&self.gemv_q4_k),
             DType::Q6K => Ok(&self.gemv_q6_k),
+            DType::Q4Ag => Ok(&self.gemv_q4_ag),
             DType::F32 => Ok(&self.gemv_f32),
-            other => Err(Error::msg(format!("no GEMV kernel for {other} (this checkpoint stores Q4_K, Q6_K and f32)"))),
+            other => Err(Error::msg(format!("no GEMV kernel for {other} (this checkpoint stores Q4_K, Q6_K, q4_ag128 and f32)"))),
+        }
+    }
+    /// The `ffn_gate` + `ffn_up` fusion for a type. Both are one type in every block of either file
+    /// (`Tools/tensor_census.py` for the GGUF; an AWQ image has no Q4_K/Q6_K split at all), which is
+    /// what lets one entry point serve both.
+    pub fn gemv_pair_for(&self, d: DType) -> Result<&Kernel> {
+        match d {
+            DType::Q4K => Ok(&self.gemv_q4_k_pair),
+            DType::Q4Ag => Ok(&self.gemv_q4_ag_pair),
+            other => Err(Error::msg(format!("no pair GEMV kernel for {other}"))),
         }
     }
     pub fn gemm_for(&self, d: DType) -> Result<&Kernel> {
         match d {
             DType::Q4K => Ok(&self.gemm_q4_k),
             DType::Q6K => Ok(&self.gemm_q6_k),
+            DType::Q4Ag => Ok(&self.gemm_q4_ag),
             DType::F32 => Ok(&self.gemm_f32),
-            other => Err(Error::msg(format!("no GEMM kernel for {other} (this checkpoint stores Q4_K, Q6_K and f32)"))),
+            other => Err(Error::msg(format!("no GEMM kernel for {other} (this checkpoint stores Q4_K, Q6_K, q4_ag128 and f32)"))),
         }
     }
 
@@ -442,6 +471,7 @@ impl Phase5 {
         match d {
             DType::Q4K => Ok(&self.gemv_q4_k_rows),
             DType::Q6K => Ok(&self.gemv_q6_k_rows),
+            DType::Q4Ag => Ok(&self.gemv_q4_ag_rows),
             DType::F32 => Ok(&self.gemv_f32_rows),
             other => Err(Error::msg(format!("no multi-row GEMV kernel for {other}"))),
         }
@@ -533,7 +563,17 @@ pub fn rows_checks(
     // check above already covers "two matrices, one launch". Plus every MTP-block tensor of that
     // class: the draft program runs this kernel at T = 1 on those bytes, and no trunk shape's bytes
     // can vouch for them.
-    for want in ["q4_k", "q6_k", "f32"] {
+    // Every element type the shape table actually found, in first-appearance order. This was a
+    // literal list of the three GGUF types until AWQ phase D, which is exactly how a fourth type's
+    // row GEMV would have gone unexamined: `sn gpu gemm --rows 1,2,4,8` on an AWQ image reported
+    // "0 failing" while never launching `sn_gemv_q4_ag_rows` once.
+    let mut wants: Vec<&str> = Vec::new();
+    for s in shapes {
+        if !wants.contains(&s.type_name.as_str()) {
+            wants.push(s.type_name.as_str());
+        }
+    }
+    for want in wants {
         let mut picked: Vec<&Shape> = Vec::new();
         if let Some(s) = shapes
             .iter()
@@ -561,21 +601,14 @@ pub fn rows_checks(
             let yoff = ws.alloc(s.n * t * 4)?;
             ws.put_f32(xoff, &x)?;
             let wpr = pick_warps(s.n, s.k, PICK_CUS);
-            let rows = match want {
-                "q4_k" => &p5.gemv_q4_k_rows,
-                "q6_k" => &p5.gemv_q6_k_rows,
-                _ => &p5.gemv_f32_rows,
-            };
+            let dt = dtype_of(want).unwrap_or(DType::F32);
+            let rows = p5.gemv_rows_for(dt)?;
             let p = gemv_rows_program(rows, ws.slab.addr() + ws.offsets[si] as u64, ws.saddr(xoff), ws.saddr(yoff), s.k, s.n, t, wpr, dev)?;
             p.launch(dev, stream)?;
             crate::hip::check("rows check sync", dev.api.hipStreamSynchronize.unwrap()(stream), &dev.api)?;
             let got = ws.get_f32(yoff, s.n * t)?;
             let m = Mat::by_name(g, &s.tensor)?;
-            let solo = p5.gemv_for(match want {
-                "q4_k" => DType::Q4K,
-                "q6_k" => DType::Q6K,
-                _ => DType::F32,
-            })?;
+            let solo = p5.gemv_for(dt)?;
             let mut bad_oracle = 0usize;
             let mut bad_bit = 0usize;
             let mut worst_o = 0f32;
@@ -790,10 +823,11 @@ pub struct WeightSlab {
 }
 
 /// Every shape this bench touches, uploaded to one slab **in the device layout**: Q6_K tensors are
-/// stored with 224-byte super-blocks (`dq::q6k_pad` / `dq::device_size`), because that is the only
-/// layout the kernels in `phase5.hip` read. The oracle side stays on the GGUF's own bytes, so the
-/// check is "padded bytes through the vector kernel vs wire bytes through `dq::Mat`", which is
-/// exactly the property the repack has to keep.
+/// stored with 224-byte super-blocks (`dq::q6k_pad` / `dq::device_size`) and `q4_ag128` tensors with
+/// their blocks planed into nibble and header planes (`dq::q4ag_split`), because those are the only
+/// layouts the kernels in `phase5.hip` read. The oracle side stays on the GGUF's own bytes, so the
+/// check is "repacked bytes through the vector kernel vs wire bytes through `dq::Mat`", which is
+/// exactly the property each repack has to keep.
 pub fn upload_shapes(g: &Gguf, dev: &crate::hip::Device, shapes: &[Shape], scratch_bytes: usize) -> Result<WeightSlab> {
     let mut offsets = Vec::new();
     let mut total = 0usize;
@@ -811,6 +845,10 @@ pub fn upload_shapes(g: &Gguf, dev: &crate::hip::Device, shapes: &[Shape], scrat
             let mut pad = vec![0u8; dq::device_size(t)];
             dq::q6k_pad(data, &mut pad)?;
             slab.write(&dev.api, offsets[i], &pad)?;
+        } else if t.ty == qtypes::ty::Q4_AG128 {
+            let mut plane = vec![0u8; dq::device_size(t)];
+            dq::q4ag_split(data, t.ne[0] as usize, &mut plane)?;
+            slab.write(&dev.api, offsets[i], &plane)?;
         } else {
             slab.write(&dev.api, offsets[i], data)?;
         }
@@ -1115,15 +1153,18 @@ pub fn pair_checks(p5: &Phase5, g: &Gguf, ws: &mut WeightSlab, shapes: &[Shape],
     ws.rewind();
     let mut out = Vec::new();
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let mut done = false;
+    let mut done: Vec<String> = Vec::new();
     for a in shapes {
-        if done {
-            break;
-        }
-        if a.role != "blk.N.ffn_gate.weight" || a.type_name != "q4_k" {
+        if a.role != "blk.N.ffn_gate.weight" || !matches!(a.type_name.as_str(), "q4_k" | "q4_ag128") {
             continue;
         }
-        let b = match shapes.iter().find(|s| s.role == "blk.N.ffn_up.weight" && s.type_name == "q4_k" && s.k == a.k && s.n == a.n) {
+        if done.contains(&a.type_name) {
+            continue;
+        }
+        // A pair has to be one type on both sides - that is the whole reason the fusion is one
+        // kernel. An AWQ image is one type everywhere (§1.2), so the second entry of this list is
+        // the one that gates `sn_gemv_q4_ag_pair`.
+        let b = match shapes.iter().find(|s| s.role == "blk.N.ffn_up.weight" && s.type_name == a.type_name && s.k == a.k && s.n == a.n) {
             Some(b) => b,
             None => continue,
         };
@@ -1137,8 +1178,8 @@ pub fn pair_checks(p5: &Phase5, g: &Gguf, ws: &mut WeightSlab, shapes: &[Shape],
         let wpr = pick_warps(a.n, a.k, PICK_CUS);
         let mut bld = ProgramBuilder::new(dev);
         bld.kernel(
-            "gemv q4_k pair ffn_gate+ffn_up",
-            &p5.gemv_q4_k_pair,
+            &format!("gemv {} pair ffn_gate+ffn_up", a.type_name),
+            p5.gemv_pair_for(a.dtype)?,
             gemv_grid(2 * a.n, wpr),
             0,
             &[
@@ -1167,8 +1208,9 @@ pub fn pair_checks(p5: &Phase5, g: &Gguf, ws: &mut WeightSlab, shapes: &[Shape],
         }
         // And the pair must agree with the two single launches bit-for-bit: same kernel body, same
         // accumulation order per row, so any difference is the row mapping, not rounding.
-        let pa = gemv_program(&p5.gemv_q4_k, ws.slab.addr() + ws.offsets[ia] as u64, ws.saddr(xoff), ws.saddr(ya), &shapes[ia], 0, plan.hp.rms_eps, wpr, dev)?;
-        let pb = gemv_program(&p5.gemv_q4_k, ws.slab.addr() + ws.offsets[ib] as u64, ws.saddr(xoff), ws.saddr(yb), &shapes[ib], 0, plan.hp.rms_eps, wpr, dev)?;
+        let solo_k = p5.gemv_for(a.dtype)?;
+        let pa = gemv_program(solo_k, ws.slab.addr() + ws.offsets[ia] as u64, ws.saddr(xoff), ws.saddr(ya), &shapes[ia], 0, plan.hp.rms_eps, wpr, dev)?;
+        let pb = gemv_program(solo_k, ws.slab.addr() + ws.offsets[ib] as u64, ws.saddr(xoff), ws.saddr(yb), &shapes[ib], 0, plan.hp.rms_eps, wpr, dev)?;
         pa.launch(dev, stream)?;
         pb.launch(dev, stream)?;
         crate::hip::check("pair control sync", dev.api.hipStreamSynchronize.unwrap()(stream), &dev.api)?;
@@ -1185,7 +1227,7 @@ pub fn pair_checks(p5: &Phase5, g: &Gguf, ws: &mut WeightSlab, shapes: &[Shape],
                 gate: 0.0,
             });
         }
-        done = true;
+        done.push(a.type_name.clone());
     }
     Ok(out)
 }
@@ -1311,8 +1353,11 @@ pub fn dq_checks(
     for (i, s) in shapes.iter().enumerate() {
         let t = g.tensor(&s.tensor)?;
         let waddr = ws.slab.addr() + ws.offsets[i] as u64;
-        // `q4_ag128` needs no device repack (unlike Q6_K's 210 -> 224): the file's bytes *are* the
-        // device layout. If that ever stops being true, this is where the gate says so.
+        // `q4_ag128` is repacked for the device (planed, `dq::q4ag_split`) but never *grown*, unlike
+        // Q6_K's 210 -> 224: the device bytes are the file's byte count. If that ever stops being
+        // true - a padded stride instead of planes - `device_size` gains an arm and this is where the
+        // gate says so, because the byte-per-token numbers §2.1 and `Tools/roofline.py` are quoted
+        // against the file's size.
         if s.dtype == DType::Q4Ag && dq::device_size(t) != t.size as usize {
             return Err(Error::msg(format!(
                 "{}: q4_ag128 has no device repack, so device_size({}) must equal the file's {} bytes",
@@ -1733,6 +1778,40 @@ mod tests {
         assert!(matches!(pick_path(512, 4096, 12288, 40), Path::Gemm));
         assert!(matches!(pick_path(4, 4096, 12288, 40), Path::GemvStrided { tokens: 4, .. }));
         assert_eq!(pick_path(0, 8, 8, 40), Path::Invalid);
+    }
+
+    #[test]
+    fn every_element_type_a_program_derives_a_name_for_has_a_kernel() {
+        // `decode::Builder::gemv` and `prefill::gemm` build the name they resolve **out of the
+        // tensor's own element type** (`gemv_{ty}`, `gemv_{ty}_rows`, `gemm_{ty}`), and
+        // `qtypes::name` is where that string comes from. A type the model stores with no entry
+        // here is a pending kernel inside a built graph, which reports as a plausible-looking wrong
+        // forward, not an error. This is the guard that keeps AWQ phase D's names from drifting out
+        // from under the builders (and the reason the registry names carry the qtype name while the
+        // symbols keep `Docs/awq-plan.md` §7's).
+        for ty in ["f32", "q4_k", "q6_k", "q4_ag128"] {
+            assert!(dtype_of(ty).is_some(), "{ty} has no DType, so model_shapes would refuse it");
+            for name in [format!("gemv_{ty}"), format!("gemv_{ty}_rows"), format!("gemm_{ty}")] {
+                assert!(PHASE5_SPECS.iter().any(|(n, _)| *n == name), "{name} is not registered");
+            }
+        }
+        // The `ffn_gate` + `ffn_up` fusion is opted into by name as well, for the types where both
+        // sides are one type (`decode`'s gate/up path checks exactly this pair of names).
+        for ty in ["q4_k", "q4_ag128"] {
+            let name = format!("gemv_{ty}_pair");
+            assert!(PHASE5_SPECS.iter().any(|(n, _)| *n == name), "{name} is not registered");
+        }
+        // ...and the embedding gather, which the decode/chunk/MTP builders pick by type name too.
+        for name in [
+            "sn_row_gather_q4_k",
+            "sn_row_gather_q4_ag",
+            "sn_row_gather_q4_k_rows",
+            "sn_row_gather_q4_ag_rows",
+        ] {
+            let here = crate::phase6::PHASE6_SPECS.iter().any(|(n, _, _)| *n == name)
+                || crate::prefill::PHASE8_SPECS.iter().any(|(n, _, _)| *n == name);
+            assert!(here, "{name} is not registered");
+        }
     }
 
     #[test]

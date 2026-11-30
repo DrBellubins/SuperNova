@@ -337,7 +337,25 @@ impl Engine {
                 };
                 let n = WIN.min(t.size as usize);
                 let got = wslab.read(&api, *off as usize, n)?;
-                let want = &data[t.offset as usize..t.offset as usize + n];
+                // The **device** layout is not always the file layout, and this check runs against
+                // the device's bytes. For Q6_K the answer is free: the slab's first 192 bytes are
+                // inside the first (padded) super-block, so a prefix compare is a true compare.
+                // `q4_ag128` is planed per row (`dq::q4ag_split`, AWQ phase D), which moves bytes
+                // from byte 0, so the expected window is the repack of the whole file rows that
+                // cover it - the check still compares the device against the file, through the one
+                // function that claims the two are the same bytes.
+                let plane: Vec<u8>;
+                let want: &[u8] = if t.ty == sn_core::qtypes::ty::Q4_AG128 {
+                    let rb = sn_core::dq::q4ag_row_bytes(t.ne[0] as usize);
+                    let rows = n.div_ceil(rb).max(1);
+                    let from = t.offset as usize;
+                    let mut dst = vec![0u8; rows * rb];
+                    sn_core::dq::q4ag_split(&data[from..from + rows * rb], t.ne[0] as usize, &mut dst)?;
+                    plane = dst;
+                    &plane[..n]
+                } else {
+                    &data[t.offset as usize..t.offset as usize + n]
+                };
                 checked += 1;
                 if got != want {
                     let at = got.iter().zip(want).position(|(a, b)| a != b).unwrap_or(0);

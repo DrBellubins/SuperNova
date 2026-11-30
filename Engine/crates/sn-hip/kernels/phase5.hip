@@ -942,33 +942,45 @@ extern "C" __global__ void sn_dbg_args(float* __restrict__ out, int k, int n,
 // ---------------------------------------------------------------------------------------------
 // `q4_ag128` — the private AWQ-derived element type (`Docs/awq-plan.md` §6).
 //
-// The fast kernels for this type are phase D. This one is not one of them: it is the **device-side
-// scalar oracle** phase C's gate asks for (`Docs/awq-plan.md` 12C) — one thread per element, byte
-// loads only, no shared memory, no algebraic rearrangement, nothing clever. It exists to answer a
-// question that must be answered before a fast kernel can be trusted: do the bytes that reached the
-// device decode, *on the device*, to exactly the values `sn-core::dq::q4ag_dequant` says they
-// decode to on the host? A GEMV kernel that disagrees with the host oracle can be wrong about the
-// encoding, about the row stride, or about its own arithmetic; this kernel has no arithmetic to be
-// wrong about, so a failure here localises to the first two.
+// THE DEVICE LAYOUT IS NOT THE FILE LAYOUT. This is the alignment decision `Docs/awq-plan.md`
+// §12C/§12D says phase D has to make, so it is made here, in one paragraph, and everything below
+// reads the layout it chooses.
 //
-// Layout is `dq.rs`'s (`Q4AG_*`), re-derived from the checkpoint in `Docs/awq-plan.md` §1.2:
-//   block_q4_ag128 = { qs:u8[64] @0 (128 codes, low nibble of byte i is element 2i),
-//                      scale:f16 @64 (the checkpoint's own f16, copied bit-for-bit),
-//                      zp:u8 @66 (unsigned 0..15 — never the GPTQ -2^(b-1) convention) }
-// so value = (q - zp) * scale and the dequant is exact in f32.
+// A file block is 67 B: 64 nibble bytes, then an f16 scale and a byte zero-point. Block `b` of a
+// row therefore starts at 67b, which is 2-aligned at best — the Q6_K situation (210 B, 210 % 16
+// == 2), where the answer was a *staging* decision: `dq::q6k_pad` gives the super-blocks a 224-byte
+// device stride so the vector loads exist. The two options §12C lists for this type are byte loads
+// (no staging, no extra bytes, and the Q6_K history says it measures ~45 % of the vector form) or a
+// padded stride (72 B = 8-aligned costs +7.5 % of the bytes, 80 B = 16-aligned costs +19 %, which
+// hands back the whole §2.1 byte win this phase exists to collect).
 //
-// Note the stride: a block is 67 bytes, so block `b` of a row starts at 67b and **no** block after
-// the first is 2-byte aligned, let alone 4- or 16-byte aligned. Reading it with byte loads is
-// therefore deliberate, not laziness — the same reason `SN_Q6K_STRIDE` pads 210 to 224 is a
-// *staging* decision, and phase D has to make that decision explicitly for this type (pad to 80 B,
-// or keep 67 B and handle unaligned fields). `row_bytes` arrives as an argument so the gate covers
-// `dq::Mat::row_bytes`'s arithmetic for the new type, not just its nibble order.
+// There is a third option that costs no bytes and lands every load: **split the block into planes
+// per row**. A row becomes
+//
+//     [ 64·nb bytes: the nibble planes of blocks 0..nb-1, concatenated, block b at 64b ]
+//     [  3·nb bytes: the headers, block b at 3b = scale:f16 LE, zp:u8                     ]
+//
+// `row_bytes` is still 67·nb, so `dq::device_size`, the offset arithmetic in `upload_weights`, the
+// plan model and `Tools/roofline.py`'s byte count are all unchanged — the repack is a permutation,
+// not an expansion (the measured bytes are in §12D). Alignment works out because every `k` in this
+// model is a multiple of 128: the nibble plane starts at the row start and is 64·nb = 2048/4096/
+// 6144 B, and the header plane follows it, so with a 256-aligned tensor base every row start
+// (67·nb = 2144/4288/6432), every nibble plane and every header plane is 16-byte aligned. A
+// wavefront then reads **eight whole blocks per iteration** (32 lanes x 16 B = 512 B = 8 x 64),
+// which is the same perfectly-coalesced pattern `sn_gemv_q4_k` uses, and reads 24 header bytes
+// that 32 lanes touch redundantly — L1 broadcast, not DRAM traffic.
+//
+// `dq::q4ag_split` in `sn-core::dq` is the one place that knows how to make those bytes; the two
+// uploaders (`Substrate::upload_weights`, `gemm::upload_shapes`) call it, and every kernel below —
+// including the phase C scalar oracle, which now reads planes too — reads only that layout. The
+// host oracle (`dq::Mat`) keeps reading the file's own bytes, which is what makes `sn gpu dq` and
+// `sn gpu gemm` the check they claim to be: planes through the vector kernel vs wire bytes through
+// `dq::Mat`.
 // ---------------------------------------------------------------------------------------------
-#define SN_Q4AG_BLOCK 128
-#define SN_Q4AG_BYTES 67
-#define SN_Q4AG_QS 0
-#define SN_Q4AG_SCALE 64
-#define SN_Q4AG_ZP 66
+#define SN_Q4AG_K 128        // elements per block
+#define SN_Q4AG_BYTES 67     // file bytes per block, and per row: nb * 67
+#define SN_Q4AG_NIB 64       // nibble bytes per block (the first plane)
+#define SN_Q4AG_HDR 3        // header bytes per block (the second plane): scale f16 LE, zp u8
 
 /// Dequantise `nrows` rows starting at row `row0` of a k-contiguous `q4_ag128` tensor whose rows are
 /// `row_bytes` apart, writing `out` in element order. Grid-stride: the caller may launch any grid.
@@ -979,13 +991,225 @@ extern "C" __global__ void sn_dq_q4_ag(const unsigned char* __restrict__ W, floa
     for (size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x; e < total; e += step) {
         const size_t r = e / (size_t)row_elems;          // row within this launch
         const int i = (int)(e % (size_t)row_elems);      // element within the row
-        const unsigned char* b = W + (size_t)(row0 + r) * (size_t)row_bytes
-                                   + (size_t)(i / SN_Q4AG_BLOCK) * SN_Q4AG_BYTES;
-        const int j = i & (SN_Q4AG_BLOCK - 1);
-        const unsigned char qb = b[j >> 1];
-        const int q = (j & 1) ? (qb >> 4) : (qb & 0xF);
+        const unsigned char* wr = W + (size_t)(row0 + r) * (size_t)row_bytes;
+        // One byte load from the nibble plane, three from the header plane: element 2j is the low
+        // nibble of nibble byte j and 2j+1 the high one (`dq::q4ag_dequant`, `Docs/awq-plan.md`
+        // §1.2/§6). Nothing here is vectorised on purpose: this is the reading a fast kernel is
+        // blamed against, so it must have no arithmetic and no layout assumption of its own beyond
+        // the planes above.
+        const unsigned char qb = wr[(i >> 1)];
+        const int q = (i & 1) ? (qb >> 4) : (qb & 0xF);
+        const unsigned char* hb = wr + (size_t)(row_elems >> 1) + (size_t)(i / SN_Q4AG_K) * SN_Q4AG_HDR;
+        const unsigned short sh = (unsigned short)hb[0] | ((unsigned short)hb[1] << 8);
         // Two byte loads, then the device's own f16 -> f32: `f16_to_f32` in `dq.rs` on the host.
-        const unsigned short sh = (unsigned short)b[SN_Q4AG_SCALE] | ((unsigned short)b[SN_Q4AG_SCALE + 1] << 8);
-        out[e] = ((float)q - (float)b[SN_Q4AG_ZP]) * sn_ld_f16(sh);
+        out[e] = ((float)q - (float)hb[2]) * sn_ld_f16(sh);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The phase D fast path. `sn_q4ag_row_dot_n` is the one implementation of the format, in the same
+// shape as `sn_q4k_row_dot_n` / `sn_q6k_row_dot_n`: the weight side is loaded once, the
+// activation side is per token, and `acc[0..T]` comes back **unreduced** for the caller to reduce
+// with `sn_row_group_sum` (fixed order, no atomics — the Phase 3 determinism property).
+//
+// The arithmetic is the factored form of the same contract `dq::q4ag_dot` uses:
+//     sum_i (q_i - zp) * s * x_i  =  s * ( sum(q_i * x_i) - zp * sum(x_i) )
+// one f16 read and one zp byte per **128** elements (Q4_K decodes a scale/min pair per 32), and no
+// per-element dequantise-and-multiply: 8 mask/shifts and 8 multiply-adds per 4 bytes, exactly the
+// cost `sn_gemv_q4_k` pays for the same 4 bytes, with a fourth the header work. That is what the
+// §12D gate ("within 5 % of the Q4_K GEMV's achieved GB/s") is really testing.
+//
+// The folded pre-norm is the same `norm_w`/`eps` pair the other row dots take, so the Phase 7
+// `norm_into_gemv` fusion works for this type without a second kernel; the common `rsqrt` factor is
+// applied to the finished block sum once, exactly as `sn_f32_row_dot_n` does.
+// ---------------------------------------------------------------------------------------------
+
+template <int T>
+__device__ __forceinline__ void sn_q4ag_row_dot_n(const unsigned char* __restrict__ wr, const float* __restrict__ x,
+                                                  long xs, int k, const float* __restrict__ norm_w, float eps,
+                                                  int warps_per_row, int in_row, float* red, float* acc) {
+    const int lane = in_row & 31;
+    const int wpr_idx = in_row >> 5;
+
+    float nrm[T];
+#pragma unroll
+    for (int t = 0; t < T; t++) {
+        nrm[t] = norm_w ? sn_norm_scale(x + (long)t * xs, k, eps) : 1.0f;
+    }
+
+    const int nb = k / SN_Q4AG_K;
+    const unsigned char* hdr = wr + (size_t)(k >> 1);   // the header plane of this row
+    const int sb = lane >> 2;   // which of the eight blocks this wavefront covers
+    const int h = lane & 3;     // which uint4 of that block's 64 nibble bytes
+
+    for (int b0 = wpr_idx * 8; b0 < nb; b0 += warps_per_row * 8) {
+        const int b = b0 + sb;
+        if (b >= nb) continue;
+        const SnU4 q = reinterpret_cast<const SnU4*>(wr + (size_t)b * SN_Q4AG_NIB)[h];
+        const unsigned char* hb = hdr + (size_t)b * SN_Q4AG_HDR;
+        // The header plane is 3 bytes per block, so the f16 is read from two bytes rather than with
+        // an aligned 2-byte load; that is two L1 byte loads per 32 values, not a per-value cost.
+        const float bs = sn_ld_f16((unsigned short)hb[0] | ((unsigned short)hb[1] << 8));
+        const float bz = (float)hb[2];
+
+        // The 16 bytes this lane loaded are elements 32h..32h+63 of the block: byte j of the plane
+        // holds element 2i in its low nibble and 2i+1 in its high one, so a dword's four bytes are
+        // eight consecutive elements (two float4s), not two 4-element streams like Q4_K's halves.
+        const int e0 = b * SN_Q4AG_K + 32 * h;
+#pragma unroll
+        for (int t = 0; t < T; t++) {
+            const float* xt = x + (long)t * xs;
+            float sx = 0.0f, sq = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const unsigned int qw = q[i];
+                const SnF4 xa = reinterpret_cast<const SnF4*>(xt + e0 + 8 * i)[0];
+                const SnF4 xb = reinterpret_cast<const SnF4*>(xt + e0 + 8 * i + 4)[0];
+                float wa[4], wb[4];
+                if (norm_w) {
+                    const SnF4 na = reinterpret_cast<const SnF4*>(norm_w + e0 + 8 * i)[0];
+                    const SnF4 nb2 = reinterpret_cast<const SnF4*>(norm_w + e0 + 8 * i + 4)[0];
+                    wa[0] = xa.x * na.x; wa[1] = xa.y * na.y; wa[2] = xa.z * na.z; wa[3] = xa.w * na.w;
+                    wb[0] = xb.x * nb2.x; wb[1] = xb.y * nb2.y; wb[2] = xb.z * nb2.z; wb[3] = xb.w * nb2.w;
+                } else {
+                    wa[0] = xa.x; wa[1] = xa.y; wa[2] = xa.z; wa[3] = xa.w;
+                    wb[0] = xb.x; wb[1] = xb.y; wb[2] = xb.z; wb[3] = xb.w;
+                }
+                sq += (float)((qw >> 0) & 0xFu) * wa[0] + (float)((qw >> 4) & 0xFu) * wa[1] +
+                      (float)((qw >> 8) & 0xFu) * wa[2] + (float)((qw >> 12) & 0xFu) * wa[3];
+                sq += (float)((qw >> 16) & 0xFu) * wb[0] + (float)((qw >> 20) & 0xFu) * wb[1] +
+                      (float)((qw >> 24) & 0xFu) * wb[2] + (float)((qw >> 28) & 0xFu) * wb[3];
+                sx += wa[0] + wa[1] + wa[2] + wa[3] + wb[0] + wb[1] + wb[2] + wb[3];
+            }
+            // `value = (q - zp) * scale`, and the norm's `rsqrt` factor is common to the whole row.
+            //
+            // The rounding is written with the intrinsics, and that is not decoration. Both entry
+            // points below instantiate *this* body, so a difference between them can only come from
+            // the compiler - and one did: in the T-row kernel `norm_w` is a literal `nullptr`, so
+            // `nrm[t]` folds to 1.0f, the multiply disappears, and `bs*sq - bs*bz*sx` gets contracted
+            // into a different sequence of fused operations than in the single-row GEMV, where
+            // `norm_w` is a run-time argument. The result was a 2e-7 relative difference between two
+            // kernels that contain the same source - enough to fail the Phase 9 "a verify step is
+            // bit-identical to the decode GEMV" gate (NMSE against the scalar oracle stayed at 1e-13,
+            // so the values were right and only the *order* was not). Pinning each operation's
+            // rounding makes the two instantiations the same sum by construction. The cost is two
+            // extra roundings per 128 values, not extra instructions: FMA is still what the compiler
+            // emits for the nibble products above.
+            const float p1 = __fmul_rn(bs, sq);
+            const float p2 = __fmul_rn(__fmul_rn(bs, bz), sx);
+            // The folded pre-norm is a common factor of every term, so it goes on the block's term
+            // rather than on each activation read - and on the *term*, never on `acc[t]`, which
+            // carries the earlier blocks: scaling the accumulator per block would apply it once per
+            // super-block (it did, and every `+ norm folded` row came out with NMSE ~1e1).
+            float term = __fadd_rn(p1, -p2);
+            if (nrm[t] != 1.0f) {
+                term = __fmul_rn(term, nrm[t]);
+            }
+            acc[t] = __fadd_rn(acc[t], term);
+        }
+    }
+}
+
+/// The single-row form, same contract as `sn_q4k_row_dot`: the template plus the reduce.
+__device__ __forceinline__ float sn_q4ag_row_dot(const unsigned char* __restrict__ wr, const float* __restrict__ x,
+                                                 int k, const float* __restrict__ norm_w, float eps, int warps_per_row,
+                                                 int in_row, float* red) {
+    float acc = 0.0f;
+    sn_q4ag_row_dot_n<1>(wr, x, 0, k, norm_w, eps, warps_per_row, in_row, red, &acc);
+    return sn_row_group_sum(acc, red, warps_per_row);
+}
+
+extern "C" __global__ void sn_gemv_q4_ag(const unsigned char* __restrict__ W, const float* __restrict__ x,
+                                         float* __restrict__ y, int k, int n, const float* __restrict__ norm_w,
+                                         float eps, int warps_per_row) {
+    __shared__ float red[SN_GEMV_BLOCK];
+    const int threads_per_row = 32 * warps_per_row;
+    const int rows_per_wg = SN_GEMV_BLOCK / threads_per_row;
+    const int row = (int)blockIdx.x * rows_per_wg + (int)threadIdx.x / threads_per_row;
+    if (row >= n) return;
+    const int in_row = (int)threadIdx.x % threads_per_row;
+    const float v = sn_q4ag_row_dot(
+        W + (size_t)row * (size_t)((k / SN_Q4AG_K) * SN_Q4AG_BYTES), x, k, norm_w, eps, warps_per_row, in_row, red);
+    if ((in_row >> 5) == 0 && ((threadIdx.x & 31) == 0)) y[row] = v;
+}
+
+/// Two `q4_ag128` matrices with the same `(k, n)` and the same input in one launch — the
+/// `ffn_gate` + `ffn_up` fusion, which is *more* relevant here than on the GGUF path because an AWQ
+/// image stores every FFN at one type (`Tools/tensor_census.py` on the GGUF says `ffn_down` is
+/// Q4_K/Q6_K by block; there is no such split in this one). Same row mapping as
+/// `sn_gemv_q4_k_pair`, and the same single implementation of the format underneath.
+extern "C" __global__ void sn_gemv_q4_ag_pair(const unsigned char* __restrict__ W1, const unsigned char* __restrict__ W2,
+                                              const float* __restrict__ x, float* __restrict__ y1, float* __restrict__ y2,
+                                              int k, int n, const float* __restrict__ norm_w, float eps,
+                                              int warps_per_row) {
+    __shared__ float red[SN_GEMV_BLOCK];
+    const int threads_per_row = 32 * warps_per_row;
+    const int rows_per_wg = SN_GEMV_BLOCK / threads_per_row;
+    const int gr = (int)blockIdx.x * rows_per_wg + (int)threadIdx.x / threads_per_row;
+    if (gr >= 2 * n) return;
+    const bool first = gr < n;
+    const int row = first ? gr : gr - n;
+    const unsigned char* W = first ? W1 : W2;
+    const int in_row = (int)threadIdx.x % threads_per_row;
+    const float v = sn_q4ag_row_dot(
+        W + (size_t)row * (size_t)((k / SN_Q4AG_K) * SN_Q4AG_BYTES), x, k, norm_w, eps, warps_per_row, in_row, red);
+    if ((in_row >> 5) == 0 && ((threadIdx.x & 31) == 0)) {
+        if (first) { y1[row] = v; } else { y2[row] = v; }
+    }
+}
+extern "C" __global__ void sn_gemv_q4_ag_rows(const unsigned char* __restrict__ W, const float* __restrict__ x,
+                                              float* __restrict__ y, int k, int n, int T, long xstride, long ystride,
+                                              int warps_per_row) {
+    __shared__ float red[SN_GEMV_BLOCK];
+    if (T < 1 || T > SN_ROWS_MAX) return;
+    const int threads_per_row = 32 * warps_per_row;
+    const int rows_per_wg = SN_GEMV_BLOCK / threads_per_row;
+    const int row = (int)blockIdx.x * rows_per_wg + (int)threadIdx.x / threads_per_row;
+    if (row >= n) return;
+    const int in_row = (int)threadIdx.x % threads_per_row;
+    const unsigned char* wr = W + (size_t)row * (size_t)((k / SN_Q4AG_K) * SN_Q4AG_BYTES);
+    switch (T) {
+        SN_ROWS_CASE(1, sn_q4ag_row_dot_n<1>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
+        SN_ROWS_CASE(2, sn_q4ag_row_dot_n<2>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
+        SN_ROWS_CASE(3, sn_q4ag_row_dot_n<3>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
+        SN_ROWS_CASE(4, sn_q4ag_row_dot_n<4>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
+        SN_ROWS_CASE(5, sn_q4ag_row_dot_n<5>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
+        SN_ROWS_CASE(6, sn_q4ag_row_dot_n<6>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
+        SN_ROWS_CASE(7, sn_q4ag_row_dot_n<7>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
+        SN_ROWS_CASE(8, sn_q4ag_row_dot_n<8>(wr, x, xstride, k, nullptr, 0.0f, warps_per_row, in_row, red, acc));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `q4_ag128` above
+// ---------------------------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------------------------
+// The tiled prefill GEMM for `q4_ag128`: the same `sn_gemm_body` the Q4_K/Q6_K/f32 paths use, with
+// a one-value weight loader for the planed layout. `sn_gemm_body` dequantises the weight tile into
+// shared memory, so this is the one place the type is read by element index rather than by wavefront
+// stream; getting it wrong is what the `gemm ... x T=8/64/512` rows of `sn gpu gemm` catch, and the
+// reason it exists at all is that `pick_path` sends T >= 8 to this kernel whatever the type.
+// ---------------------------------------------------------------------------------------------
+
+/// Dequantise element `kk` of weight row `row`. Same two planes the GEMV reads: the nibble plane at
+/// the row start (`kk/2` is the byte, the parity of `kk` the nibble), the 3-byte header plane at
+/// `row_elems/2 + 3*(kk/128)`.
+__device__ __forceinline__ float sn_w1_q4ag(const unsigned char* W, int row, int k, int kk) {
+    const int nb = k / SN_Q4AG_K;
+    const unsigned char* wr = W + (size_t)row * (size_t)(nb * SN_Q4AG_BYTES);
+    const int q = (wr[kk >> 1] >> ((kk & 1) * 4)) & 0xFu;
+    const unsigned char* hb = wr + (size_t)(k >> 1) + (size_t)(kk / SN_Q4AG_K) * SN_Q4AG_HDR;
+    return ((float)q - (float)hb[2]) * sn_ld_f16((unsigned short)hb[0] | ((unsigned short)hb[1] << 8));
+}
+
+struct SnLoadQ4Ag {
+    const unsigned char* W;
+    int k;
+    __device__ float operator()(int row, int kk) const { return sn_w1_q4ag(W, row, k, kk); }
+};
+
+extern "C" __global__ void sn_gemm_q4_ag(const unsigned char* __restrict__ W, const float* __restrict__ X,
+                                         float* __restrict__ Y, int k, int n, int T) {
+    sn_gemm_body(X, Y, k, n, T, SnLoadQ4Ag{W, k});
 }

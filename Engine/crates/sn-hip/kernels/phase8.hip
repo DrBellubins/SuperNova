@@ -149,6 +149,36 @@ extern "C" __global__ void sn_row_gather_q4_k_rows(const unsigned char* __restri
 // ----------------------------------------------------------------------------------------------
 // per-head Q/K norm over a chunk (§2.3)
 // ----------------------------------------------------------------------------------------------
+// the `q4_ag128` embedding rows (AWQ image, §7's `sn_row_gather_q4_ag_rows`)
+//
+// `sn_row_gather_q4_ag` for a chunk: the row index comes from `ids[t]` because a chunk has T of
+// them. Planed layout again (`dq::q4ag_split`), and the same 2144-byte row this type has.
+// ----------------------------------------------------------------------------------------------
+
+#define SN_Q4AG_K 128
+#define SN_Q4AG_BYTES 67
+#define SN_Q4AG_HDR 3
+
+extern "C" __global__ void sn_row_gather_q4_ag_rows(const unsigned char* __restrict__ W,
+                                                    const unsigned int* __restrict__ ids,
+                                                    float* __restrict__ y, int k, long ld) {
+    const int t = (int)blockIdx.y;
+    const long row = (long)ids[t];
+    const int nb = k / SN_Q4AG_K;
+    const unsigned char* wr = W + row * (long)nb * SN_Q4AG_BYTES;
+    const unsigned char* hdr = wr + (k >> 1);
+    const int lo = ((int)blockIdx.x * SN_BLOCK + (int)threadIdx.x) * 16;
+    const int hi = lo + 16;
+    for (int v = lo; v < hi; v++) {
+        if (v >= k) break;
+        const int q = (wr[v >> 1] >> ((v & 1) * 4)) & 0xFu;
+        const unsigned char* hb = hdr + (v / SN_Q4AG_K) * SN_Q4AG_HDR;
+        const float s = sn8_ld_f16(hb);
+        y[(long)t * ld + v] = ((float)q - (float)hb[2]) * s;
+    }
+}
+
+// ----------------------------------------------------------------------------------------------
 
 /// `grid = (n_qh + n_kh, T)`, one head per workgroup, `SN_BLOCK` threads. The decode kernel is the
 /// same computation for T = 1; here the token offset is a stride, and the head loop is unchanged.

@@ -103,8 +103,8 @@ pub fn compile_mtp(
     b.push(
         "mtp embd row",
         "input",
-        if emb_ty == "q4_k" { "sn_row_gather_q4_k_rows" } else { "row_gather_rows" },
-        emb_ty != "q4_k",
+        gather_rows_name(&emb_ty),
+        !matches!(emb_ty.as_str(), "q4_k" | "q4_ag128"),
         [((d / (crate::ops::BLOCK as usize * 16)).max(1)) as u32, 1, 1],
         crate::ops::BLOCK,
         0,
@@ -223,4 +223,15 @@ pub fn register_phase9(dev: &crate::hip::Device, reg: &mut crate::kernels::Kerne
         n += 1;
     }
     Ok(n)
+}
+
+/// The multi-row embedding gather for an embedding type that has one (AWQ phase D adds
+/// `q4_ag128`; `Docs/awq-plan.md` §7). A name table rather than an inline conditional because the
+/// pending-name fallback is the point: an unsupported type must say so, not launch the wrong kernel.
+fn gather_rows_name(ty: &str) -> &'static str {
+    match ty {
+        "q4_k" => "sn_row_gather_q4_k_rows",
+        "q4_ag128" => "sn_row_gather_q4_ag_rows",
+        _ => "row_gather_rows",
+    }
 }

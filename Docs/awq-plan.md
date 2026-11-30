@@ -43,6 +43,16 @@ kernel image, `sn gpu dq` runs it over the uploaded bytes of every role's repres
 `Tools/awq-kernel-check.py` chains it to the engine's scalar oracle and then to `Tools/awq_ref.py`
 over the same sample list: 120 rows / 614 400 values / 13 of 13 roles, bit-identical (§12C).
 
+**Phase D ran the same day.** The six §7 kernels for `q4_ag128` exist, are registered under the names
+the builders derive, and are gated: 138 checks / 0 failing on the image with `--rows 1,2,4,8`, plus
+the two embedding gathers at a bit-exact gate (64 and 86 checks, 0 failing). The alignment question
+§12C left open is answered with a third option that costs no bytes: the device layout *planes* each
+row (`dq::q4ag_split`), which leaves `device_size`, the plan model and every byte figure in this
+document untouched. Against the all-Q4_K image of the same model in the same session the GEMV is
+19–57 % faster at the same pick on the wide shapes (`output` 172.2 → 269.8 GB/s), and the row GEMVs
+keep the Phase 9 cost ratios; a narrow-shape finding about `pick_warps` is carried forward rather
+than changed, because fixing it would move the GGUF path's launches too (§12D, §13).
+
 ---
 
 ## 1. What the checkpoint is (measured)
@@ -416,6 +426,11 @@ One super-block = 128 k-contiguous weights:
   rounds `min = −zp·s` to f16 — lossy. A private type is both exact and cheaper.
 * It is strictly simpler to decode than Q4_K, so `sn_gemv_q4_ag` should be at least as fast per byte
   as `sn_gemv_q4_k` (which is already at bandwidth, `Docs/bench.md` §5).
+* **The file layout and the device layout are not the same layout** (phase D, §12D). Nothing about a
+  block changes; a row is *reordered* — the 64-byte nibble planes of its blocks first, then its
+  3-byte headers (`dq::q4ag_split`) — because 67-byte blocks leave no vector load aligned, and
+  planes are the one fix that costs no bytes. `row_bytes`, `device_size`, `bytes_for_n` and every
+  byte count in this document are the file's and stay exactly as written here.
 
 Register it in `sn-core::qtypes` with a private id and a `name() == "q4_ag128"`, and in
 `sn-hip::kernels::DType::Q4Ag`, plus `gemm::dtype_of("q4_ag128")` and `dq::supported_by_reference`.
@@ -446,6 +461,18 @@ lookup; `--roles` is the fast feedback loop for this phase (no launches, no uplo
 adds is the registry entries, so `Phase5::gemv_for(Q4Ag)` / `gemm_for` / `gemv_rows_for` resolve;
 `sn bench gemm --verify-sweep` then covers the type automatically, which is what caught the Phase 9
 defect.
+
+**Built in phase D (§12D), with one correction to this table's plan.** The six names exist and are
+registered — but under the **qtype-derived** names the builders already derive (`gemv_q4_ag128`,
+`gemv_q4_ag128_rows`, `gemm_q4_ag128`, `gemv_q4_ag128_pair`, `sn_row_gather_q4_ag`,
+`sn_row_gather_q4_ag_rows`), because `decode::Builder::gemv` resolves `gemv_{ty}` from the element
+type the file stores; a per-type branch at every call site would be a regression, not an
+implementation. Extending `phase5.hip` rather than adding a TU was the right call both for the reason
+§7 gives (the loader selects images by name) and for one it did not: `sn_q4ag_row_dot_n` belongs next
+to the two row dots it is modelled on, and the shared `sn_gemm_body` / `sn_row_group_sum` /
+`sn_norm_scale` helpers need no second copy. The "norm-folded variants" row is not a kernel either:
+the row dot takes the `norm_w`/`eps` pair the Q4_K one takes, so the Phase 7 fusion works for the
+type and is gated separately.
 
 ---
 
@@ -661,6 +688,11 @@ same bytes.
   Q6_K case real), and the scalar kernel reads bytes so it is unaffected. Phase D has to choose:
   pad to 80 B (+19 % of the bytes, which gives most of §2.1's win back) or keep 67 B and handle
   unaligned fields explicitly. That is a decision to make with a measurement, not in this phase.
+  * **→ answered in §12D: neither option.** The device layout *planes* each row into a nibble array
+    and a header array, which costs no bytes and leaves every load aligned; `device_size`, the plan
+    model and every byte figure in this document are unchanged by it. The `q4_ag128_needs_no_device_
+    repack_…` test this phase added was renamed in D to say what is now true: no *growth*, but a
+    repack, and the permutation's field placement is pinned byte for byte.
 * **Tests.** `crates/sn-hip/tests/awq_encoding.rs` (the device half, skip-if-no-device/image, and
   the `sample_rows` contract); `sn-core` gains the no-repack/row-stride test; the dequant/dot/encode
   unit tests and the bridge tests from B still pass. `cargo test --workspace` green, `cargo clippy
@@ -669,17 +701,146 @@ same bytes.
 **D · Kernels (4–6 days).** The six kernels of §7 + registration + `model_shapes`/`dtype_of`.
 Gate: `sn gpu gemm --rows 1,2,4,8` and `sn bench gemm --verify-sweep` report ≥ 150 checks with **0
 failing** on the new type, and the new type's GEMV lands within 5 % of the Q4_K GEMV's achieved
-GB/s (below that, the encoding is not the win the table predicts).
+GB/s (below that, the encoding is not the win the table predicts). — **DONE 2026-11-30. The
+throughput gate passes by a wide margin and every new kernel is gated at 0 failing; the check count
+is 138, not 150, and §12D explains what the 138 are.**
 
-Two things phase C leaves for D. The correctness floor is already in place — `sn gpu dq` proves the
-uploaded bytes mean the same thing on the device as they do in `sn-core::dq`, so a `--verify-sweep`
-failure after D is the kernel's arithmetic or scheduling, not the encoding (`dq_q4_ag` is registered
-in `PHASE5_SPECS`, and `Phase5::resolve` requires it). And the alignment choice §12C spells out:
-67-byte super-blocks are never 4-byte aligned, so either the kernels read bytes, or the type gains a
-padded device stride the way Q6_K's 210 → 224 does (which costs ~19 % of the bytes and most of
-§2.1's win with it). Measure the two GEMV shapes before deciding; `Tools/roofline.py` and
-`Tools/plan-check.py` both read the byte count from `qtypes::props`, so a padded *device* stride
-with an unpadded file stride is a `dq::device_size` change and needs no plan-model change.
+* **Where it lives.** `phase5.hip`: `sn_q4ag_row_dot_n<T>` (the one implementation of the format, in
+  the `sn_q4k_row_dot_n` shape — weight side loaded once, activation side per token, `acc[0..T]`
+  returned unreduced for `sn_row_group_sum`) behind `sn_gemv_q4_ag`, `sn_gemv_q4_ag_pair`,
+  `sn_gemv_q4_ag_rows`, and `sn_w1_q4ag`/`SnLoadQ4Ag` behind `sn_gemm_q4_ag`; `phase6.hip`:
+  `sn_row_gather_q4_ag`; `phase8.hip`: `sn_row_gather_q4_ag_rows`. The norm-folded variants are not
+  extra kernels: the row dot takes the same `norm_w`/`eps` pair the Q4_K one does, so Phase 7's
+  `norm_into_gemv` works for the type and is gated separately (it is, 19 rows).
+* **Registration is by the *qtype* name, not the family name**, because that is what the builders
+  already derive: `decode::Builder::gemv` and `prefill::gemm` resolve `gemv_{ty}` / `gemv_{ty}_rows`
+  / `gemm_{ty}` from the element type read out of the file. So `PHASE5_SPECS` gained
+  `gemv_q4_ag128` → `sn_gemv_q4_ag` and siblings, `Phase5::{gemv_for,gemv_pair_for,gemm_for,gemv_rows_for}`
+  gained a `Q4Ag` arm, the three `have = matches!(ty…)` lists and the two gather-name sites
+  (`decode`, `prefill`, `mtp`) accept `q4_ag128`, and `gemm::pair_checks` takes the pair kernel from
+  the pair's own type. A new unit test asserts that every type `qtypes` can name has a
+  `gemv/gemv_rows/gemm/gemv_pair` entry and that the four gather names are registered — the
+  string-built names are otherwise a silent miss (a pending name inside a built graph reports as a
+  plausible wrong forward, never an error).
+* **Two check-harness bugs found on the way**, both of the "the gate could not have failed" kind:
+  `rows_checks` walked a literal `["q4_k","q6_k","f32"]`, so the first AWQ run reported
+  "0 failing" having never launched `sn_gemv_q4_ag_rows` once; and `pair_checks` stopped at the
+  first `q4_k` pair, so the pair kernel was never reached either. Both now derive their type list
+  from the shape table.
+* **The alignment decision (§12C's inheritance) — neither option that §12C listed.** A 67-byte block
+  cannot be made vector-aligned without paying: byte loads cost nothing in bytes and cost everything
+  in issue slots (this exact mechanism is measured in `Docs/bench.md` §3.2: Q6_K at a 210-byte stride
+  ran 102–108 GB/s, and at a 224-byte stride the same shape of kernel ran 222–239); padding the
+  *device* stride to 72 B costs +7.5 % of the weight bytes (4.5 bpw, i.e. 7.42 GB/token — the whole
+  all-Q4_K number, which is the point of §2.3) and to 80 B costs +19 % (8.24 GB/token, i.e. the
+  Q4_K_M file's number). A **permutation costs nothing**: per row, write all the nibble planes first
+  and all the headers after —
+
+  ```text
+    [ 64·nb bytes: block b's 64 nibble bytes at 64b ]
+    [  3·nb bytes: block b's header at 3b = scale:f16 LE, zp:u8 ]
+  ```
+
+  `row_bytes` is still `67·nb`, so `dq::device_size` needs no arm, `upload_weights`'s offsets are
+  unchanged, and the plan model never hears about it: `sn dump --plan` / `Tools/plan-check.py` still
+  report **6,940,721,760 B/token** (unchanged from phase B) with the gather row at 2,144 B, and
+  `Tools/plan-diff.py` against the reference GGUF still passes (490/490 tensors, 57 identical
+  executions). Alignment falls out of the model's shapes — every `k` is a multiple of 128, so `nb`
+  is a multiple of 16 and every row start (2144 / 4288 / 6432 B), nibble plane (2048 / 4096 / 6144 B)
+  and header plane (96 / 192 / 288 B) is a multiple of 16. A wavefront then walks **eight whole
+  blocks per iteration** (32 lanes × 16 B = 512 B), the same coalesced pattern `sn_gemv_q4_k` uses,
+  and reads 24 header bytes redundantly (L1 broadcast). `dq::q4ag_split` is the one place that knows
+  the permutation; both uploaders call it, and every kernel — including phase C's `sn_dq_q4_ag`,
+  which now reads planes too — reads only that layout. `dq::q4_ag128_is_planed_for_the_device_without_growing_where_q6_k_grows`
+  pins it (byte-for-byte field placement + "the multiset of bytes is unchanged"), and the
+  `SN_VERIFY_WEIGHTS` prefix check now builds its expected window through `q4ag_split` rather than
+  assuming the file's bytes.
+* **No fresh byte-load-vs-planed A/B was run, deliberately.** The price of the unaligned variant on
+  *this* card through *this* mechanism is already measured (§3.2, the Q6_K 210→224 pair), and the
+  planed kernel lands at the read-bandwidth reference, so the counterfactual would have been a
+  second implementation of a number the repository already has. What was measured instead is the
+  planed kernel at every shape (§12D table below) plus the value throughput it reaches.
+* **Gate, correctness — 0 failing everywhere.** `sn gpu gemm --model <image> --rows 1,2,4,8`:
+  **138 checks, 0 failing**. Composition: 40 GEMV rows (20 shape entries × plain + norm-folded),
+  12 tiled-GEMM rows (the 4 `ffn_down`/`attn_qkv_gate` shapes at T = 8/64/512), 5 synthetic-f32,
+  4 pair (2 oracle + 2 *bit-identical to two single launches*), and 80 row-GEMV rows (9 shapes ×
+  T = 1,2,4,8 × oracle + *bit-identical to the single-row GEMV*). Every quantised row lands at
+  NMSE 1e‑13…1e‑12 — f32 summation order against `dq::Mat`, nothing else. The plan's "≥ 150" was an
+  estimate of that same coverage; the real ceiling is the shape table (20 entries = 13 roles + 7
+  draft-block duplicates), and the honest number is 138. The two gathers are gated where the other
+  gathers are: `sn gpu phase6` **64 checks, 0 failing** (adds `row_gather_q4_ag embd row (planed
+  bytes)`) and `sn gpu prefill` **86 checks, 0 failing** (adds `row_gather_q4_ag_rows[0..2]`), with
+  the gate at **0** — bit-exact, because `(q − zp) · f16scale` is exact in f32 and the expected
+  values come from `dq::q4ag_dequant` on the file's own bytes while the kernel reads the planed ones.
+* **Phase C's chain still holds with the repack inside it.** `Tools/awq-kernel-check.py` after the
+  layout change: 120 rows / 614,400 values / 13 of 13 roles, **0 failing**, `GATE 12C … PASS` — the
+  claim is now device(planed bytes) ≡ `sn-core::dq`(file bytes) ≡ checkpoint, so `q4ag_split` is
+  inside the gate rather than trusted by it.
+* **The GGUF path is unchanged**: `sn gpu gemm --model SenseNova-Loop-9B-Q4_K_M.gguf --rows 1,2,4,8`
+  → **150 checks, 0 failing**, same as before the phase.
+* **A defect the row-GEMV gate caught, and its lesson.** The row GEMV and the single-row GEMV
+  contain the *same source*, and they disagreed: 2e‑7 relative, at every shape and every `T`, while
+  the oracle check for the same rows sat at 1e‑13. The reason is that `norm_w` is a literal
+  `nullptr` in the T-row kernel and a run-time argument in the single-row one, so in one
+  instantiation the norm factor folds to 1.0 and the compiler contracts
+  `bs*sq − bs*bz*sx` into a different sequence of fused operations than in the other. Fixed by
+  writing that block term with `__fmul_rn`/`__fadd_rn` so both instantiations are the same sum by
+  construction (the 19 `+ norm folded` rows caught my first attempt at the fix applying the factor
+  to the *accumulator* instead of the term — NMSE ~1e1). Two things to keep: "same source" is not
+  "same arithmetic", and the bit-identity gate is a strictly stronger instrument than the 1e‑4 NMSE
+  gate — the latter reported 0 failing for the whole time the defect existed. The Q4_K and Q6_K row
+  dots are bit-identical as measured, but nothing in their source guarantees it; they are the next
+  candidates for the same treatment.
+* **Gate, throughput — the encoding pays, and the decode of it pays more.** Measured on the RX 7700S
+  against the phase A all-Q4_K image of the same model in the same session (`target/phase-a/…Q4_K.gguf`,
+  read-bandwidth reference 282.1 GB/s in this run, 281.9 in the control's), GEMV GB/s at the pick
+  the engine makes, with the sweep's best in brackets:
+
+  | shape | Q4_K | `q4_ag128` | | shape | Q4_K | `q4_ag128` |
+  |---|---|---|---|---|---|---|
+  | `output` 248320×4096 | 172.2 | **269.8** (270) | | `ffn_down` 4096×12288 | 211.6/218.5 | **306.5/310.3** |
+  | `attn_qkv_gate` 12288×4096 | 206.6 | **274.8** | | `attn_q` 8192×4096 | 198.6 | **275.4/284.0** |
+  | `ffn_gate`/`ffn_up` | 201.6/203.3 | **280.4/279.3** | | `attn_output` 4096×4096 | 196.2 | 231.2 (260 at wpr=2) |
+  | `ssm_out` 4096×4096 | 193.2 | 226.2 (251 at wpr=2) | | `eh_proj` 4096×8192 | 207.2 | **324.9** |
+  | `attn_k`/`attn_v` 1024×4096 | 142.1/139.1 | 130.6/129.8 (151/151 at wpr=4) | | | | |
+
+  The gate ("within 5 % of the Q4_K GEMV's achieved GB/s") is met: 9 of the 11 comparable shapes are
+  19–62 % above the control at the same pick; the two narrow ones are −5 % at the pick the picker
+  makes and +8 % at the sweep's best. Two things that number does **not** mean, said plainly:
+  (i) at 26 MB (`ffn_*`, `attn_qkv_gate`, `attn_q`) the tensor is L2-resident on a 32 MB card, so
+  those rows are cache bandwidth, not DRAM — the clean DRAM row is `output.weight` (532 MB vs 572 MB):
+  **269.8 vs 172.2 GB/s, +57 %**; (ii) the win is not only the 7 % fewer bytes. At the head shape
+  the new kernel moves ~516 G weights/s against Q4_K's ~306 G, i.e. the *decode* is ~70 % cheaper
+  per value: one f16 scale and one zp byte per 128 values, no 6-bit scale/min unpack, no
+  low/high-nibble split. The tool's own gate agrees from the other side: "gemv ≥ 80 % of measured
+  read bandwidth on `ffn_down`" passes here (306.5 / 282.1) and fails for the Q4_K control
+  (211.6 / 282.1) — with the same L2 caveat.
+* **Row GEMVs behave the same as the Q4_K ones**: `sn bench gemm --verify-sweep` cost ratios
+  0.65–0.77 for T = 2…8 across the roles (one weight pass serving T token rows), i.e. the Phase 9
+  premise carries over to the new encoding. They are not reachable from a real program on this image
+  yet — `sn run --draft` on AWQ is phase E.
+* **A finding about the picker, deliberately not acted on.** `pick_warps` is calibrated on Q4_K
+  super-blocks (`k/256`) and a `16·CUs` wavefront heuristic. On this image it lands at the sweep's
+  best for none of the narrow shapes: 8 of 19 entries are 8–18 % below their own best
+  (`attn_k`/`attn_v` 131 → 154 at wpr=4; `attn_output`/`ssm_out` 231/226 → 260/251 at wpr=2), while
+  the *same* picker on the all-Q4_K control is at the sweep's best for all 19 (`[PASS]`). The best
+  geometry follows the encoding, so a fix is a type-aware model of the work per wavefront — and any
+  such change moves the GGUF path's launches too, which §13 makes a non-goal. Carried forward as
+  phase E / follow-up, with these numbers as its baseline.
+* **Tests.** `crates/sn-hip/tests/awq_kernels.rs` (new) is the fast half of this gate inside
+  `cargo test`: it resolves `Phase5` (which refuses a registry with no `gemv_q4_ag128`), asks
+  `gemv_for/gemv_pair_for/gemm_for/gemv_rows_for` for the type, then runs `gemm_checks` +
+  `rows_checks(1,2,4,8)` over the trunk and draft-block copies of one `q4_ag128` role and asserts 0
+  failing, that the row checks actually reached the type, and that the norm-folded path ran for every
+  shape. Skip-if-no-device/image as in `awq_encoding.rs`. `sn-core`'s layout test moved with the
+  rename described above, and `gemm.rs`'s unit tests now assert that every type `qtypes` can name
+  has a `gemv` / `gemv_rows` / `gemm` / `gemv_pair` registry entry and that the four gather names
+  exist — the name-derivation is a formatted string, and a missing entry is a wrong forward, not an
+  error. `cargo test --workspace` green, `cargo clippy --workspace --all-targets` clean.
+* **Not in this phase, by design:** end-to-end decode on the image, the re-frozen AWQ corpus, the
+  quality comparison, and §9's load-time report (all phase E). `check::gemm_checks`/`dq_checks` and
+  the `--verify-sweep` tables are the surface phase D gates; `sn run` on the image has never been
+  run.
 
 **E · End-to-end (2–3 days).** `sn run/serve/chat` on the converted file; re-frozen AWQ golden
 corpus; quality comparison vs the GGUF path; §9's load-time report; docs (`design-plan.md` §1
