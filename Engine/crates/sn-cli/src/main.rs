@@ -533,6 +533,8 @@ fn dump_plan(g: &Gguf, as_json: bool) -> sn_core::Result<String> {
         j.field_num("tensors", bud.totals.n_tensors);
         j.field_num("stored_bytes", bud.totals.stored_bytes);
         j.field_num("bytes_per_token", bud.totals.bytes_per_token);
+        j.field_num("bytes_per_token_gathered", bud.totals.bytes_per_token_gathered);
+        j.field_num("gather_rows", bud.gather_rows);
         j.field("re_read_factor", format!("{:.6}", bud.totals.re_read_factor));
         j.end("}");
 
@@ -562,6 +564,8 @@ fn dump_plan(g: &Gguf, as_json: bool) -> sn_core::Result<String> {
                 j.field_num("gguf_block", r.gguf_block);
             }
             j.field_num("visits", r.visits);
+            j.field_num("gather_rows", r.gather_rows);
+            j.field_num("row_bytes", r.row_bytes);
             j.field_num("bytes_per_token", r.bytes_per_token);
                 j.end("}");
         }
@@ -617,6 +621,16 @@ fn dump_plan(g: &Gguf, as_json: bool) -> sn_core::Result<String> {
         bud.totals.bytes_per_token as f64 / 1e9,
         bud.totals.re_read_factor
     )?;
+    if bud.totals.bytes_per_token_gathered > 0 {
+        writeln!(
+            s,
+            "                   ^ of which {:.1} kB/token is a row gather, not streamed: {} rows of {} ({:.0} B each). Every other tensor is streamed whole on every visit, output.weight included.",
+            bud.totals.bytes_per_token_gathered as f64 / 1e3,
+            bud.gather_rows,
+            budget::GATHERED_TABLES.join("/"),
+            bud.totals.bytes_per_token_gathered as f64 / bud.gather_rows as f64
+        )?;
+    }
     writeln!(
         s,
         "caches           : {} KV layers (one per full-attn visit) = {}/token f16, {}/token q8   GDN state {:.1} MB/sequence ({} layers x {:.1} MB)",
@@ -642,8 +656,12 @@ fn dump_plan(g: &Gguf, as_json: bool) -> sn_core::Result<String> {
             c.class,
             c.n_tensors,
             c.stored_bytes as f64 / 1e6,
-            c.visits,
-            c.bytes_per_token as f64 / 1e6
+            if c.gather_rows > 0 {
+                format!("{}r", c.gather_rows)
+            } else {
+                c.visits.to_string()
+            },
+            c.bytes_per_token as f64 / 1e6,
         )?;
     }
     writeln!(s)?;

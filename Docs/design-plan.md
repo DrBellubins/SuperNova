@@ -384,30 +384,53 @@ the §4 diagnosis: the fix is a small static op list replayed as one graph, not 
 
 ---
 
-## 5. Roofline (why ~26 t/s is the ceiling, and what beats it)
+## 5. Roofline (what the bytes cost, and why a byte is worth less than it looks)
 
-Computed exactly from GGUF offsets × per‑block execution counts (`Tools/roofline.py`):
+Computed exactly from GGUF offsets × per‑block execution counts (`Tools/roofline.py`, and the same
+algorithm in `sn-core::budget`, gated against each other by `Tools/plan-check.py`):
 
 ```
 stored weights        5.808 GB
-weight bytes streamed per decoded token   8.814 GB   (x1.52: blocks 4..27 read twice)
-   - ffn_down/gate/up            4.85 GB
+weight bytes streamed per decoded token   8.242 GB   (x1.57 over the streamed tensors: blocks 4..27 read twice)
+   - ffn_down/gate/up            5.08 GB
    - attn_qkv_gate (x2/x1)       1.42 GB
    - output head                 0.83 GB
    - ssm_out                     0.40 GB
-   - token_embd                  0.00 GB (1 row)
-   - attn q/k/v/o                0.46 GB
+   - attn q/k/v/o                0.47 GB
    - mHC routers (f32)           0.05 GB
-RX 7700S (gfx1102 per rocminfo, 128-bit GDDR6): 256 GB/s spec, ~215 GB/s achievable
-   -> 8.72 GB / 215 GB/s = 40.6 ms/token  ->  24.6 t/s decode ceiling
+   - token_embd                  2.3 kB  (one gathered row; the table is never streamed)
+sn bench gemm's own read reference on this card: 281.6 GB/s (256 GB/s is the GDDR6 spec);
+our GEMVs measure 137-230 GB/s per shape, and the decode step's GEMV class runs at ~180 GB/s.
+   -> 8.242 GB / 281.6 = 29.3 ms/token -> 34.1 t/s if every weight byte were read at that rate
+   -> 8.242 GB / 215   = 38.3 ms/token -> 26.1 t/s at the planning figure used until 2026-11-29
 prefill (weights read once per chunk, compute bound): ~370 t/s at 25 % of FP16 WMMA peak
 ```
+
+Two corrections to the version of this section written in Phase 1, both measured 2026‑11‑29/30 and
+documented in `Docs/bench.md` §10:
+
+* The old figure, **8.814 GB = stored × 1.52**, counted the whole `token_embd` matrix as streamed
+  traffic. The input stage *gathers one row* of it (`sn_row_gather_q4_k`, 2304 B); the correct figure
+  is **8.242 GB**, and the FFN line is 5.08 GB, not 4.85. `sn-core::budget` and `Tools/roofline.py`
+  now model the gather (`GATHERED_TABLES`, `--gather-rows`), and `tests/real_model.rs` pins
+  8,241,808,128 B/token with the gathered row broken out.
+* **The byte model does not carry the prediction.** Re‑encoding every Q6_K tensor in the checkpoint to
+  Q4_K removes exactly the 10.03 % of streamed bytes the table predicts (8.242 → 7.415 GB/token,
+  verified tensor by tensor) and moved the measured decode step by **1.4 ms of the 2.9–3.8 ms the
+  model predicts** — the marginal value of a weight byte on this step is ~40 % of its nominal cost,
+  even though the *same kernels in isolation* do convert those bytes into time (`sn bench gemm`,
+  same shape: Q4_K is 30 % faster than Q6_K). A quantisation change is therefore not a decode‑speed
+  plan on this card; closing the step's ~35 % non‑byte cost and the 180 → 280 GB/s gap inside the
+  GEMVs is worth several times what any further re‑encoding can return.
+
 Implications, in priority order:
-1. **Close the 5 → 24 t/s gap first.** It is 100 % host‑side; no quantisation or kernel cleverness is needed.
-2. Past 25 t/s the only lever is *fewer weight reads per emitted token*: **MTP speculative decoding** (Phase 9,
-   plausibly 1.6–1.9×), or a harder quant of the looped blocks (`ffn_*` at Q2_K already; `attn_qkv_gate` is Q4_K
-   on 6 blocks — requantising exactly blocks 4..27 to Q2_K/Q3_K buys ~0.35 GB/token ≈ +4 t/s).
-3. Never let a decode step issue more than a few hundred launches; at 3 µs each, 250 launches = 0.75 ms = 2 % of budget.
+1. **Close the host/launch gap first** (done to 16 t/s in Phases 6–8); it is not a quantisation question.
+2. **Do not buy speed by re‑quantising.** Measured (§10 of `Docs/bench.md`): all‑Q4_K is +2.6 % end to
+   end for a 10 % byte cut, and the same arithmetic puts AWQ's projected +11 % at ~+1–2 %. The lever that
+   *is* worth the bytes is the GEMV class itself: 8.242 GB at ~180 GB/s is 46 ms of a 63 ms step; at the
+   device's own read rate it would be 29 ms. Nothing about the encoding buys that gap — the kernels do.
+3. Fewer weight reads per *emitted* token still means **MTP speculative decoding** (Phase 9: the draft is
+   cheap, acceptance is the open half), and never more than a few hundred launches per step.
 
 ---
 
@@ -514,7 +537,11 @@ test that `blk.52..55` resolve to physical 28..31; test rejection of an mHC rang
 [--json]`, `sn dump --tensors`, `sn dump --meta`, `sn info`). Gate evidence: `cargo test` (5 lib + 7
 `tests/plan_gates.rs` + 1 `tests/real_model.rs`) green, and `python3 Tools/plan-check.py <model>` reports
 `OK: sn and roofline.py agree byte-for-byte on every tensor` (490 tensors, stored 5,807,658,496 B,
-8,813,935,104 B/token, 48 mHC executions). Two facts the plan had wrong, now pinned by tests: the checkpoint
+8,241,808,128 B/token (of which 2,304 B is the gathered embedding row), 48 mHC executions). The
+per-token figure was corrected on 2026‑11‑30 from 8,813,935,104 B, which counted
+`token_embd.weight` as a streamed matrix; `budget::GATHERED_TABLES` and `roofline.py
+--gather-rows` now model the one-row gather, and the gate compares `gather_rows`/`row_bytes` per
+tensor as well. Two facts the plan had wrong, now pinned by tests: the checkpoint
 holds **no Q2_K** (§1.2 table), and of the 14 full-attention KV buffers only 8 distinct blocks back them —
 `kv_bytes_per_token` counts the 14 (a looped block's K/V cannot be shared), `kv_bytes_per_token_unique` is a
 diagnostic that the Phase 0 VRAM slope rules out.

@@ -23,6 +23,14 @@ step (215 GB/s, the achievable bandwidth in `Docs/design-plan.md` §5). Against 
 non-byte part of a step (~24 ms) does not shrink. Roughly **two thirds of the byte win is "stop using
 Q6_K", not "use AWQ"**, and can be measured today with no SuperNova code — §2.3.
 
+**Phase A ran on 2026-11-30 and the +11 % did not survive it.** The byte half of the model is exact
+(re-encoding the checkpoint to all-Q4_K removed precisely the predicted 10.03 % of streamed bytes,
+tensor by tensor), but the measured decode delta was **−1.44 ms of the −3.85 ms predicted** — *37 %
+payout*, not 100 % (`Tools/quant-ab.py`, write-up `Docs/bench.md` §10). Re-scored at that payout this
+plan's own byte win is worth **~+1–2 % decode, not +11 %**; §12A says what to build instead.
+Everything below that paragraph is the research as it stood before the measurement — §2.1's arithmetic
+is still right about *bytes* and wrong about *time*.
+
 ---
 
 ## 1. What the checkpoint is (measured)
@@ -201,12 +209,17 @@ Two notes on arithmetic already in the repository:
 * `Docs/design-plan.md` §5 reports **8.814 GB/token**, computed as stored bytes × 1.52. That counts
   the whole `token_embd` matrix (572 MB) as streamed, which it is not (one row per token), and
   rounds the FFN to 4.85 GB where the exact figure is 5.08 GB. The corrected figure is **8.242
-  GB/token**, and the byte-bound ceiling on this card is **26.1 t/s**, not 24.4. Worth fixing in
-  §5 and in `Tools/roofline.py` regardless of whether AWQ ever lands.
-* The last row is the honest expectation: our measured step is 62.065 ms and the byte-bound floor is
-  38.3 ms, so ~24 ms/step is not paid for by weight bytes and an AWQ path does not touch it. The
-  ceiling rises by 19 % while the achievable rate rises by ~11 %. Both statements belong in the
-  decision; only the second one is a user-visible win.
+  GB/token**, and the byte-bound ceiling on this card is **26.1 t/s**, not 24.4. **Fixed 2026-11-30**
+  in `sn-core::budget` + `Tools/roofline.py` (the gather is a first-class row of the budget now,
+  `--gather-rows` for an N-row verify pass) and in §5 of the design plan.
+* The last row is the honest expectation as it was written: our measured step is 62.065 ms and the
+  byte-bound floor is 38.3 ms, so ~24 ms/step is not paid for by weight bytes and an AWQ path does not
+  touch it. The ceiling rises by 19 % while the achievable rate rises by ~11 %.
+* **Measured 2026-11-30, that last row was still optimistic.** The all-Q4_K column was realised
+  end to end (7.415 GB/token, to the byte) and delivered **+1.9–2.6 %, not +6.4 %**: the removed bytes
+  were being paid for at ~575 GB/s, not at 215. Scaling the same 37 % payout onto this table's AWQ
+  column gives **~+1–2 % for 6.902 GB/token**, and that is the number the remaining phases have to be
+  judged against (`Docs/bench.md` §10).
 
 Stored weight slab: today 5.808 GB → an AWQ-backed slab ~4.85 GB (of which ~0.14 GB is the bf16→f32
 expansion of `ssm_beta_alpha`/conv/norms). That also buys KV/GDN cache headroom on the same card,
@@ -222,6 +235,14 @@ which `Docs/design-plan.md` §3 treats as a constraint.
   `Docs/golden/*` and every cross-engine token comparison stop applying to it (§8).
 
 ### 2.3 Do this first, for free: separate "AWQ" from "4 bit everywhere"
+
+> **Done 2026-11-30 (§12A; `Docs/bench.md` §10).** The file is
+> `Engine/target/phase-a/SenseNova-Loop-9B-Q4_K.gguf` — 26 s with the fork's `llama-quantize --pure
+> --allow-requantize … Q4_K`; 490 tensors, 5.190 GB stored, 7.415 GB/token streamed, i.e. the §2.1
+> column to the byte. Measured with `Tools/quant-ab.py`: **+1.9–2.6 % t/s, not +6.4 %** — the byte
+> model paid out 37 % of itself — plus 0.62 GB of VRAM back. Output identity over 64 greedy tokens:
+> 12/65, 4/65 and 65/65 tokens matching on three corpus prompts, i.e. a different model and the
+> corpus would have to be re-frozen; a real quality measure was not run.
 
 Most of the −16 % is the Q6_K blocks (`ffn_down` ×15, `attn_qkv_gate` ×12, `attn_v` ×5, `output`):
 re-encoding everything at plain Q4_K alone takes 8.242 → 7.415 GB/token, i.e. **10 of the 16
@@ -460,12 +481,31 @@ The draft block ships as a **separate checkpoint** (`mtp/`) with its own `config
 
 ## 12. Phased plan (each phase has a machine-checkable gate)
 
-**A · Measure the ceiling before writing code (½ day, no engine change).**
-`llama-quantize … Q4_K` + `sn run --bench 30`, and `sn bench gemm --verify-sweep` on the result.
-Gate: a measured t/s delta against the 8.242 → 7.415 GB/token prediction (±10 % of a predicted
-+6.4 % end to end); if the prediction is wrong, the roofline assumption behind the whole AWQ case is
-wrong and this plan should be re-scored before it is built. Fix `Tools/roofline.py`'s token_embd
-over-count as part of this phase (§2.1).
+**A · Measure the ceiling before writing code (½ day, no engine change).** — **DONE 2026-11-30, GATE
+NOT MET.**
+`llama-quantize --pure --allow-requantize … Q4_K` + paired `sn run --bench` A/B + `sn bench gemm
+--verify-sweep` on the result. Tool: `Tools/quant-ab.py`. Full write-up: `Docs/bench.md` §10. Gate: a
+measured t/s delta within ±10 % of the predicted +6.4 % end to end.
+
+* **Byte model: exact.** 8.242 → 7.415 GB/token (−10.03 %) per tensor, as §2.1 predicted; `sn dump
+  --plan` and `Tools/plan-check.py` pass on the new file; `sn bench gemm` 58 checks, 0 failing.
+* **Throughput: 0.37 of the prediction.** Paired rounds put the median step at 63.3 → 62.1 ms
+  (every round but one negative): measured −1.30/−1.44 ms against −3.845 ms at 215 GB/s, and −2.94 ms
+  even at the 281.6 GB/s this card's own read reference measures. Marginal bandwidth of the removed
+  bytes: 575–638 GB/s.
+* **Where it breaks:** per class, `ffn_down` (−1.37 measured vs −1.51 predicted) and the head (−0.94
+  vs −1.22) follow the model; `attn_qkv_gate` does not (−0.30 vs −1.09). Standalone the *same*
+  kernels convert the same bytes into time faithfully (Q4_K is 30 % faster than Q6_K at an identical
+  shape), so the discount belongs to the step, not to the encoding.
+* **Fixed as part of this phase:** the `token_embd` over-count, in both places it lives
+  (`sn-core::budget` and `Tools/roofline.py`, with the `plan-check` gate widened to compare
+  `gather_rows`/`row_bytes`): 8,813,935,104 → **8,241,808,128 B/token**, the embedding counted as the
+  single 2304 B row it is (§2.1), pinned by `tests/real_model.rs`.
+* **Re-scored consequence (the point of the phase):** AWQ's remaining 0.513 GB/token is worth
+  **~+1–2 % decode** at the measured payout, not +11 %. Phases B–E are not a throughput purchase at
+  that price. The same measurement prices the alternative: the GEMV class runs at ~180 GB/s inside the
+  graph against 200–230 standalone and 281 measured for the device, and that gap is ~5–17 ms/token —
+  3–10× what the encoding change buys, and a kernel/scheduling question rather than an encoding one.
 
 **B · The bridge (2–4 days).** `sn convert hf` (or `Tools/awq_to_gguf.py`): §1.3 name map, §1.4
 metadata, §1.5 vocab, `q4_ag128` encoding, unused classification. `Hyperparams::from_hf_config` +

@@ -4,8 +4,8 @@
 //! rather than failing, so `cargo test` stays usable on machines without the 5.8 GB download.
 
 use sn_core::budget::{
-    build, gdn_state_bytes, gdn_state_per_layer, kv_bytes_per_token, kv_bytes_per_token_unique,
-    n_kv_layers,
+    build, build_rows, gdn_state_bytes, gdn_state_per_layer, kv_bytes_per_token,
+    kv_bytes_per_token_unique, n_kv_layers,
 };
 use sn_core::gguf::Gguf;
 use sn_core::plan::{Hyperparams, Plan};
@@ -81,7 +81,10 @@ fn checkpoint_census_execution_plan_and_budget() {
     assert_eq!(b.rows.len(), 490);
     assert_eq!(b.totals.n_tensors, 490);
     assert_eq!(b.totals.stored_bytes, 5_807_658_496);
-    assert_eq!(b.totals.bytes_per_token, 8_813_935_104, "x1.52 loop re-read factor");
+    // Not stored x 1.52: the token embedding is gathered (one 2304 B row), not streamed. The older
+    // figure, 8_813_935_104 = stored x 1.518, counted all 572 MB of it as traffic.
+    assert_eq!(b.totals.bytes_per_token, 8_241_808_128, "streamed bytes + one gathered row");
+    assert_eq!(b.totals.bytes_per_token_gathered, 2_304);
     // 378 of the 490 tensors live in loop bodies and are streamed twice; the 15 tensors of the
     // MTP block are never streamed by the trunk (they run once per *speculated* token, Phase 10).
     assert_eq!(visits, 853);
@@ -89,6 +92,23 @@ fn checkpoint_census_execution_plan_and_budget() {
     assert_eq!(never.len(), 15);
     assert!(never.iter().all(|n| n.starts_with("blk.56.")), "{never:?}");
     assert_eq!(b.row("token_embd.weight").unwrap().type_id, 12, "token_embd is Q4_K");
+    // ... and a decode step reads one row of it: 4096 q4_k weights = 16 blocks x 144 B.
+    let embd = b.row("token_embd.weight").unwrap();
+    assert_eq!((embd.gather_rows, embd.row_bytes), (1, 2304));
+    assert_eq!(embd.bytes_per_token, 2304, "gathered, not its 572 MB stored");
+    assert_eq!(embd.stored_bytes, 572_129_280);
+    // A 2-token verify pass embeds both rows; nothing else in the model changes.
+    let two = build_rows(&plan, &gguf, 2).expect("budget, 2 embedding rows");
+    assert_eq!(two.totals.bytes_per_token_gathered, 4608);
+    assert_eq!(
+        two.totals.bytes_per_token - b.totals.bytes_per_token,
+        2304,
+        "the second row is the only difference"
+    );
+    // The head is the opposite case: every row, every visit.
+    let head = b.row("output.weight").unwrap();
+    assert_eq!((head.gather_rows, head.row_bytes), (0, 0));
+    assert_eq!(head.bytes_per_token, head.stored_bytes);
     assert_eq!(b.row("output.weight").unwrap().type_id, 14, "the output head is Q6_K");
     // blk.52 is physical 28, a GDN block outside the loop: read once, never re-streamed.
     assert_eq!(b.row("blk.52.ssm_out.weight").unwrap().visits, 1);

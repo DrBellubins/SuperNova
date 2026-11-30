@@ -1683,3 +1683,142 @@ because `ZT` comes back exactly 0. Same kernels, two executors, two answers. Tha
 residual (0.145 nats on the 4096‑wide head, 0.231 on the full row — `Z` too *large* by 15–26 %, which
 is a mass excess and therefore not a summation-order effect) and the constrained `+inf` are both sitting
 between the spec and the graph, not inside the kernels.
+
+---
+
+## 10. AWQ Phase A — the ceiling, measured (2026-11-30)
+
+`Docs/awq-plan.md` §12A says to measure the ceiling before writing any engine code: re-encode the
+checkpoint at plain Q4_K, run `--bench`, and compare the delta against the byte model's prediction.
+The gate is `measured / predicted = 1.00 ± 0.10`. **It measured 0.37.** This section is the
+measurement, the tool that made it, and what it does to the plan.
+
+### 10.1 The two files and the byte model, to the byte
+
+| | |
+|---|---|
+| A | `SenseNova-Loop-9B-Q4_K_M.gguf` — 490 tensors, 5,807,658,496 B stored (177 q4_k, 33 q6_k, 280 f32) |
+| B | `Engine/target/phase-a/SenseNova-Loop-9B-Q4_K.gguf` — 490 tensors, 5,189,670,400 B stored (210 q4_k, 280 f32) |
+
+```
+Engine/target/llama-build/bin/llama-quantize --pure --allow-requantize <A> <B> Q4_K 8
+```
+
+The fork's own rules leave the 1-D and the `hc_*_fn` router tensors f32 and convert exactly the 33
+Q6_K matrices, which is precisely the all-Q4_K column of `Docs/awq-plan.md` §2.1 — 26 s of wall time,
+0.618 GB back in VRAM. `Tools/plan-check.py` passes on B (same plan, same 490 tensors), and
+`sn bench gemm --model B --verify-sweep` reports **58 checks, 0 failing** (A: 70, 0 failing — B simply
+has no q6_k shape left to check).
+
+The byte model was right about the *file*: 8,813,935,104 → 8,241,808,128 B/token once the embedding
+gather is accounted for (§10.3), and 8.242 → **7.415 GB/token** from A to B, −10.03 %, matching the
+planned table per tensor. `sn dump --plan` on B prints it; nothing was fitted to the measurement.
+
+### 10.2 The tool: `Tools/quant-ab.py`
+
+Paired A/B (`A,B / A,B / …`, so clock drift hits both sides), measuring `sn run … --bench N` on
+`Docs/golden/tokens/phase9-prompt.ids`, `--ctx 2048`, `--draft 0`. It prints the per-round deltas, the
+median step for each file, the byte delta read out of `Tools/roofline.py` for the two plans, the
+prediction at a given bandwidth, and the one number that matters: the **marginal bandwidth** of the
+bytes that differ. `--class NAME[=label]` adds a per-class row by re-running each file with and
+without every op whose label contains `NAME` (`--drop-match`, §8.3's instrument), and charges the class
+by the difference. Pass a class whose bytes barely differ (`attn_v`) as a noise control.
+
+11 paired rounds at `--reps 150`, plus 4 rounds at `--reps 100` in an earlier session:
+
+```
+bytes/token      A    8.242 GB -> B    7.415 GB   (-10.03 %)
+per-round deltas  -0.16 -1.78 -1.30 -2.09 -1.11 | +0.60 -4.97 -0.55 -1.22 -1.65 -1.79   ms
+median step       A   63.30 / 63.87 ms   B   62.10 / 62.26 ms        (+1.94 % / +2.60 % t/s)
+predicted at 215 GB/s  -3.845 ms        at the 281.6 GB/s measured on this card  -2.936 ms
+measured                 -1.30 / -1.44 ms                marginal bandwidth 575-638 GB/s
+measured / predicted = 0.37        (gate: 1.00 +/- 0.10)   ->  NOT MET
+```
+
+The direction is not in doubt (every round but one is negative); the magnitude is a third of the
+model. Note the *step itself* drifts ±2 ms across a session on this card, which is why the pairing and
+the `--reps 150` are not optional: an unpaired A-then-B comparison on this hardware reports anything
+from −0.5 to −5 ms for an effect of 1.4 ms.
+
+### 10.3 The corrected roofline (the `token_embd` over-count)
+
+`Docs/design-plan.md` §5's 8.814 GB was stored × 1.52, which counts all 572 MB of
+`token_embd.weight` as streamed traffic. A decode step **gathers one row** of it
+(`sn_row_gather_q4_k`: 4096 q4_k weights = 16 blocks × 144 B = **2304 B**), exactly as §2.1 said and
+as the engine already implements. `sn-core::budget` now models it (`GATHERED_TABLES`,
+`WeightRow::{gather_rows,row_bytes}`, `Totals::bytes_per_token_gathered`, `build_rows(plan, g, N)` for
+an N-row verify pass), `Tools/roofline.py` does the same (`--gather-rows`), and
+`Tools/plan-check.py` compares the new fields per tensor. The correct figure is
+**8,241,808,128 B/token = 8.242 GB**, pinned in `tests/real_model.rs`; `tests/real_model.rs` also
+pins the 2-row case (a 2-token verify adds exactly 2304 B and nothing else) and that
+`output.weight` is *not* gathered (`gather_rows == 0`, `bytes_per_token == stored_bytes`) — the head
+reads every row on every visit, which is why it is the second-largest term in the table.
+
+Also measured here rather than assumed: `sn bench gemm`'s own device reference on this card is
+**281.6 GB/s** of sequential read (282.3 in the second run) — above the 256 GB/s GDDR6 spec, so treat
+it as an upper bound — not the 215 GB/s §5 used. Even at that reference the prediction is −2.94 ms.
+
+### 10.4 Where the missing 2.4 ms went, and where it did not
+
+Per-class attribution (median of 2–4 paired with/without runs; the `attn_v` row, whose true value is
+≈0.03 ms, is the noise control for the instrument):
+
+| class | Δbytes GB/token | predicted @215 | measured | marginal GB/s |
+|---|---|---|---|---|
+| `ffn_down` | −0.3244 | −1.509 | **−1.365** | 238 |
+| `output head` | −0.2622 | −1.220 | **−0.938** | 280 |
+| `qkv_gate` | −0.2336 | −1.086 | **−0.299** | 782 |
+| `attn_v` (control) | −0.0065 | −0.030 | +0.138 | — |
+
+Class costs themselves (step − step-without-the-class) are internally consistent and say the step
+streams its weights at ~180 GB/s: A ffn_down 10.31 ms / 1.91 GB = 185, A qkv_gate 7.88 / 1.42 = 181,
+A head 4.00 / 0.834 = 209; B 8.94 / 1.585 = 177, 7.58 / 1.189 = 157, 3.06 / 0.572 = 187. But the
+class deltas sum to −2.60 ms while the paired whole-program delta is −1.44 ms, so **treat each class
+row as ±1 ms** — the instrument's own control row says ±0.5, and the two measurements of the same
+effect disagree by 1.2 ms. The one thing they agree on is that `qkv_gate` is where the byte model
+breaks hardest.
+
+The microbenchmark says the *kernels* are not the problem. `sn bench gemm` measures both encodings of
+the same shape in one run (A still has both), and in isolation the bytes do become time:
+
+| shape | q6_k | q4_k | time ratio | byte ratio |
+|---|---|---|---|---|
+| `attn_qkv_gate` 12288×4096 | 216.5 GB/s, 0.191 ms | 212.5 GB/s, 0.133 ms | 0.70 | 0.685 |
+| `ffn_down` 4096×12288 | 230.1 GB/s, 0.179 ms | 224.7 GB/s, 0.126 ms | 0.70 | 0.685 |
+| `output.weight` 248320×4096 | 218.9 GB/s, 3.811 ms | **171.6 GB/s**, 3.334 ms | 0.875 | 0.685 |
+
+So a smaller encoding is delivered faithfully by one kernel (30 % faster for a 31 % byte cut, and the
+4096-row head kernel loses a fifth of its read rate doing it), and summing those per-instance deltas
+over the 33 converted tensors predicts ~3.4 ms — against 1.4 ms measured inside the graph. What is
+left is the step, not the encoding: 933 launches, ramp-up per kernel, and ~17 ms of non-weight work
+(§8.7) mean a byte removed from one node does not remove its nominal time from the step. One pre-existing
+gate moved with the new reference and is *not* a regression: `gemv ≥ 80 % of measured read bandwidth on
+ffn_down [q4_k]` fails at 79.3 % of 281.6 in A and 74.7 % of 282.3 in B; it passed against the older
+assumed bandwidth.
+
+### 10.5 What the two files say, and what that costs the corpus
+
+64 greedy tokens, same prompt ids, both files: `phase9-prompt` agrees on 12/65 (first difference at
+step 10), `p1-capital` on 4/65 (step 3), `p5-loop-pressure` on 65/65. That is not a quality
+measurement — it is the expected signature of *any* weight change, and it means every artefact in
+`Docs/golden/` applies to one file only. A real quality comparison (perplexity on the corpus, or the
+`Tools/openai-check.py` task suite) has not been run; it is the missing half of §2.3's question.
+
+### 10.6 Verdict on the AWQ plan
+
+Phase A's gate is **NOT MET**, and its purpose was to detect exactly this: the roofline assumption
+does not carry a throughput prediction on this card. Re-scored with the measured payout
+(37–50 % of nominal):
+
+* AWQ's byte cut from the all-Q4_K baseline is 0.513 GB/token (7.415 → 6.902). At nominal that is
+  1.8–2.4 ms; at the measured payout it is **~0.6–1.2 ms of a 62 ms step, i.e. +1–2 % decode**, not
+  the +11 % §2.1's table projects. Phases B–E are ~2–3 weeks of loader, qtype, oracle and six
+  kernels: not a throughput purchase at that price.
+* What the same numbers *do* price: the decode step's GEMV class is 8.242 GB at ~180 GB/s = 46 ms of
+  a 63 ms step. The identical kernels measured standalone run at 200–230 GB/s, and the device reads at
+  281. GB/s. Closing the in-graph gap to the standalone rate is worth ~5–8 ms/token (+8–15 %), and to
+  the device rate ~17 ms (+38 %) — several times what any further re-encoding returns, and it is a
+  kernel and scheduling question (the `qkv_gate` row above is the sharpest case), not an encoding one.
+* The all-Q4_K file itself is available today with **no engine code** at +2–2.6 % t/s and 0.62 GB of
+  VRAM back, with the caveat that it is a different model (§10.5) and the corpus would have to be
+  re-frozen. Whether to adopt it is the operator's call, not a gate.

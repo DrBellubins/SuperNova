@@ -40,7 +40,7 @@ def main():
     per_token = 0
     for name in sorted(set(mine) & set(theirs)):
         a, b = mine[name], theirs[name]
-        for field in ("bytes", "visits", "bytes_per_token", "class", "type"):
+        for field in ("bytes", "visits", "gather_rows", "row_bytes", "bytes_per_token", "class", "type"):
             if a[field] != b[field]:
                 errs.append(f"{name}: {field} {a[field]} != roofline {b[field]}")
         per_token += a["bytes_per_token"]
@@ -49,6 +49,9 @@ def main():
         ("tensor count", ours["weights"]["tensors"], len(theirs)),
         ("stored bytes", ours["weights"]["stored_bytes"], ref["stored_bytes"]),
         ("bytes per token", ours["weights"]["bytes_per_token"], ref["bytes_per_token"]),
+        ("bytes per token (gathered rows)", ours["weights"]["bytes_per_token_gathered"],
+         ref["bytes_per_token_gathered"]),
+        ("gather rows", ours["weights"]["gather_rows"], ref["gather_rows"]),
         ("n_layer", ours["layers"]["n_layer"], ref["n_layer"]),
         ("n_physical (trunk)", ours["layers"]["n_physical_trunk"], ref["n_physical"]),
         ("extra visits", ours["layers"]["extra_visits"], ref["extra_visits"]),
@@ -61,6 +64,7 @@ def main():
     print(f"tensors compared : {len(set(mine) & set(theirs))}")
     print(f"stored           : {ref['stored_bytes']:,} bytes")
     print(f"bytes per token  : {ref['bytes_per_token']:,} bytes  (sum over per-tensor: {per_token:,})")
+    print(f"  of which rows  : {ref['bytes_per_token_gathered']:,} bytes gathered, not streamed")
     print(f"loop             : {ref['loop']} x  extra visits {ref['extra_visits']}  "
           f"mHC executions {ref['mhc_executions']}")
     if errs:
