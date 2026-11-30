@@ -78,7 +78,7 @@ pub fn cmd_hip(
 pub fn cmd_bench(positional: &[String], opt_val: impl Fn(&str) -> Option<String>) -> Result<String> {
     match positional.get(1).map(|s| s.as_str()) {
         Some("fusion") => return crate::gpu::cmd_fusion(&opt_val),
-        Some("gemm") => return crate::gpu::cmd_gemm(&opt_val, true),
+        Some("gemm") => return crate::gpu::cmd_gemm(&opt_val, true, false),
         Some("pp") | Some("tg") => return crate::run::cmd_bench_pp(positional, &|n| opt_val(n)),
         Some("graph") => {}
         _ => {

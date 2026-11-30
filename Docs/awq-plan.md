@@ -31,6 +31,12 @@ plan's own byte win is worth **~+1–2 % decode, not +11 %**; §12A says what to
 Everything below that paragraph is the research as it stood before the measurement — §2.1's arithmetic
 is still right about *bytes* and wrong about *time*.
 
+**Phase B ran the same day and its four gates pass.** The bridge is now engine code:
+`sn convert hf`, `sn-core::{hf,safetensors,gguf::Writer}`, the private `q4_ag128` type, and
+`Tools/{awq_ref,plan-diff}.py`. It produces a 4,852,323,840-byte image that plans, budgets and
+resolves identically to the GGUF (§12B). The research text below is unchanged except for one
+addition it missed — §4.4.
+
 ---
 
 ## 1. What the checkpoint is (measured)
@@ -331,6 +337,25 @@ header can be parsed with the existing `sn-core::json`.
   so the manifest must classify them explicitly (`unused/vision`) and report the count — the same
   "silently unattributed tensor = silently wrong roofline" rule that made `budget.rs` strict.
 
+### 4.4 The GDN per-head vectors change order *and* meaning (found while building B)
+
+`linear_attn.A_log` → `ssm_a` and `linear_attn.dt_bias` → `ssm_dt.bias` are the only tensors where
+the two formats do not agree on what the bytes mean:
+
+* **Order.** The checkpoint lays both out group-major, `[n_groups, heads_per_group]`; the engine's
+  reader indexes them by head, so the reference GGUF holds the transpose. Measured on blocks 0, 1, 2
+  and 4, for both vectors, the permutation is identical:
+  `engine[i] = checkpoint[(i % groups) * (n / groups) + i / groups]` with `groups = 16`, `n = 32`.
+  The multisets are equal, which is why a numeric spot check on magnitudes passes and the model is
+  still wrong.
+* **Meaning.** The checkpoint stores the log; `forward.rs` documents `ssm_a` as stored
+  `−exp(A_log)`, and the reference file indeed holds `−exp(A_log)` (`−exp(−2.656) = −0.0702`).
+
+Both are applied by `hf::repack_gdn_vector` and held by
+`tests/awq_bridge.rs::gdn_vectors_arrive_in_the_engines_convention` (bit-identical for `dt_bias`,
+5e‑16 relative for `ssm_a`). Nothing else in the map needs a transform: the tensors AWQ leaves
+unquantized are byte-identical to the reference file's.
+
 ---
 
 ## 5. Two ways in; recommendation
@@ -407,8 +432,13 @@ already fixed, so geometry stays an argument, not a specialisation.
 | `dq::q4ag_dequant` / `q4ag_dot` / `q4ag_pad`-style packer, `Mat::row_bytes` arm | `dq::q4k_*` (`dq.rs:383-451`) | the CPU oracle and the check harness |
 | a new `.hip` translation unit or an extension of `phase5.hip`, plus `Tools/build-kernels.sh` | — | the fatbin list is globbed, but `kernels.rs` registration and the `phase10.fatbin`-sorts-first trap mean the loader must select images by name, not by order |
 
-`gemm::MATMUL_ROLES` does not change (same 13 roles). `model_shapes` gains the new dtype;
-`sn bench gemm --verify-sweep` then covers it automatically, which is what caught the Phase 9 defect.
+`gemm::MATMUL_ROLES` does not change (same 13 roles). `model_shapes` gains the new dtype —
+**already done in phase B** (`DType::Q4Ag`, `gemm::dtype_of("q4_ag128")`, `check::dtype_name`), which
+is why `sn gpu gemm --model <awq-image> --roles` resolves 13 of 13 today and stops only at kernel
+lookup; `--roles` is the fast feedback loop for this phase (no launches, no uploads). What phase D
+adds is the registry entries, so `Phase5::gemv_for(Q4Ag)` / `gemm_for` / `gemv_rows_for` resolve;
+`sn bench gemm --verify-sweep` then covers the type automatically, which is what caught the Phase 9
+defect.
 
 ---
 
@@ -513,11 +543,72 @@ metadata, §1.5 vocab, `q4_ag128` encoding, unused classification. `Hyperparams:
 Gate: `sn dump --plan` on the new file is *identical* to the GGUF's 57-execution plan (the existing
 `plan_gates.rs` invariants hold); `sn dump --tensors` shows every role with the same element counts
 as §2.1's table; `Tools/awq_ref.py` agrees with `sn deq` on ≥ 40 sampled blocks/tensors to the bit;
-`sn hip info` loads it and resolves all 13 `MATMUL_ROLES`.
+`sn hip info` loads it and resolves all 13 `MATMUL_ROLES`. — **DONE 2026-11-30, ALL FOUR GATES
+PASS.**
+
+Where it lives: the private type in `qtypes`/`dq` (§6's layout, `ty::Q4_AG128 = 60`, 67 B per
+128-element block); a GGUF *writer* (`gguf::Writer`, offset-addressed `DataWriter`) and a
+safetensors *reader* (`safetensors::Checkpoint`) in `sn-core`; the map, the metadata and the repack
+in `sn-core::hf`; the CLI is `sn convert hf --in <dir> --out <file> [--mtp quantize|f32] [--jobs N]
+[--dry-run]`; the gates are `Tools/plan-diff.py`, `Tools/awq_ref.py` and `tests/awq_bridge.rs`
+(5 tests, 4 of them reading the real checkpoint). Built image:
+`Engine/target/phase-b/SenseNova-Loop-9B-AWQ.gguf`.
+
+* **Gate 1, the plan.** `Tools/plan-diff.py` on the two files: 44 metadata keys equal (the whole
+  `sensenova_loop.*` set *and* the tokenizer arrays, chat template included — the only differences
+  are the file's labels), and the `sn dump --plan` execution table is **57 rows identical**.
+  `Hyperparams::from_hf_config` derives every one of them from `config.json` + `mtp/config.json`,
+  and `tests/awq_bridge.rs` asserts the two paths build the same `Plan`, execution by execution,
+  including `Dims`.
+* **Gate 2, the tensor table.** 490 tensors in both files; 29 folded roles with identical element
+  counts and identical shapes; 9,200,240,000 elements both. Stored bytes 5,807,658,496 →
+  **4,852,323,840 (−16.45 %)**, which `sn dump --plan` turns into **6.941 GB streamed per token**
+  against the reference file's 8.242 GB (−15.8 %). §2.1 predicted 6.902 GB: the 0.56 % overage is
+  exactly the two things §2.1 counted as 4.156 bpw on disk — the 4.1875 bpw of an *aligned* block
+  (§6) and widening `ssm_beta_alpha`/`ssm_conv1d`/norms to f32. Conversion cost: 4.2 s wall on 16
+  workers, peak host RSS 2.84 GB (§9's streaming requirement holds — the 5.6 GB checkpoint and the
+  4.85 GB image are never both resident), 335 source tensors classified unused with a reason (333
+  vision, the unused loop gate, the draft's spare norm).
+* **Gate 3, the values.** `Tools/awq_ref.py`: **169 sampled rows across 40 folded roles — 158
+  bit-exact against `sn deq`, 11 (the self-quantised draft block) within half a step, 0 failing.**
+  The oracle reads `qweight`/`qzeros`/`scales` itself and applies §1.2's equation; `bit-exact` means
+  equal 32-bit patterns, which is achievable because `(q − zp) · f16scale` is exact in f32. Two
+  sample rows sit either side of the `in_proj_qkv + in_proj_z` seam, which is where a wrong
+  transpose would show up. The same equation is checked in Rust (`converted_rows_are_the_checkpoints
+  _rows_to_the_bit`) so `cargo test` covers it too.
+* **Gate 4, load and resolve.** `sn gpu gemm --model <image> --roles` resolves **13 of 13**
+  `MATMUL_ROLES` (20 shape entries including the draft duplicates); `sn hip info --weights` uploads
+  the 4,852,323,840 B image in one allocation and leaves **3.515 GB free of 8.573** where the
+  Q4_K_M file leaves 2.429 GB — the +1.09 GB of KV headroom §9 asked for. No kernels yet: the
+  `q4_ag128` GEMV/GEMM is phase D; only `DType::Q4Ag`, `dtype_of` and `dtype_name` were added.
+* **Two conventions the plan did not have (§4's list was incomplete).** The GDN per-head vectors are
+  stored differently by the two formats, and reading them wrong is silent: the checkpoint lays
+  `A_log`/`dt_bias` out group-major `[n_groups, heads_per_group]` where the engine reads them by
+  head, and the reference file stores `ssm_a` as `−exp(A_log)` while the checkpoint stores the log.
+  Both were measured against the reference file (same permutation for blocks 0, 1, 2 and 4, and
+  `−exp(−2.656) = −0.0702` at index 0 of block 0) and both are applied by the converter
+  (`hf::repack_gdn_vector`); `gdn_vectors_arrive_in_the_engines_convention` holds the result to the
+  bit for `dt_bias` and to 5e‑16 relative for `ssm_a`.
+* **What the file is, and is not, comparable to.** The tensors AWQ leaves alone are byte-identical
+  between the two files (`ssm_norm` 128/128, `ssm_conv1d`, `ssm_dt.bias` 32/32 after the reorder),
+  so the base weights are the same model. The tensors AWQ *does* touch are re-scaled per channel
+  relative to the Q4_K_M file — `blk.0.attn_norm` has NMSE 88 and `blk.0.ffn_up` an 11× std ratio —
+  and the scaling does **not** cancel against the adjacent norm, so no tensor of one file may be
+  mixed with a tensor of the other, and quality can only be compared end to end (phase E). The CPU
+  reference forward runs on the image through the truncated-execution path with finite logits; that
+  is a smoke test, not the ≤ 1e‑9 agreement gate of phase E.
+* **Not measured, on purpose: throughput.** Decode cannot run on `q4_ag128` until phase D, and after
+  phase A the −15.8 % byte figure is not a prediction: at the 0.37 payout that phase measured,
+  1.301 GB/token removed is worth roughly −2 to −3 ms of a 62 ms step, not −6 ms. Phase E's ≥ +8 %
+  gate needs re-reading in the light of §12A before it can be judged.
 
 **C · Encoding + oracle (2–3 days).** `qtypes` entry, `dq::q4ag_{dequant,dot}`, `Mat` arms,
 `supported_by_reference`. Gate: `cargo test -p sn-core` dequant/dot tests + `kernel-check.py`-style
 comparison of the scalar oracle against `Tools/awq_ref.py` over every role's representative tensor.
+*(Already in place from B: the type entry, `q4ag_{scale_zp,dequant,dot,encode}`, the `Mat` arms and
+`supported_by_reference`; `tests/awq_bridge.rs::q4ag_dot_matches_materialising_the_row` covers the
+fused block dot against a materialised row over 9 roles/rows of the real image, < 1e‑5 relative.
+What is left here is the `kernel-check.py`-style comparison of the *device* scalar oracle.)*
 
 **D · Kernels (4–6 days).** The six kernels of §7 + registration + `model_shapes`/`dtype_of`.
 Gate: `sn gpu gemm --rows 1,2,4,8` and `sn bench gemm --verify-sweep` report ≥ 150 checks with **0

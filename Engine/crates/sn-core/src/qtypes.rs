@@ -26,6 +26,9 @@ pub mod ty {
     pub const I64: u32 = 27;
     pub const F64: u32 = 28;
     pub const BF16: u32 = 30;
+    /// A private id, deliberately outside llama.cpp's table (`Docs/awq-plan.md` §6): no public GGML
+    /// type can hold an AWQ block without re-quantizing it.
+    pub const Q4_AG128: u32 = 60;
 }
 
 /// `bs` = elements per block, `tl` = bytes per block. For unquantised types `bs == 1`.
@@ -56,6 +59,9 @@ const T: &[(&str, u32, usize, usize)] = &[
     ("q5_k", ty::Q5_K, 256, 176),
     ("q6_k", ty::Q6_K, 256, 210),
     ("q8_k", ty::Q8_K, 256, 260),
+    // 128 k-contiguous 4-bit weights + an f16 scale + a byte zero point per block; see
+    // `dq::q4ag_dequant` for the layout and `Docs/awq-plan.md` §6 for why this type exists.
+    ("q4_ag128", ty::Q4_AG128, 128, 67),
 ];
 
 pub fn props(t: u32) -> Option<TypeProps> {
@@ -84,7 +90,7 @@ pub fn bytes_for_n(n: u64, t: u32) -> Option<u64> {
 /// Can `dequant` turn this type into f32? (Phase 2 needs exactly what this file contains:
 /// f32 / q4_k / q6_k; f16 comes for free because the KV cache and matmul inputs use it.)
 pub fn supported_by_reference(t: u32) -> bool {
-    matches!(t, ty::F32 | ty::F16 | ty::Q4_K | ty::Q6_K)
+    matches!(t, ty::F32 | ty::F16 | ty::Q4_K | ty::Q6_K | ty::Q4_AG128)
 }
 
 #[cfg(test)]
@@ -99,6 +105,20 @@ mod tests {
             let bpw = p.tl as f64 * 8.0 / p.bs as f64;
             assert_eq!(bpw, want, "{}", p.name);
         }
+    }
+
+    #[test]
+    fn the_private_awq_block_is_4_1875_bits_and_sizes_like_the_plan_says() {
+        let p = props(ty::Q4_AG128).unwrap();
+        assert_eq!((p.bs, p.tl), (128, 67));
+        assert_eq!(p.name, "q4_ag128");
+        assert_eq!(p.tl as f64 * 8.0 / p.bs as f64, 4.1875);
+        // The id is private: nothing around it may be a real GGML type, and the byte model here has
+        // to agree with the row stride in `dq` and with `Docs/awq-plan.md` 2.1's 0.5227 B/weight.
+        assert!(props(59).is_none() && props(61).is_none());
+        assert_eq!(bytes_for_n(4096, ty::Q4_AG128), Some(4096 / 128 * 67));
+        assert_eq!(bytes_for_n(4096 * 12288, ty::Q4_AG128), Some(4096 * 12288 / 128 * 67));
+        assert!(supported_by_reference(ty::Q4_AG128));
     }
 
     #[test]

@@ -21,6 +21,7 @@
 //! bad checkpoint fails the same way in both engines. See `Docs/design-plan.md` §1.1.
 
 use crate::gguf::Gguf;
+use crate::json::Json;
 use crate::require;
 use crate::{Error, Result};
 
@@ -63,8 +64,26 @@ pub struct Exec {
     pub mtp: usize,
 }
 
+/// How a weight *slot* becomes the block index inside a tensor name.
+///
+/// A slot is a storage location for one block's weights ([`Plan::weight_slot`]); the checkpoint
+/// decides how slots are spelled. Keeping this a parameter instead of a hard-coded `blk.{n}` is what
+/// lets an HF checkpoint and a GGUF share one plan, one budget and one forward
+/// (`Docs/awq-plan.md` §4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotRule {
+    /// GGUF's convention: `blk.<n>.role.kind`, with slots at or past `loop_end` — and the MTP
+    /// block — parked above the trunk at `slot + extra`. For this checkpoint physical 28..31 live at
+    /// `blk.52..55` and the draft block at `blk.56`.
+    Gguf,
+    /// The HF/safetensors convention: every physical layer is stored exactly once under its own
+    /// index (`model.language_model.layers.<slot>.[role]`), because the loop is a *runtime* re-run.
+    /// The MTP block is not in this name space at all; it is a separate checkpoint (`mtp/`).
+    Physical,
+}
+
 /// Derived dimensions, all computed from the checkpoint rather than assumed.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Dims {
     /// Width of the q/k/v projections: `head_count * key_length` and `head_count_kv * key_length`.
     /// These are widths, not head counts — the head counts are `attn_n_q_heads` / `attn_n_kv_heads`.
@@ -132,6 +151,12 @@ pub struct Hyperparams {
     pub mhc_iters: usize,
     pub mhc_pre_scale: f32,
     pub mhc_fixed_identity: bool,
+
+    /// `full_attention_interval` as the checkpoint states it: one full-attention layer every N
+    /// visits. 0 means the checkpoint only gave an explicit layer list. Carried through so a
+    /// converted image can write the same key the reference file writes, and so `from_gguf`'s
+    /// fallback has something to fall back to.
+    pub full_attention_interval: usize,
 
     /// Per *logical* layer: true = GDN, false = full attention (`attention.recurrent_layers`).
     pub is_recr: Vec<bool>,
@@ -214,6 +239,7 @@ impl Hyperparams {
 
         // attention.recurrent_layers, or derived from full_attention_interval if absent (same
         // fallback the reference uses).
+        let full_attention_interval = g.opt_u32(&format!("{p}full_attention_interval")).unwrap_or(0) as usize;
         let is_recr = match g.opt_arr_u32(&format!("{p}attention.recurrent_layers")) {
             Some(arr) => {
                 require!(
@@ -227,9 +253,7 @@ impl Hyperparams {
                 arr.iter().map(|v| *v != 0).collect()
             }
             None => {
-                let interval = g
-                    .opt_u32(&format!("{p}full_attention_interval"))
-                    .unwrap_or(0) as usize;
+                let interval = full_attention_interval;
                 require!(
                     interval > 1,
                     Error::msg("no attention.recurrent_layers and no usable full_attention_interval")
@@ -303,12 +327,315 @@ impl Hyperparams {
             mhc_iters,
             mhc_pre_scale,
             mhc_fixed_identity,
+            full_attention_interval,
             is_recr,
             dims,
         };
         check_dims(&hp)?;
         Ok(hp)
     }
+}
+
+impl Hyperparams {
+    /// Derive every hyperparameter from an HF `config.json` (`Docs/awq-plan.md` §1.4).
+    ///
+    /// `mtp_config` is the `mtp/` directory's own `config.json`, or `None` when the checkpoint has no
+    /// draft block. It cannot come from the main config: there `mtp_num_hidden_layers` is `0` while
+    /// the draft block is sitting right there on disk (§1.4, §10).
+    ///
+    /// The four keys with no direct HF source are derived, and each derivation is asserted rather
+    /// than assumed:
+    ///
+    /// * `block_count` / `loop.count` from `num_hidden_layers` + `loop_settings.eval_count`;
+    ///   `loop_settings.counts` must agree with `eval_count` or this errors (§11.7).
+    /// * `attention.recurrent_layers` from `layer_types`, expanded over the *visit* list, because
+    ///   the mask is indexed by visit, not by physical layer.
+    /// * `rope.dimension_count` = `head_dim * partial_rotary_factor`, and `dimension_sections` =
+    ///   `mrope_section` plus the trailing 0 for the text axis (`check_dims` then requires
+    ///   `2 * sum == dimension_count`, which is what proves the derivation).
+    /// * `context_length` = `original_max_position_embeddings * rope factor`, the rule the GGUF's
+    ///   converter used (524 288 = 262 144 × 2.0). The two numbers differ in the checkpoint, so the
+    ///   rule is computed and then asserted, never copied (§11.2).
+    pub fn from_hf_config(cfg: &Json, mtp_config: Option<&Json>) -> Result<Hyperparams> {
+        let model_type = cfg.get("model_type").and_then(|v| v.as_str()).unwrap_or("");
+        require!(
+            model_type == "sensenova_loop",
+            Error::msg(format!(
+                "config.json model_type = {model_type:?}: this engine implements sensenova_loop only"
+            ))
+        );
+        let tc = cfg
+            .get("text_config")
+            .ok_or_else(|| Error::msg("config.json has no text_config"))?;
+        let g = |path: &[&str]| -> Result<f64> {
+            tc.at(path)
+                .and_then(|v| v.as_f64())
+                .ok_or_else(|| Error::msg(format!("config.json text_config.{} is missing", path.join("."))))
+        };
+        let gu = |path: &[&str]| -> Result<usize> {
+            g(path).map(|v| v as usize)
+        };
+
+        let n_embd = gu(&["hidden_size"])?;
+        let n_ffn = gu(&["intermediate_size"])?;
+        let n_head = gu(&["num_attention_heads"])?;
+        let n_head_kv = gu(&["num_key_value_heads"])?;
+        let head_dim = gu(&["head_dim"]).unwrap_or_else(|_| n_embd / n_head.max(1));
+        let vocab = gu(&["vocab_size"])?;
+        let rms_eps = tc
+            .at(&["rms_norm_eps"])
+            .and_then(|v| v.as_lenient_f64())
+            .unwrap_or(1e-6) as f32;
+        let trunk = gu(&["num_hidden_layers"])?;
+
+        // RoPE. `rope_parameters` is what transformers 5 writes; `rope_scaling` is the older key.
+        let rp = tc
+            .at(&["rope_parameters"])
+            .or_else(|| tc.at(&["rope_scaling"]))
+            .cloned()
+            .unwrap_or(Json::Obj(Vec::new()));
+        let rope_base = rp
+            .get("rope_theta")
+            .and_then(|v| v.as_lenient_f64())
+            .unwrap_or(1e4) as f32;
+        let rope_type = rp
+            .get("rope_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("none")
+            .to_string();
+        let yarn_factor = rp
+            .get("factor")
+            .and_then(|v| v.as_lenient_f64())
+            .unwrap_or(1.0) as f32;
+        let partial = tc
+            .at(&["partial_rotary_factor"])
+            .and_then(|v| v.as_lenient_f64())
+            .or_else(|| rp.get("partial_rotary_factor").and_then(|v| v.as_lenient_f64()))
+            .unwrap_or(1.0);
+        let n_rot = (head_dim as f64 * partial).round() as usize;
+        let ctx_orig = rp
+            .get("original_max_position_embeddings")
+            .and_then(|v| v.as_usize())
+            .or_else(|| tc.at(&["max_position_embeddings"]).and_then(|v| v.as_usize()))
+            .unwrap_or(0);
+        // The GGUF's `context_length` is the *scaled* length (524 288 = 262 144 x 2.0). Deriving it
+        // here and asserting the arithmetic is the rule; copying either number would be a guess.
+        let ctx_train = ((ctx_orig as f64) * f64::from(yarn_factor)).round() as usize;
+        require!(
+            ctx_train >= ctx_orig && ctx_orig > 0,
+            Error::msg(format!(
+                "cannot derive context_length from original_max_position_embeddings {ctx_orig} x factor {yarn_factor}"
+            ))
+        );
+        let mut rope_sections: Vec<u32> = rp
+            .get("mrope_section")
+            .and_then(|v| v.as_arr())
+            .map(|a| a.iter().filter_map(|e| e.as_usize().map(|v| v as u32)).collect())
+            .unwrap_or_default();
+        if !rope_sections.is_empty() {
+            // The text axis: a vision-aware section list has no entry for it, the GGUF pads one.
+            rope_sections.push(0);
+        }
+
+        // GDN widths. `d_inner` is the value-head count times the value-head width; that product is
+        // what `ssm.inner_size` means here, and `check_dims` re-derives `dt_rank` from it.
+        let d_state = gu(&["linear_key_head_dim"])?;
+        let d_conv = gu(&["linear_conv_kernel_dim"])?;
+        let n_group = gu(&["linear_num_key_heads"])?;
+        let n_v_heads = gu(&["linear_num_value_heads"])?;
+        let d_head_v = gu(&["linear_value_head_dim"]).unwrap_or(d_state);
+        let d_inner = n_v_heads * d_head_v;
+        let dt_rank = n_v_heads;
+        require!(
+            d_inner == n_embd,
+            Error::msg(format!(
+                "linear_num_value_heads {} x linear_value_head_dim {} = {d_inner}, expected hidden_size {n_embd}",
+                n_v_heads, d_head_v
+            ))
+        );
+
+        // Loop and mHC ranges.
+        let ls = cfg
+            .get("loop_settings")
+            .ok_or_else(|| Error::msg("config.json has no loop_settings"))?
+            .clone();
+        let loop_start = ls.get("start").and_then(|v| v.as_usize()).unwrap_or(0);
+        let loop_end = ls.get("end").and_then(|v| v.as_usize()).unwrap_or(0);
+        let loop_count = ls
+            .get("eval_count")
+            .and_then(|v| v.as_usize())
+            .ok_or_else(|| Error::msg("loop_settings.eval_count is missing"))?;
+        // `counts` is a second, redundant spelling of the same thing. LightLLM ignores it; we accept
+        // `eval_count` as authoritative and refuse a disagreement rather than pick silently (§11.7).
+        if let Some(cs) = ls.get("counts").and_then(|v| v.as_arr()) {
+            let bad: Vec<String> = cs
+                .iter()
+                .filter_map(|c| c.as_usize())
+                .filter(|c| *c != loop_count)
+                .map(|c| c.to_string())
+                .collect();
+            require!(
+                bad.is_empty(),
+                Error::msg(format!(
+                    "loop_settings.counts {bad:?} disagrees with eval_count {loop_count}"
+                ))
+            );
+        }
+        let mh = cfg
+            .get("mhc")
+            .ok_or_else(|| Error::msg("config.json has no mhc block"))?
+            .clone();
+        let mhc_start = mh.get("start").and_then(|v| v.as_usize()).unwrap_or(0);
+        let mhc_end = mh.get("end").and_then(|v| v.as_usize()).unwrap_or(0);
+        let mhc_streams = mh.get("streams").and_then(|v| v.as_usize()).unwrap_or(2);
+        let mhc_iters = mh.get("iterations").and_then(|v| v.as_usize()).unwrap_or(0);
+        let mhc_pre_scale = mh
+            .get("pre_scale")
+            .and_then(|v| v.as_lenient_f64())
+            .unwrap_or(1.0) as f32;
+        let mhc_fixed_identity = mh
+            .get("fixed_identity")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        // The draft block is a separate checkpoint with its own config; `mtp_num_hidden_layers` in
+        // the main config is 0 even when the directory is there (§1.4).
+        let n_layer_nextn = mtp_config
+            .and_then(|m| m.at(&["text_config", "mtp_num_hidden_layers"]))
+            .and_then(|v| v.as_usize())
+            .unwrap_or(0);
+
+        let width = loop_end.saturating_sub(loop_start);
+        let extra = loop_count.saturating_sub(1) * width;
+        let n_layer_all = trunk + extra + n_layer_nextn;
+
+        // `attention.recurrent_layers` is indexed by *visit*, so expand `layer_types` over the visit
+        // list exactly the way `physical()` does. Fall back to `full_attention_interval` when the
+        // checkpoint has no layer_types (the same fallback `from_gguf` accepts).
+        let layer_types: Vec<String> = tc
+            .at(&["layer_types"])
+            .and_then(|v| v.as_arr())
+            .map(|a| a.iter().filter_map(|e| e.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        require!(
+            layer_types.is_empty() || layer_types.len() == trunk,
+            Error::msg(format!(
+                "text_config.layer_types has {} entries, expected {trunk}",
+                layer_types.len()
+            ))
+        );
+        // `trunk` counts *physical* layers; `physical_at` is indexed by *visit*, and the visit count
+        // is the trunk plus the loop's duplicates. Confusing the two is what makes the loop look
+        // like it changes attention type when it does not.
+        let visits = trunk + extra;
+        let physical_at = |il: usize| -> usize {
+            if il >= visits {
+                return il - extra; // the draft block
+            }
+            if il < loop_start {
+                return il;
+            }
+            if il < loop_end + extra {
+                return loop_start + (il - loop_start) % width.max(1);
+            }
+            il - extra
+        };
+        let mtp_full_attention = mtp_config
+            .map(|m| {
+                m.at(&["text_config", "full_attention_interval"])
+                    .and_then(|v| v.as_usize())
+                    .unwrap_or(1)
+                    == 1
+            })
+            .unwrap_or(false);
+        let full_attention_interval = tc
+            .at(&["full_attention_interval"])
+            .and_then(|v| v.as_usize())
+            .unwrap_or(0);
+        let is_recr: Vec<bool> = (0..n_layer_all)
+            .map(|il| {
+                if il >= visits {
+                    // The draft block is a full-attention layer (its own config says so), and
+                    // `validate` refuses a recurrent MTP block.
+                    return !mtp_full_attention;
+                }
+                if !layer_types.is_empty() {
+                    return layer_types[physical_at(il)] == "linear_attention";
+                }
+                let interval = tc
+                    .at(&["full_attention_interval"])
+                    .and_then(|v| v.as_usize())
+                    .unwrap_or(0);
+                interval > 1 && (il + 1) % interval != 0
+            })
+            .collect();
+
+        let mut hp = Hyperparams {
+            arch: "sensenova_loop".into(),
+            name: cfg
+                .get("name_or_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("sensenova_loop")
+                .to_string(),
+            quant_label: hf_quant_label(cfg),
+            n_layer_all,
+            n_layer_nextn,
+            n_embd,
+            n_ffn,
+            n_head,
+            n_head_kv,
+            head_dim,
+            n_rot,
+            rms_eps,
+            vocab,
+            ctx_train,
+            rope_base,
+            rope_type,
+            yarn_factor,
+            ctx_orig,
+            rope_sections,
+            d_conv,
+            d_state,
+            n_group,
+            dt_rank,
+            d_inner,
+            loop_start,
+            loop_end,
+            loop_count,
+            mhc_start,
+            mhc_end,
+            mhc_streams,
+            mhc_iters,
+            mhc_pre_scale,
+            mhc_fixed_identity,
+            full_attention_interval,
+            is_recr,
+            dims: Dims::default(),
+        };
+        // `compute_dims` is the definition of the derived widths; `Plan::build` calls it again, and
+        // doing it here means `check_dims` sees the real ones.
+        hp.dims = hp.compute_dims();
+        check_dims(&hp)?;
+        Ok(hp)
+    }
+}
+
+/// `general.file_type` has no number for a private element type, so the label is read from
+/// `quantization_config` instead (awq-plan §1.4: report `AWQ-4B g128 (zp)`).
+fn hf_quant_label(cfg: &Json) -> String {
+    let q = match cfg.get("quantization_config") {
+        Some(q) => q,
+        None => return "unquantized".into(),
+    };
+    let method = q.get("quant_method").and_then(|v| v.as_str()).unwrap_or("?");
+    let bits = q.get("bits").and_then(|v| v.as_usize()).unwrap_or(0);
+    let group = q.get("group_size").and_then(|v| v.as_usize()).unwrap_or(0);
+    let zp = if q.get("zero_point").and_then(|v| v.as_bool()).unwrap_or(false) {
+        "zp"
+    } else {
+        "no-zp"
+    };
+    format!("{}-{}B g{} ({})", method.to_uppercase(), bits, group, zp)
 }
 
 impl Hyperparams {
@@ -487,6 +814,47 @@ impl Plan {
     pub fn tensor_block(&self, il: usize) -> usize {
         self.exec(il).tensor_block
     }
+    /// The storage slot the visit `il` reads: the unique physical block, or the MTP index for a
+    /// draft execution. This is the checkpoint-independent half of "where do this visit's weights
+    /// live"; [`Self::block_for_slot`] is the other half, and [`Self::tensor_block`] is
+    /// `block_for_slot(weight_slot(il), SlotRule::Gguf)`.
+    pub fn weight_slot(&self, il: usize) -> usize {
+        self.exec(il).physical
+    }
+    /// The block index a slot is written under under [`SlotRule`]. `Physical` is the identity —
+    /// which is exactly why the rule has to be a parameter: under `Gguf` the last trunk blocks and
+    /// the draft block are *not*.
+    pub fn block_for_slot(&self, slot: usize, rule: SlotRule) -> Result<usize> {
+        require!(
+            slot < self.n_physical,
+            Error::msg(format!(
+                "weight slot {slot} is outside the {} blocks this plan stores",
+                self.n_physical
+            ))
+        );
+        Ok(match rule {
+            SlotRule::Physical => slot,
+            SlotRule::Gguf => {
+                if slot < self.hp.loop_end {
+                    slot
+                } else {
+                    slot + self.extra
+                }
+            }
+        })
+    }
+    /// Slots in use, in ascending slot order (the order a converter walks them in).
+    pub fn weight_slots(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = self.execs.iter().map(|e| e.physical).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+    /// `blk.<block for this slot under the rule>.<role>.<kind>` — the name rule every reader uses
+    /// (`Physical` still needs its own prefix; the HF reader builds names from this index).
+    pub fn tensor_name_for_slot(&self, slot: usize, rule: SlotRule, role: &str, kind: &str) -> Result<String> {
+        Ok(self.tensor_name(self.block_for_slot(slot, rule)?, role, kind))
+    }
     pub fn is_mhc(&self, il: usize) -> bool {
         self.exec(il).mhc
     }
@@ -634,6 +1002,7 @@ pub fn fixture_hyperparams() -> Hyperparams {
         mhc_iters: 20,
         mhc_pre_scale: 1.0,
         mhc_fixed_identity: false,
+        full_attention_interval: 4,
         is_recr,
         dims: Dims {
             n_q: 0,

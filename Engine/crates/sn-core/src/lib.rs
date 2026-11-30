@@ -5,7 +5,7 @@
 //! bindings in the sibling `sn-hip` crate.
 //!
 //! Layering:
-//! * [`gguf`]   — GGUF v2/v3 reader (Phase 1)
+//! * [`gguf`]   — GGUF v2/v3 reader and writer (Phase 1)
 //! * [`plan`]   — hyperparameters + the Loop/mHC execution plan (Phase 1)
 //! * [`budget`] — byte accounting per token and the "will it fit" check (Phase 1)
 //! * `numerics`, `forward` — the f32 reference forward (Phase 2)
@@ -15,6 +15,8 @@
 //! * [`vocab`]  — the GGUF vocabulary: pieces, kinds, specials (Phase 10)
 //! * [`bpe`]    — the Qwen3.5 pre-tokenizer, the merge loop, id → bytes (Phase 10)
 //! * [`json`]   — the hand-written JSON reader/writer the CLI and the server share (Phase 10.3)
+//! * [`safetensors`] — a HF checkpoint directory: shard headers + one tensor at a time
+//! * [`hf`]     — the AWQ → engine bridge: name map, metadata synthesis, `q4_ag128` re-encoding
 //! * [`stop`]   — when a completion is over: EOS ids and stop sequences with prefix hold-back (10.4)
 //! * [`sampler`] — what a request's sampling parameters mean, and the scalar oracle for the device
 //!   sampler chain (10.4)
@@ -27,6 +29,7 @@ pub mod forward;
 pub mod gguf;
 pub mod chat;
 pub mod grammar;
+pub mod hf;
 pub mod json;
 pub mod num;
 pub mod oracle;
@@ -34,6 +37,7 @@ pub mod paths;
 pub mod plan;
 pub mod qtypes;
 pub mod sampler;
+pub mod safetensors;
 pub mod stop;
 pub mod sys;
 pub mod text;

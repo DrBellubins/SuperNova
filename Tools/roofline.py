@@ -68,6 +68,8 @@ TYPES = {
     10: ("q2_k", 256, 84), 11: ("q3_k", 256, 110), 12: ("q4_k", 256, 144),
     13: ("q5_k", 256, 176), 14: ("q6_k", 256, 210), 15: ("q8_k", 256, 260),
     30: ("bf16", 1, 2),
+    # Not a GGML type: the engine's private AWQ block (awq-plan 6), and the id this repo owns.
+    60: ("q4_ag128", 128, 67),
 }
 
 # Tensors a decode step reads row by row instead of in full (= sn-core::budget::GATHERED_TABLES).

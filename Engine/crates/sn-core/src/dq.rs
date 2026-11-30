@@ -156,6 +156,109 @@ pub fn q6k_pad(src: &[u8], dst: &mut [u8]) -> Result<usize> {
     Ok(n * Q6K_BLOCK_PADDED)
 }
 
+/// `q4_ag128` geometry: 128 k-contiguous weights per block, 67 B.
+///
+/// Layout (`Docs/awq-plan.md` §6, re-derived from the AWQ `gemm`/`row_major` packings measured in
+/// §1.2 of that document — this is *not* a GGML type):
+///
+/// ```text
+///   qs:    [u8; 64] at 0    128 unsigned 4-bit codes in k order, low nibble of byte i = element 2i
+///   scale: f16     at 64    the checkpoint's own f16 scale, copied bit-for-bit
+///   zp:    u8      at 66    zero point, unsigned 0..15 (never the GPTQ -2^(b-1) convention)
+/// ```
+///
+/// `value = (q - zp) * scale`, so the block holds exactly the checkpoint's dequantised value: the
+/// conversion never re-quantizes. The zero point is a whole byte rather than a packed half-byte on
+/// purpose — saving half a byte per block would cost bit-twiddling in every kernel's inner loop.
+pub const Q4AG_BLOCK: usize = 128;
+pub const Q4AG_BYTES: usize = 67;
+pub const Q4AG_QS: usize = 0;
+pub const Q4AG_SCALE: usize = 64;
+pub const Q4AG_ZP: usize = 66;
+
+#[inline]
+pub fn q4ag_scale_zp(blk: &[u8]) -> (f32, f32) {
+    (
+        f16_to_f32(u16::from_le_bytes([blk[Q4AG_SCALE], blk[Q4AG_SCALE + 1]])),
+        blk[Q4AG_ZP] as f32,
+    )
+}
+
+pub fn q4ag_dequant(blk: &[u8], out: &mut [f32]) {
+    let (s, zp) = q4ag_scale_zp(blk);
+    let qs = &blk[Q4AG_QS..Q4AG_QS + Q4AG_BLOCK / 2];
+    for (i, o) in out.iter_mut().enumerate() {
+        let q = if i & 1 == 0 { qs[i / 2] & 0xF } else { qs[i / 2] >> 4 };
+        *o = (q as f32 - zp) * s;
+    }
+}
+
+fn q4ag_dot(blk: &[u8], x: &[f32]) -> f32 {
+    // sum_i (q_i - zp) * s * x_i = s * (sum_i q_i x_i - zp * sum_i x_i): the same f32 arithmetic a
+    // materialised row would do, grouped per block.
+    let (s, zp) = q4ag_scale_zp(blk);
+    let qs = &blk[Q4AG_QS..Q4AG_QS + Q4AG_BLOCK / 2];
+    let mut acc = 0f32;
+    let mut xsum = 0f32;
+    for (i, b) in qs.iter().enumerate() {
+        acc += (b & 0xF) as f32 * x[2 * i] + (b >> 4) as f32 * x[2 * i + 1];
+        xsum += x[2 * i] + x[2 * i + 1];
+    }
+    s * (acc - zp * xsum)
+}
+
+/// Encode 128 f32 weights into one `q4_ag128` block: an asymmetric min/max fit, the same shape as
+/// AWQ's own (16 levels, an unsigned zero point, an f16 scale). `hf::convert` uses this for the MTP
+/// block, which ships unquantized (`Docs/awq-plan.md` §10), and for nothing on the inference path.
+///
+/// Returns the largest absolute error it introduced, which `hf` reports.
+pub fn q4ag_encode(src: &[f32], dst: &mut [u8]) -> f32 {
+    assert_eq!(src.len(), Q4AG_BLOCK, "q4ag_encode takes exactly one block");
+    assert!(dst.len() >= Q4AG_BYTES);
+    let mut lo = f32::MAX;
+    let mut hi = f32::MIN;
+    for &v in src {
+        if v < lo {
+            lo = v;
+        }
+        if v > hi {
+            hi = v;
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        lo = 0.0;
+        hi = 0.0;
+    }
+    let scale = f16_round((hi - lo) / 15.0);
+    dst[Q4AG_SCALE..Q4AG_SCALE + 2].copy_from_slice(&f32_to_f16(scale).to_le_bytes());
+    dst[Q4AG_QS..Q4AG_QS + Q4AG_BLOCK / 2].fill(0);
+    if scale == 0.0 {
+        // A constant block encodes as all-zero codes with zp 0, so it dequantises to exactly 0. The
+        // only constant blocks in this checkpoint are zero rows of the draft block's norms.
+        dst[Q4AG_ZP] = 0;
+        return src.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+    }
+    // zp = round(-lo / s) clamped into the unsigned range; q = round(w / s) + zp, also clamped.
+    let zpf = (lo / -scale).round().clamp(0.0, 15.0);
+    let zp = zpf as u8;
+    let mut worst = 0f32;
+    for (i, &v) in src.iter().enumerate() {
+        let q = ((v / scale).round() + zpf).round().clamp(0.0, 15.0) as u8;
+        if i & 1 == 0 {
+            dst[Q4AG_QS + i / 2] = q;
+        } else {
+            dst[Q4AG_QS + i / 2] |= q << 4;
+        }
+        let got = (q as f32 - zp as f32) * scale;
+        let e = (got - v).abs();
+        if e > worst {
+            worst = e;
+        }
+    }
+    dst[Q4AG_ZP] = zp;
+    worst
+}
+
 /// A 2-D weight tensor in file layout: `ne0` input features contiguous, `ne1` output rows.
 ///
 /// Row `j` starts at `j * row_bytes()`; for the K-quants a row is a whole number of super-blocks
@@ -217,6 +320,7 @@ impl<'a> Mat<'a> {
             ty::F16 => self.ne0 * 2,
             ty::Q4_K => self.ne0 / QK_K * Q4K_BLOCK,
             ty::Q6_K => self.ne0 / QK_K * Q6K_BLOCK,
+            ty::Q4_AG128 => self.ne0.div_ceil(Q4AG_BLOCK) * Q4AG_BYTES,
             _ => 0,
         }
     }
@@ -266,6 +370,13 @@ impl<'a> Mat<'a> {
                 }
                 acc
             }
+            ty::Q4_AG128 => {
+                let mut acc = 0f32;
+                for (blk, xs) in r.chunks_exact(Q4AG_BYTES).zip(x.chunks_exact(Q4AG_BLOCK)) {
+                    acc += q4ag_dot(blk, xs);
+                }
+                acc
+            }
             t => unreachable!("unsupported element type {t}"),
         }
     }
@@ -289,6 +400,11 @@ impl<'a> Mat<'a> {
             ty::Q6_K => {
                 for (blk, o) in r.chunks_exact(Q6K_BLOCK).zip(out.chunks_exact_mut(QK_K)) {
                     q6k_dequant(blk, o);
+                }
+            }
+            ty::Q4_AG128 => {
+                for (blk, o) in r.chunks_exact(Q4AG_BYTES).zip(out.chunks_exact_mut(Q4AG_BLOCK)) {
+                    q4ag_dequant(blk, o);
                 }
             }
             t => unreachable!("unsupported element type {t}"),
@@ -698,6 +814,122 @@ mod tests {
             m.gemv_par(&x, &mut y2, 2);
             assert_eq!(y2[0], got, "the parallel path must be bit-identical");
         }
+    }
+
+    /// Hand-built `q4_ag128` block: nibbles written straight from the layout notes, low nibble of
+    /// byte i = element 2i, f16 scale at 64, unsigned zero point at 66.
+    fn encode_q4ag(scale: u16, zp: u8, code: &[u8; Q4AG_BLOCK]) -> Vec<u8> {
+        let mut blk = vec![0u8; Q4AG_BYTES];
+        blk[Q4AG_SCALE..Q4AG_SCALE + 2].copy_from_slice(&scale.to_le_bytes());
+        blk[Q4AG_ZP] = zp;
+        for i in 0..Q4AG_BLOCK {
+            blk[Q4AG_QS + i / 2] |= (code[i] & 0xF) << (4 * (i & 1));
+        }
+        blk
+    }
+
+    #[test]
+    fn q4ag_block_decodes_to_the_format_equation() {
+        let scale_bits: u16 = 0x2C00; // f16 0.03125
+        let s = f16_to_f32(scale_bits);
+        let zp: u8 = 11;
+        let code = std::array::from_fn(|i| ((i * 7 + 3) % 16) as u8);
+        let blk = encode_q4ag(scale_bits, zp, &code);
+        assert_eq!(blk.len(), Q4AG_BYTES);
+
+        let mut out = [0f32; Q4AG_BLOCK];
+        q4ag_dequant(&blk, &mut out);
+        for i in 0..Q4AG_BLOCK {
+            let want = (code[i] as f32 - zp as f32) * s;
+            assert_eq!(out[i], want, "element {i}");
+        }
+        // Zero points are unsigned and are subtracted *as written*: with zp = 0 every value is
+        // q*s, and with zp = 15 every value is (q-15)*s. The GPTQ "minus 2^(b-1)" convention must
+        // not be applied on top of that - awq-plan 1.2 measured it and found a +0.02 mean bias per
+        // group, which is exactly this offset applied twice.
+        let plain = encode_q4ag(scale_bits, 0, &code);
+        let mut p = [0f32; Q4AG_BLOCK];
+        q4ag_dequant(&plain, &mut p);
+        assert_eq!(p[0], code[0] as f32 * s);
+        assert!(p.iter().all(|v| *v >= 0.0));
+        let high = encode_q4ag(scale_bits, 15, &code);
+        let mut h = [0f32; Q4AG_BLOCK];
+        q4ag_dequant(&high, &mut h);
+        assert_eq!(h[0], (code[0] as f32 - 15.0) * s);
+        assert!(h.iter().all(|v| *v <= 0.0));
+
+        let x: Vec<f32> = (0..Q4AG_BLOCK).map(|i| ((i % 13) as f32 - 6.0) * 0.125).collect();
+        let m = Mat { name: "one-block-row", ne0: Q4AG_BLOCK, ne1: 1, ty: ty::Q4_AG128, data: &blk };
+        let got = m.dot_row(0, &x);
+        let want: f32 = out.iter().zip(&x).map(|(a, b)| a * b).sum();
+        assert!(
+            (got - want).abs() < 1e-6 * want.abs().max(1.0),
+            "q4ag dot {got} vs dequantised {want}"
+        );
+    }
+
+    #[test]
+    fn q4ag_rows_advance_block_by_block_and_size_at_67_bytes() {
+        // Two blocks with different scales and zero points: a dot that kept re-using the first block
+        // of `x`, or a row stride that was not 67 B per 128 weights, both fail here.
+        let c0 = std::array::from_fn(|i| (i % 16) as u8);
+        let c1 = std::array::from_fn(|i| (15 - i % 16) as u8);
+        let mut bytes = encode_q4ag(0x2C00, 3, &c0);
+        bytes.extend(encode_q4ag(0x3400, 15, &c1));
+        let ne0 = Q4AG_BLOCK * 2;
+        let m = Mat { name: "two-block-row", ne0, ne1: 3, ty: ty::Q4_AG128, data: &bytes };
+        assert_eq!(m.row_bytes(), ne0 / Q4AG_BLOCK * Q4AG_BYTES);
+        assert_eq!(bytes.len(), m.row_bytes());
+
+        let x: Vec<f32> = (0..ne0).map(|i| ((i % 23) as f32 - 11.0) * 0.125).collect();
+        let mut want_row = vec![0f32; ne0];
+        m.dequant_row(0, &mut want_row);
+        let want: f32 = want_row.iter().zip(&x).map(|(a, b)| a * b).sum();
+        let got = m.dot_row(0, &x);
+        assert!(
+            (got - want).abs() < 1e-3 * want.abs().max(1.0),
+            "q4ag two-block dot {got} vs {want}"
+        );
+    }
+
+    #[test]
+    fn q4ag_encode_round_trips_within_half_a_step() {
+        // The self-quant path (the MTP block, awq-plan §10). What matters is that the decoder sees
+        // the encoder's own block, and that the error stays inside half a quantisation step.
+        for seed in 0..40u32 {
+            let mut s = seed.wrapping_mul(2654435761).wrapping_add(1013904223);
+            let src: Vec<f32> = (0..Q4AG_BLOCK)
+                .map(|_| {
+                    s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904);
+                    (((s >> 9) as f32) / 8192.0) - 8.0
+                })
+                .collect();
+            let mut blk = vec![0u8; Q4AG_BYTES];
+            let err = q4ag_encode(&src, &mut blk);
+            let mut back = [0f32; Q4AG_BLOCK];
+            q4ag_dequant(&blk, &mut back);
+            let s = f16_to_f32(u16::from_le_bytes([blk[Q4AG_SCALE], blk[Q4AG_SCALE + 1]]));
+            assert!(s > 0.0, "seed {seed} produced a zero scale");
+            assert!(blk[Q4AG_ZP] <= 15);
+            let mut worst = 0f32;
+            for i in 0..Q4AG_BLOCK {
+                let e = (back[i] - src[i]).abs();
+                if e > worst {
+                    worst = e;
+                }
+            }
+            assert!(
+                worst <= err + 1e-6 && worst <= s * 0.75,
+                "seed {seed}: worst {worst}, reported {err}, step {s}"
+            );
+        }
+        // A constant (zero) block stays exactly zero.
+        let z = [0.0f32; Q4AG_BLOCK];
+        let mut blk = vec![0u8; Q4AG_BYTES];
+        q4ag_encode(&z, &mut blk);
+        let mut back = [0f32; Q4AG_BLOCK];
+        q4ag_dequant(&blk, &mut back);
+        assert!(back.iter().all(|v| *v == 0.0));
     }
 
     #[test]

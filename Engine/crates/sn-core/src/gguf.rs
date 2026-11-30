@@ -16,12 +16,12 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::io::AsRawFd;
 
 use crate::qtypes::{self, ty, TypeProps};
 use crate::sys::Mapping;
-use crate::{Error, Result};
+use crate::{require, Error, Result};
 
 pub const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 pub const GGUF_V2: u32 = 2;
@@ -432,6 +432,11 @@ impl Gguf {
             (1, "F32"), (2, "F16"), (3, "BF16"), (7, "Q4_0"), (8, "Q4_1"), (9, "Q5_0"),
             (10, "Q5_1"), (11, "Q8_0"), (12, "Q2_K"), (13, "Q3_K"), (14, "Q4_K_S"),
             (15, "Q4_K_M"), (16, "Q5_K_S"), (17, "Q5_K_M"), (18, "Q6_K"), (19, "Q8_0"),
+            // Not a llama.cpp quant level: the marker this repository's own converter writes for an
+            // image whose matrices are `qtypes::ty::Q4_AG128` (`Docs/awq-plan.md` §5, option S1).
+            // Naming it here is what makes `sn dump` report `AWQ-4B g128 (zp)` rather than
+            // `file_type#255`.
+            (255, "AWQ-4B g128 (zp)"),
         ];
         match self.opt_u32("general.file_type") {
             Some(n) => NAMES
@@ -630,6 +635,292 @@ impl<'a> Cursor<'a> {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Writing a GGUF: the exact mirror of `parse_header`, so anything this writes can be read back by
+// `Gguf::open` and by every gate that reads a model through it (`Docs/awq-plan.md` §5, option S1 —
+// the whole point of writing a GGUF-shaped image is that nothing downstream has to change).
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+/// Write one metadata value: its type tag, then its payload.
+fn put_value(out: &mut Vec<u8>, v: &Value) {
+    let tag: u32 = match v {
+        Value::U8(_) => 0,
+        Value::I8(_) => 1,
+        Value::U16(_) => 2,
+        Value::I16(_) => 3,
+        Value::U32(_) => 4,
+        Value::I32(_) => 5,
+        Value::F32(_) => 6,
+        Value::Bool(_) => 7,
+        Value::Str(_) => 8,
+        Value::Arr(_) => 9,
+        Value::U64(_) => 10,
+        Value::I64(_) => 11,
+        Value::F64(_) => 12,
+    };
+    // The type tag is a u32 on the wire, exactly as `Cursor::value` reads it back.
+    out.extend_from_slice(&tag.to_le_bytes());
+    put_value_body(out, v);
+}
+
+/// Only the payload. Array elements carry no tag of their own - the array's element type is written
+/// once, before its count - which is exactly what `Cursor::value` on the read side expects.
+fn put_value_body(out: &mut Vec<u8>, v: &Value) {
+    match v {
+        Value::U8(x) => out.push(*x),
+        Value::I8(x) => out.push(*x as u8),
+        Value::U16(x) => out.extend_from_slice(&x.to_le_bytes()),
+        Value::I16(x) => out.extend_from_slice(&x.to_le_bytes()),
+        Value::U32(x) => out.extend_from_slice(&x.to_le_bytes()),
+        Value::I32(x) => out.extend_from_slice(&x.to_le_bytes()),
+        Value::F32(x) => out.extend_from_slice(&x.to_bits().to_le_bytes()),
+        Value::Bool(b) => out.push(*b as u8),
+        Value::Str(s) => put_str(out, s),
+        Value::U64(x) => out.extend_from_slice(&x.to_le_bytes()),
+        Value::I64(x) => out.extend_from_slice(&x.to_le_bytes()),
+        Value::F64(x) => out.extend_from_slice(&x.to_bits().to_le_bytes()),
+        Value::Arr(a) => {
+            // Element type comes from the first element; an empty array is written as u8, which is
+            // what a reader must accept anyway because it reads no elements.
+            let et: u32 = match a.first() {
+                Some(Value::U8(_)) | None => 0,
+                Some(Value::I8(_)) => 1,
+                Some(Value::U16(_)) => 2,
+                Some(Value::I16(_)) => 3,
+                Some(Value::U32(_)) => 4,
+                Some(Value::I32(_)) => 5,
+                Some(Value::F32(_)) => 6,
+                Some(Value::Bool(_)) => 7,
+                Some(Value::Str(_)) => 8,
+                Some(Value::U64(_)) => 10,
+                Some(Value::I64(_)) => 11,
+                Some(Value::F64(_)) => 12,
+                Some(Value::Arr(_)) => 0,
+            };
+            out.extend_from_slice(&et.to_le_bytes());
+            out.extend_from_slice(&(a.len() as u64).to_le_bytes());
+            for e in a {
+                // Nested arrays are not something this writer needs; the reader caps depth at 2.
+                debug_assert!(!matches!(e, Value::Arr(_)));
+                put_value_body(out, e);
+            }
+        }
+    }
+}
+
+/// A GGUF v3 file being written.
+///
+/// Usage: `create` → `kv` for every metadata pair → `reserve` for every tensor (order = the order
+/// offsets are assigned in) → `finish_header` → `write_tensor_at` for each reserved tensor, in any
+/// order → `finish`. Offsets and the alignment padding are the writer's, never the caller's, which
+/// is what keeps `Gguf::open`'s stride checks (gap < alignment) true for the file it produces.
+pub struct Writer {
+    f: File,
+    path: std::path::PathBuf,
+    pub alignment: u64,
+    kvs: Vec<(String, Value)>,
+    specs: Vec<TensorInfo>,
+    data_start: u64,
+    total: u64,
+    header_done: bool,
+}
+
+impl Writer {
+    pub fn create<P: AsRef<std::path::Path>>(path: P, alignment: u64) -> Result<Writer> {
+        require!(
+            alignment != 0 && alignment.count_ones() == 1,
+            Error::msg(format!(
+                "gguf::Writer: alignment {alignment} is not a power of two"
+            ))
+        );
+        let path = path.as_ref();
+        let f = File::create(path).map_err(|e| Error::msg(format!("create {}: {e}", path.display())))?;
+        Ok(Writer {
+            f,
+            path: path.to_path_buf(),
+            alignment,
+            kvs: Vec::new(),
+            specs: Vec::new(),
+            data_start: 0,
+            total: 0,
+            header_done: false,
+        })
+    }
+
+    pub fn kv(&mut self, key: &str, v: Value) {
+        self.kvs.push((key.to_string(), v));
+    }
+
+    /// Declare a tensor. Returns its index, which is what `write_tensor_at` takes. `ne` is padded to
+    /// four dims with 1s and only the first `n_dims` are written, exactly like the reader expects.
+    pub fn reserve(&mut self, name: &str, ne: &[u64; 4], n_dims: u32, ty: u32) -> Result<usize> {
+        require!(
+            (1..=4).contains(&n_dims),
+            Error::msg(format!("{name}: {n_dims} dimensions (1..=4 expected)"))
+        );
+        require!(
+            !self.specs.iter().any(|t| t.name == name),
+            Error::msg(format!("{name}: reserved twice"))
+        );
+        let size = qtypes::bytes_for_n(qtypes::n_elements(ne), ty).ok_or_else(|| {
+            Error::msg(format!("{name}: unsupported element type {}", qtypes::name(ty)))
+        })?;
+        self.specs.push(TensorInfo {
+            name: name.to_string(),
+            n_dims,
+            ne: *ne,
+            ty,
+            offset: 0,
+            size,
+            stride: 0,
+        });
+        Ok(self.specs.len() - 1)
+    }
+
+    /// Write the header, assign every offset, and report the total file length. Data writes come
+    /// after this.
+    pub fn finish_header(&mut self) -> Result<u64> {
+        // Offsets depend only on the reservation order, the sizes and the alignment, so they are
+        // assigned first and written once. `Gguf::open` sorts by offset and requires every gap to be
+        // pure alignment padding, which is exactly the rule used here.
+        let mut cur = 0u64;
+        for t in self.specs.iter_mut() {
+            cur = cur.div_ceil(self.alignment) * self.alignment;
+            t.offset = cur;
+            t.stride = t.size; // the reader recomputes it from the next offset
+            cur += t.size;
+        }
+        let mut h: Vec<u8> = Vec::with_capacity(64 * 1024);
+        h.extend_from_slice(GGUF_MAGIC);
+        h.extend_from_slice(&GGUF_V3.to_le_bytes());
+        h.extend_from_slice(&(self.specs.len() as u64).to_le_bytes());
+        h.extend_from_slice(&(self.kvs.len() as u64).to_le_bytes());
+        for (k, v) in &self.kvs {
+            put_str(&mut h, k);
+            put_value(&mut h, v);
+        }
+        for t in &self.specs {
+            put_str(&mut h, &t.name);
+            h.extend_from_slice(&t.n_dims.to_le_bytes());
+            for e in t.ne.iter().take(t.n_dims as usize) {
+                h.extend_from_slice(&e.to_le_bytes());
+            }
+            h.extend_from_slice(&t.ty.to_le_bytes());
+            h.extend_from_slice(&t.offset.to_le_bytes());
+        }
+        self.data_start = (h.len() as u64).div_ceil(self.alignment) * self.alignment;
+        self.total = self.data_start + cur;
+        h.resize(self.data_start as usize, 0);
+        self.f.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
+        self.f.write_all(&h).map_err(Error::Io)?;
+        self.header_done = true;
+        Ok(self.total)
+    }
+
+    /// The file offset a reserved tensor's bytes go at.
+    pub fn tensor_file_offset(&self, idx: usize) -> u64 {
+        self.data_start + self.specs[idx].offset
+    }
+
+    pub fn write_at(&mut self, idx: usize, bytes: &[u8]) -> Result<()> {
+        require!(
+            self.header_done,
+            Error::msg("gguf::Writer: call finish_header() before writing tensor data")
+        );
+        let t = &self.specs[idx];
+        require!(
+            bytes.len() as u64 == t.size,
+            Error::msg(format!("{}: wrote {} bytes, the type says {}", t.name, bytes.len(), t.size))
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.f
+                .write_all_at(bytes, self.data_start + t.offset)
+                .map_err(Error::Io)?;
+        }
+        #[cfg(not(unix))]
+        {
+            self.f.seek(SeekFrom::Start(self.data_start + t.offset)).map_err(Error::Io)?;
+            self.f.write_all(bytes).map_err(Error::Io)?;
+        }
+        Ok(())
+    }
+
+    /// Truncate to exactly the declared length, so the reader's "last tensor's stride" computation
+    /// (file length minus the last offset) leaves no gap to complain about.
+    pub fn finish(&mut self) -> Result<()> {
+        self.f.set_len(self.total).map_err(Error::Io)?;
+        self.f.flush().map_err(Error::Io)?;
+        Ok(())
+    }
+
+    /// A shareable handle for writing tensor bytes: a second descriptor on the same file plus the
+    /// offset table. `write_at` takes `&self`, so a converter can hand one `Arc<DataWriter>` to every
+    /// worker thread and have them write their tensors in whatever order they finish.
+    pub fn data_writer(&self) -> Result<DataWriter> {
+        let f = self.f.try_clone().map_err(Error::Io)?;
+        Ok(DataWriter {
+            f,
+            data_start: self.data_start,
+            offsets: self.specs.iter().map(|t| t.offset).collect(),
+            sizes: self.specs.iter().map(|t| t.size).collect(),
+        })
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+    pub fn n_tensors(&self) -> usize {
+        self.specs.len()
+    }
+    /// Sum of the type-implied tensor sizes (the stored weight slab, without headers or padding).
+    pub fn stored_bytes(&self) -> u64 {
+        self.specs.iter().map(|t| t.size).sum()
+    }
+}
+
+/// A thread-shared writer for the data section of a GGUF being built.
+pub struct DataWriter {
+    f: File,
+    data_start: u64,
+    offsets: Vec<u64>,
+    sizes: Vec<u64>,
+}
+
+impl DataWriter {
+    pub fn write_at(&self, idx: usize, bytes: &[u8]) -> Result<()> {
+        let off = *self.offsets.get(idx).ok_or_else(|| {
+            Error::msg(format!("gguf::DataWriter: no tensor index {idx}"))
+        })?;
+        let size = self.sizes[idx];
+        require!(
+            bytes.len() as u64 == size,
+            Error::msg(format!(
+                "gguf::DataWriter: tensor {idx}: wrote {} bytes, the type says {size}",
+                bytes.len()
+            ))
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.f.write_all_at(bytes, self.data_start + off).map_err(Error::Io)?;
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::Seek;
+            let mut f = self.f.try_clone().map_err(Error::Io)?;
+            f.seek(SeekFrom::Start(self.data_start + off)).map_err(Error::Io)?;
+            f.write_all(bytes).map_err(Error::Io)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,6 +972,53 @@ mod tests {
         // The data section starts at the aligned-up end of the tensor-info section.
         assert_eq!(p.header_end, 126);
         assert_eq!(start, p.header_end.div_ceil(32) * 32);
+    }
+
+    #[test]
+    fn a_written_file_reads_back_with_the_same_sizes() {
+        // Write a two-tensor file (one f32 vector, one q4_ag128 matrix) and open it again: the
+        // reader's size/stride/alignment checks are the thing that would catch a writer bug, and the
+        // private type id must size itself the way `reserve` sized it.
+        let dir = std::env::temp_dir().join(format!("sn-gguf-writer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        let mut w = Writer::create(&path, 32).unwrap();
+        w.kv("general.architecture", Value::Str("sensenova_loop".into()));
+        w.kv("general.file_type", Value::U32(255));
+        w.kv("k.u8arr", Value::Arr(vec![Value::U8(1), Value::U8(0)]));
+        w.kv("k.f32", Value::F32(1.5));
+        let a = w.reserve("output_norm.weight", &[4, 1, 1, 1], 1, ty::F32).unwrap();
+        let b = w
+            .reserve("blk.0.attn_q.weight", &[128, 1, 1, 1], 2, qtypes::ty::Q4_AG128)
+            .unwrap();
+        let total = w.finish_header().unwrap();
+        let mut va = vec![0u8; 16];
+        for (i, x) in [1.0f32, 2.0, 3.0, 4.0].iter().enumerate() {
+            va[i * 4..][..4].copy_from_slice(&x.to_le_bytes());
+        }
+        w.write_at(a, &va).unwrap();
+        let mut vb = vec![0u8; 67];
+        vb[66] = 7;
+        w.write_at(b, &vb).unwrap();
+        w.finish().unwrap();
+        drop(w);
+
+        let g = Gguf::open(&path).unwrap();
+        assert_eq!(g.version(), GGUF_V3);
+        assert_eq!(g.file_type_name(), "AWQ-4B g128 (zp)");
+        assert_eq!(g.u32("general.file_type").unwrap(), 255);
+        assert_eq!(g.opt_arr_u32("k.u8arr").unwrap(), vec![1, 0]);
+        assert_eq!(g.f32("k.f32").unwrap(), 1.5);
+        assert_eq!(g.tensors().len(), 2);
+        assert_eq!(g.tensor("blk.0.attn_q.weight").unwrap().ty, qtypes::ty::Q4_AG128);
+        assert_eq!(g.tensor("blk.0.attn_q.weight").unwrap().size, 67);
+        assert_eq!(g.tensor("output_norm.weight").unwrap().size, 16);
+        let m = crate::dq::Mat::by_name(&g, "blk.0.attn_q.weight").unwrap();
+        let mut row = [0f32; 128];
+        m.dequant_row(0, &mut row);
+        assert!(row.iter().all(|v| *v == 0.0)); // scale bytes are zero, so every value is 0 * zp
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), total);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

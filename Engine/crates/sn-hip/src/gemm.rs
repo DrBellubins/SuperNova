@@ -129,6 +129,7 @@ fn dtype_of(type_name: &str) -> Option<DType> {
         "f32" => Some(DType::F32),
         "q4_k" => Some(DType::Q4K),
         "q6_k" => Some(DType::Q6K),
+        "q4_ag128" => Some(DType::Q4Ag),
         _ => None,
     }
 }

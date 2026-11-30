@@ -16,6 +16,7 @@ use sn_core::gguf::Gguf;
 use sn_core::plan::{Hyperparams, Plan};
 
 mod chat;
+mod convert;
 mod serve;
 mod text;
 
@@ -34,7 +35,7 @@ usage:
                                          `ops --model M [--fused|--ladder]` counts a decode step (Phase 4)
   sn bench graph [--ops N] [--reps N]      the Phase 3 graph-replay gate
   sn bench fusion [--reps N]               fused mhc_route vs the fork's node sequence (Phase 4)
-  sn gpu gemm --model M                    every GEMV/GEMM shape in the model vs sn-core's dequant (Phase 5)
+  sn gpu gemm --model M [--roles]  (--roles: resolve the role table and stop, no launches)                    every GEMV/GEMM shape in the model vs sn-core's dequant (Phase 5)
   sn bench gemm --model M [--gemm-t L]     GEMV bandwidth sweep, auto-pick table, GEMM throughput (Phase 5)
   sn gpu kernels                           every Phase 4 kernel against its scalar oracle
   sn gpu phase6 --model M                  every cache/recurrence kernel against its scalar oracle
@@ -51,6 +52,8 @@ usage:
   sn gpu route --model M --dump DIR        the fused route vs Phase 2 stage dumps
                                          (dump with: sn ref --dump DIR --dump-only mhc.,l.,l_out.,gdn.,ffn.)
 
+  sn convert hf --in <checkpoint-dir> --out <image.gguf> [--mtp quantize|f32] [--jobs N]
+                                         AWQ safetensors -> engine-native q4_ag128 image (AWQ phase B)
   sn tokenize --model M [--no-parse-special] [--join] [--stats] [file...]
                                          text -> token ids (Phase 10.1); stdin when no file
   sn detokenize --model M [ids-file]      token ids -> bytes (Phase 10.1)
@@ -106,9 +109,10 @@ fn run(argv: &[String]) -> sn_core::Result<String> {
         Some("ref") => cmd_ref(argv, &positional, opt_val, flag),
         Some("run") => run::cmd_run(&positional, &opt_val),
         Some("hip") => hip::cmd_hip(&positional, opt_val, flag),
-        Some("gpu") => cmd_gpu(&positional, &opt_val),
+        Some("gpu") => cmd_gpu(&positional, &opt_val, flag("--roles")),
         Some("bench") => hip::cmd_bench(&positional, opt_val),
         Some("deq") => cmd_deq(&positional, opt_val),
+        Some("convert") => convert::cmd_convert(&positional, &opt_val, &flag),
         Some("tokenize") => text::cmd_tokenize(&positional, opt_val, flag),
         Some("detokenize") => text::cmd_detokenize(&positional, opt_val),
         Some("tokens") => text::cmd_tokens(&positional, opt_val),
@@ -296,11 +300,15 @@ fn cmd_ref(
 
 /// "1,2,3" or one id per line, or any mix of whitespace, commas and colons.
 /// `sn gpu kernels | route`: the Phase 4 measurement surface.
-fn cmd_gpu(positional: &[String], opt_val: &impl Fn(&str) -> Option<String>) -> sn_core::Result<String> {
+fn cmd_gpu(
+    positional: &[String],
+    opt_val: &impl Fn(&str) -> Option<String>,
+    roles_only: bool,
+) -> sn_core::Result<String> {
     match positional.get(1).map(|s| s.as_str()) {
         Some("kernels") => gpu::cmd_kernels(opt_val),
         Some("route") => gpu::cmd_route(positional, opt_val),
-        Some("gemm") => gpu::cmd_gemm(opt_val, false),
+        Some("gemm") => gpu::cmd_gemm(opt_val, false, roles_only),
         Some("phase6") => gpu::cmd_phase6(opt_val),
         Some("prefill") => gpu::cmd_prefill(opt_val),
         Some("pfstages") => gpu::cmd_pfstages(positional, opt_val),

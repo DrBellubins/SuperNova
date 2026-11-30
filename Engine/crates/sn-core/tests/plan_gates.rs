@@ -49,6 +49,8 @@ fn fixture() -> Hyperparams {
         mhc_iters: 20,
         mhc_pre_scale: 1.0,
         mhc_fixed_identity: false,
+        // The reference file states both; `from_gguf` only needs the interval as a fallback.
+        full_attention_interval: 4,
         is_recr,
         dims: Dims {
             n_q: 4096,

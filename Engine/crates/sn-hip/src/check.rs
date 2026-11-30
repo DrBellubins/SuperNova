@@ -1161,6 +1161,7 @@ pub fn dtype_name(d: DType) -> &'static str {
         DType::Bf16 => "bf16",
         DType::Q4K => "q4_k",
         DType::Q6K => "q6_k",
+        DType::Q4Ag => "q4_ag128",
         DType::Any => "any",
     }
 }

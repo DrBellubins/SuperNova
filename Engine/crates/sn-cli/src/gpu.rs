@@ -339,7 +339,11 @@ fn stage_deep(
 /// (what a test runs); `sn bench gemm` additionally measures the device references (read
 /// bandwidth, f32-FMA peak, WMMA peak), sweeps every legal `warps_per_row` for every shape, and
 /// times the prefill GEMM - the two Phase 5 gates and the auto-pick evidence in one run.
-pub fn cmd_gemm(opt_val: &impl Fn(&str) -> Option<String>, bench: bool) -> Result<String> {
+pub fn cmd_gemm(
+    opt_val: &impl Fn(&str) -> Option<String>,
+    bench: bool,
+    roles_only: bool,
+) -> Result<String> {
     let num = |name: &str, d: usize| -> Result<usize> {
         match opt_val(name) {
             None => Ok(d),
@@ -384,6 +388,26 @@ pub fn cmd_gemm(opt_val: &impl Fn(&str) -> Option<String>, bench: bool) -> Resul
         tok_bytes += s.bytes_per_token();
     }
     out += &format!("  weight bytes per decoded token (these shapes): {tok_bytes}\n");
+
+    if roles_only {
+        // The resolution half of the gate, with no launches: an AWQ image has no kernels yet
+        // (awq-plan phase D), and a role table that resolves all 13 roles is still a real result.
+        let want = sn_hip::gemm::MATMUL_ROLES.len();
+        let got = sn_hip::gemm::MATMUL_ROLES
+            .iter()
+            .filter(|r| shapes.iter().any(|s| s.role == **r))
+            .count();
+        out += &format!(
+            "resolved {got} of {want} MATMUL_ROLES ({} shape entries, {roles} primaries)\n",
+            shapes.len()
+        );
+        for r in sn_hip::gemm::MATMUL_ROLES.iter() {
+            if !shapes.iter().any(|s| s.role == *r) {
+                out += &format!("  UNRESOLVED {r}\n");
+            }
+        }
+        return Ok(out);
+    }
 
     let tmax = num("--gemm-max-t", 512)?;
     // Enough for a T = tmax activation and output of the widest model shape, and at least 256 MB so

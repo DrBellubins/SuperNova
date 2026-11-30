@@ -21,6 +21,9 @@ pub enum DType {
     Bf16,
     Q4K,
     Q6K,
+    /// The private AWQ block (`sn-core::qtypes::ty::Q4_AG128`). Registered so the shape table and
+    /// the role resolution cover an AWQ image; the kernels themselves are AWQ phase D.
+    Q4Ag,
     /// Key-independent: the kernel's operands are not type-relevant (index copies, the graph probe).
     Any,
 }
@@ -33,6 +36,7 @@ impl std::fmt::Display for DType {
             DType::Bf16 => "bf16",
             DType::Q4K => "q4_k",
             DType::Q6K => "q6_k",
+            DType::Q4Ag => "q4_ag128",
             DType::Any => "any",
         })
     }
