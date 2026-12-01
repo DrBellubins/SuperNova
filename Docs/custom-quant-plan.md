@@ -72,6 +72,10 @@ affine 4-bit encoder returning the block's own worst error. It is the *naive* en
 and it is good enough to be 38 % faster with +0.869 ppl of damage. Improve it in this order — each step
 must clear the same gate before the next one starts, so a step that does not pay gets dropped:
 
+**D4 is answered (2026-12-02): ship on E0 + E1.** E2/E3 are **not scheduled**, so no calibration corpus
+is needed and `--encoder imatrix` / `--imatrix` must not be built. The E2/E3 rows below stay as the
+record of what quality is left on the table, not as work to do.
+
 | step | what it is | cost, host only | expected | gate to keep it |
 |---|---|---|---|---|
 | **E0** min-max (have) | scale/zero from block min/max | 61 s / file | ppl ~10.6 from source, better than 10.640 (one less loss) | baseline; everything compares to it |
@@ -109,7 +113,7 @@ checkpoint through `Checkpoint` + a per-role `Job`, and today every quantisable 
   pattern (`orig-audit.py`'s `mmap_np` exists precisely because memmap offsets truncate to the item
   size — `awq-plan` §12G). Report `SN_LOAD_TRACE`-style: per-shard bytes read, per-role encode ms,
   peak RSS.
-* **CLI:** `sn convert quant --in <hf-dir> --ref <Q4_K_M.gguf> --out <image.gguf> [--encoder minmax|clip|imatrix] [--imatrix <file>] [--encoder-tune <n>] [--jobs N] [--dry-run]`.
+* **CLI:** `sn convert quant --in <hf-dir> --ref <Q4_K_M.gguf> --out <image.gguf> [--encoder minmax|clip] [--encoder-tune <n>] [--jobs N] [--dry-run]`.
   `--ref` supplies the metadata/tokenizer block and the list of roles that are block-quantisable, which
   removes any guesswork about which tensors to encode (§1's contract becomes a check, not a rule).
 
@@ -171,8 +175,13 @@ There is no default today: `sn run` fails with `sn run --model <gguf> …` if `-
   someone is exactly the failure mode to make visible.
 * `sn info` gains the same census; that is the one-line way to ask "which default am I on?".
 
-**5.2 Re-freeze the corpus** (this is `bench.md` §12's option A, and it is a real cost — the operator
-ratifies it in D2):
+**5.2 Re-freeze the corpus** (this is `bench.md` §12's option A, and it is a real cost).
+
+**Precondition (D2's condition, 2026-12-02): do not touch `Docs/golden/` until G7 and G3 are both
+green** — i.e. until it is *proven* that our image is faster (paired ≥ +30 % t/s with every round
+negative) **and** relatively comparable in quality (CE < 4, ppl ≤ 10.44). The freeze is downstream of
+that proof, never part of producing it: while it is pending, every gate runs against
+`Docs/golden-q4k/`-under-name `Docs/golden/` exactly as today.
 
 1. `Docs/golden/` → `Docs/golden-q4k/` verbatim (do not delete: every regression claim after this uses
    it, and G4's bidirectional splices read those expectations).
@@ -196,7 +205,16 @@ reads the default; the image is untouched; both element types stay supported, so
 
 ---
 
-## 6. Decisions I need from you
+## 6. Decisions — **all four ratified by the operator on 2026-12-02**
+
+| # | ruling | what it changes downstream |
+|---|---|---|
+| D1 | **yes** — greedy gate re-scoped to top‑16 containment ≥ 98 % + CE < 4 + ppl ≤ 10.44 + behaviour checks | G5 is the gate; `bench.md` §12's top‑1 ≥ 99 % is retired as an equivalence test |
+| D2 | **yes, conditional** — re-freeze only *after* G7 (speed) **and** G3 (quality) are green | 5.2's precondition; the freeze never precedes the proof |
+| D3 | **yes** — `embed_tokens` and `lm_head` to `q4_ag128` | they are in the build; G4's per-family splices decide whether they stay |
+| D4 | **E1** — min-max + MSE clip search; no imatrix, no GPTQ | §2's E2/E3 are not scheduled; no calibration corpus, no `--imatrix` |
+
+The reasoning behind each ruling is kept below as it was posed, for the record.
 
 * **D1 — re-scope the greedy gate.** `bench.md` §12 shows top-1 ≥ 99 % is not attainable by *any*
   re-quantisation at 4.19 bpw in this looped model: the decode plan runs 57 executions per token over 33

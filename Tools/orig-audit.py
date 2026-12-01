@@ -37,6 +37,8 @@ Modes
 -----
   map      which checkpoint layer each gguf `blk.N` really is (matched on unquantised f32 tensors)
   weights  lattice fit + scale fingerprint, per role per layer, for both artifacts vs the truth
+           (`--ref-gguf` swaps the truth to another GGUF: artifact-vs-artifact, or artifact-vs-itself
+           as the null control that must report corr 1.0 and 100 % within half a step)
   norms    the 1-D norms: does the gguf use +1 / negate, and does the awq file agree with the truth
   fold     alpha-from-weights vs alpha-from-norm, per layer, and their correlation
 """
@@ -359,8 +361,18 @@ def slots(gguf):
 
 # ------------------------------------------------------------------------------- the modes
 
-def pair(orig, awq, gguf, sl, layer, role, side, chunk, keep=True):
-    """Compare one role against the truth for one side; returns [stats per hf part]."""
+def pair(orig, awq, gguf, sl, layer, role, side, chunk, keep=True, truth=None):
+    """Compare one role against the truth for one side; returns [stats per hf part].
+
+    The truth is the bf16 source unless `truth = ("gguf", Gguf, slots)` names another GGUF - which is
+    how two artifacts get judged by the same lattice test, and how the test runs its own null control:
+    an image compared against itself must come back corr 1.0 and 100 % within half a step, or the
+    instrument is lying (`Docs/awq-plan.md` §12F's [[control-before-comparison]] rule).
+
+    Shapes, row counts and the role map always come from the source, whichever truth is in use: a
+    comparison whose row offset was guessed proves nothing.
+    """
+    tgguf, tsl = (None, None) if (truth is None or truth[0] != "gguf") else (truth[1], truth[2])
     suffix, parts = ROLES[role]
     res, row_off = [], 0
     for mod, nrows in parts:
@@ -374,11 +386,17 @@ def pair(orig, awq, gguf, sl, layer, role, side, chunk, keep=True):
         apath = awq.module(layer, mod) if side == "awq" else None
         gname = (f"blk.{sl[layer]}.{suffix}"
                  if (side == "gguf" and suffix and sl.get(layer) is not None) else None)
+        tname = (f"blk.{tsl[layer]}.{suffix}"
+                 if (tgguf is not None and suffix and tsl.get(layer) is not None) else None)
         if side == "awq" and apath is None:
             res.append(None)
             row_off += nrows
             continue
         if side == "gguf" and (gname is None or not gguf.has(gname)):
+            res.append(None)
+            row_off += nrows
+            continue
+        if tgguf is not None and (tname is None or not tgguf.has(tname)):
             res.append(None)
             row_off += nrows
             continue
@@ -390,11 +408,15 @@ def pair(orig, awq, gguf, sl, layer, role, side, chunk, keep=True):
         acc = Accum(k, grp, codes, keep=keep)
         for r0 in range(0, rows, chunk):
             r1 = min(r0 + chunk, rows)
-            o = bf16_rows(opath, ooff, k, r0, r1)
+            o = (bf16_rows(opath, ooff, k, r0, r1) if tgguf is None
+                 else tgguf.rows(tname, row_off + r0, row_off + r1)[0])
             if side == "awq":
                 a, st = awq.cols(apath, r0, r1)
             else:
                 a, st = gguf.rows(gname, row_off + r0, row_off + r1)
+            if o.shape != a.shape:
+                raise SystemExit(f"{role} L{layer} {side}: truth {o.shape} vs candidate {a.shape} "
+                                 "- the two files disagree about this tensor's shape")
             acc.add(o, a, st)
         res.append(acc.finish())
         row_off += nrows
@@ -433,13 +455,21 @@ def mode_map(args, orig, awq, gguf, sl):
 
 
 def mode_weights(args, orig, awq, gguf, sl):
+    truth = None
+    if args.ref_gguf:
+        ref = Gguf(args.ref_gguf)
+        truth = ("gguf", ref, slots(ref))
+        print(f"truth = {os.path.basename(args.ref_gguf)} (not the source): the lattice test is applied "
+              f"to the candidate against that file. Point it at the same file as --gguf for the null "
+              f"control: corr 1.0 and 100 % within half a step, or the instrument is wrong.")
     print(f"{'L':>3} {'role':<12} {'src':<5} {'corr':>7} {'c|col':>7} {'c|row':>7} {'k_fit':>8} "
           f"{'col p1/p50/p99':>22} {'logsd':>6} | {'err mean/max':>14} {'<=.5':>6} {'<=1':>6} "
           f"| {'floor mean':>10} {'<=.5':>6}")
     for L in [int(x) for x in args.layers.split(",")]:
         for role in args.roles.split(","):
             for side in args.sides.split(","):
-                for i, s in enumerate(pair(orig, awq, gguf, sl, L, role, side, args.chunk)):
+                for i, s in enumerate(pair(orig, awq, gguf, sl, L, role, side, args.chunk,
+                                           truth=truth)):
                     if s is None:
                         print(f"{L:>3} {role:<12} {side:<5} -- no tensor --")
                         continue
@@ -527,6 +557,9 @@ def main():
     ap.add_argument("--gguf",
                     default="/home/justin/Documents/AI/Models/SenseLoop/SenseNova-Loop-9B-Q4_K_M.gguf")
     ap.add_argument("--mode", default="weights", choices=["map", "weights", "norms", "fold"])
+    ap.add_argument("--ref-gguf", default="",
+                    help="use another GGUF as the truth instead of the bf16 source (G1 in "
+                    "Docs/custom-quant-plan.md; identical to --gguf for the null control)")
     ap.add_argument("--roles", default="gate,up,down,q_proj,o_proj")
     ap.add_argument("--sides", default="awq,gguf")
     ap.add_argument("--layers", default="0,3,20")
