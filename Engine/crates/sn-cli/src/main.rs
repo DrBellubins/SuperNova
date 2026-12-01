@@ -56,6 +56,7 @@ usage:
                                          (dump with: sn ref --dump DIR --dump-only mhc.,l.,l_out.,gdn.,ffn.)
 
   sn convert hf --in <checkpoint-dir> --out <image.gguf> [--mtp quantize|f32] [--jobs N]
+  sn convert splice --base <a.gguf> --other <b.gguf> --roles '<glob>,<glob>' --out <o.gguf>
                                          AWQ safetensors -> engine-native q4_ag128 image (AWQ phase B)
   sn score --model M [--top K] [--against prev.json] [--out out.json]
          (--golden id | -p TEXT | ids-file...)  cross-entropy/perplexity of a text under this model,

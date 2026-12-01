@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 
 use sn_core::hf::{MtpQuant, Options};
+use sn_core::require;
 use sn_core::Result;
 
 pub fn cmd_convert(
@@ -15,9 +16,17 @@ pub fn cmd_convert(
     flag: &impl Fn(&str) -> bool,
 ) -> Result<String> {
     let sub = positional.get(1).map(|s| s.as_str()).unwrap_or("");
+    if sub == "splice" {
+        return cmd_splice(opt_val, flag);
+    }
+    if sub == "requant" {
+        return cmd_requant(opt_val);
+    }
     if sub != "hf" {
         return Ok("sn convert hf --in <checkpoint-dir> --out <image.gguf> \
-                   [--mtp quantize|f32] [--jobs N] [--dry-run]\n".into());
+                   [--mtp quantize|f32] [--jobs N] [--dry-run]\n\
+                   sn convert splice --base <image.gguf> --other <other.gguf> \
+--roles '<glob>,<glob>' --out <out.gguf>\n".into());
     }
     let dir = opt_val("--in")
         .or_else(|| positional.get(2).cloned())
@@ -113,3 +122,67 @@ pub fn cmd_convert(
     Ok(s)
 }
 
+/// `sn convert splice` — the AWQ phase F.0 instrument: an image that takes a named family of roles
+/// out of another GGUF and every other byte from the base. `Docs/awq-plan.md` §12 Phase F.
+fn cmd_splice(opt_val: &impl Fn(&str) -> Option<String>, _flag: &impl Fn(&str) -> bool) -> Result<String> {
+    let need = |k: &str| -> Result<String> {
+        opt_val(k).ok_or_else(|| sn_core::Error::msg(format!("convert splice needs {k}")))
+    };
+    let (base, other, out) = (need("--base")?, need("--other")?, need("--out")?);
+    let patterns: Vec<String> = need("--roles")?
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    require!(!patterns.is_empty(), sn_core::Error::msg("--roles wants at least one name pattern"));
+    let t0 = std::time::Instant::now();
+    let rep = sn_core::splice::splice(
+        std::path::Path::new(&base),
+        std::path::Path::new(&other),
+        &patterns,
+        std::path::Path::new(&out),
+        32,
+    )?;
+    let mut s = String::new();
+    s.push_str(&format!(
+        "splice: {} (+ {} tensors from {}) -> {} in {:.1} s\n",
+        rep.kept,
+        rep.replaced.len(),
+        other,
+        out,
+        t0.elapsed().as_secs_f64()
+    ));
+    for n in rep.replaced.iter().take(12) {
+        s.push_str(&format!("  swap  {n}\n"));
+    }
+    if rep.replaced.len() > 12 {
+        s.push_str(&format!("  ... and {} more\n", rep.replaced.len() - 12));
+    }
+    for p in &rep.unmatched {
+        s.push_str(&format!("  ! pattern matched nothing: {p}\n"));
+    }
+    s.push_str(&format!("  image {} bytes\n", rep.out_bytes));
+    Ok(s)
+}
+
+/// `sn convert requant` — same instrument, other question: put a known amount of quantisation noise
+/// into named roles. See `sn_core::splice::requant`.
+fn cmd_requant(opt_val: &impl Fn(&str) -> Option<String>) -> Result<String> {
+    let (base, out) = (
+        opt_val("--base").ok_or_else(|| sn_core::Error::msg("convert requant needs --base"))?,
+        opt_val("--out").ok_or_else(|| sn_core::Error::msg("convert requant needs --out"))?,
+    );
+    let patterns: Vec<String> = opt_val("--roles")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    require!(!patterns.is_empty(), sn_core::Error::msg("--roles wants at least one name pattern"));
+    let rep = sn_core::splice::requant(std::path::Path::new(&base), &patterns, std::path::Path::new(&out), 32)?;
+    let mut s = format!("requant: {} kept, {} re-encoded -> {}\n", rep.kept, rep.replaced.len(), out);
+    for n in rep.replaced.iter().take(8) {
+        s.push_str(&format!("  {n}\n"));
+    }
+    Ok(s)
+}

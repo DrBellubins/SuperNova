@@ -922,6 +922,65 @@ not the engine.** Building the gate found three real bridge defects and fixed th
   33 % faster with the *current* picker. (4) `sn-core::score`'s `--against` path is the tool for
   re-running the quality comparison whenever the checkpoint question moves.
 
+**F.0 · Ran 2026-12-01.** Two instruments, both in `sn-core::splice` and both unit-tested —
+`sn convert splice --base A --other B --roles '<glob>'` (take named roles from another GGUF, every
+other byte and all metadata from the base) and `sn convert requant --base A --roles …` (dequantise
+named roles and encode them again as `q4_ag128`, reporting the encoder's own worst-block error). They
+exist to answer one question: **is the §12E quality failure my bridge, my encoding, or the
+checkpoint's weights?** It is the checkpoint's weights. Measured, with the controls first:
+
+* **Controls (the instrument is sound and discriminating).** A `splice` of the reference file with
+  nothing matched reproduces it exactly: Δ mean CE **+0.0000**, top-1 **1378/1378**. Splicing
+  *byte-identical* tensors — all 24 `ssm_conv1d`, all 96 `hc_*_fn` — changes nothing either
+  (100 %, identical to the last bit). So the GGUF writer, the alignment rules, the metadata copy and
+  the whole measurement path are clean, and a null effect really means "same bytes".
+* **The model is *not* hypersensitive to quantisation noise.** `requant` of all 33 FFN matrices of the
+  working file (our own min-max 4-bit encoder, worst block error 2.97e‑2 — nominal): perplexity
+  **9.771 → 10.331**, top-1 agreement 86.7 %. Three of them: 9.781, 98.0 %.
+* **The same roles taken from the AWQ checkpoint are catastrophic**: one matrix (`blk.0.ffn_down`)
+  12.08; three (`blk.0.ffn_*`) **34 232**; all FFN **1 968 400**. And every other family on its own
+  lands at 10⁶–4·10⁶ (attention 3.8M, GDN 0.59M, embeddings+`output` 2.39M, trunk norms 1.15M).
+  A known-nominal 4-bit error costs 5 % of perplexity; the AWQ values cost a factor 200 000.
+* **Why: per-tensor magnitude differences, not noise.** `sn deq` of `blk.0.ffn_down` (no perms, no
+  norms, no head order — the simplest role in the model), rows 0 and 2000: RMS(ref) 0.01145 /
+  0.01120, RMS(AWQ) 0.00768 / 0.00755 → **ratio 0.67**, correlation **0.989**, relative difference
+  **0.35**. Same for other roles at 0.37×–8×. That is a folded scale factor plus a ~14 % residual —
+  two different quantisations of one model would differ by ~14 % *with ratio 1.0*.
+* **The norms: two conventions, and `post_attention_norm` is not the `+1` family.** With the f32
+  tensors read directly (`awq/*` stores norms as **f32**, not bf16 — a detail the research text
+  missed): reference `blk.0/3.post_attention_norm` = **−**`post_attention_layernorm` to 0.4 % / 0.7 %
+  (checkpoint values ≈ −0.897, reference ≈ +0.894); `attn_q_norm` = `checkpoint + 1` to **0.00000**;
+  `attn_norm` = `+1` exactly at L0 (residual 0.4 %) but with per-layer scale factors elsewhere
+  (best-fit 0.48 / 0.76 / 0.92 at L3/L7/L20, correlation 0.99); `output_norm` = `+1` to 1.6 %.
+  `norm_job` now encodes the two conventions. **It does not fix the model** (ppl 2.41·10⁶, unchanged
+  within noise) — one family of the pairing is right now, the rest of the discrepancy is not norms.
+* **Pairs are the unit, and that is the one useful sign.** Taking the AWQ FFN *alone* is 34 232;
+  taking the AWQ FFN **with** its `post_attention_norm` is **16.7** (65.5 % top-1). The checkpoint's
+  branch weights and its branch norm are self-consistent; it is the mixing with the reference file's
+  half of the pair that breaks. The GDN triple (`attn_qkv_gate` + `attn_output` + `attn_norm`) is
+  still 988 402, which is expected — the GDN branch's other inputs (`ssm_norm`, `attn_q_norm`,
+  `attn_k_norm`, conv, `in_proj_a/b`) were left from the other file, and those last three are
+  **byte-identical between the two files**, which is itself evidence the AWQ export did not fold a
+  factor into the GDN branch input the way it did into the FFN branch.
+* **The configs, read in full** (`config.json`, `loop_config.json`, `generation_config.json`,
+  `mtp/config.json`). They *confirm* the encoding contract — `quantization_config`: `awq`, 4 bits,
+  `group_size 128`, `zero_point true`, `version gemm`, `lm_head: true`, and an `embedding` block
+  (`bits 4, group_size 128, layout row_major`) which is exactly the second packing §1.2b found — and
+  they confirm the shapes the bridge assumes (`linear_num_value_heads 32` vs `linear_num_key_heads 16`
+  = the `per = 2` of `v_head_perm`; `full_attention_interval 4` and `layer_types` say which blocks are
+  GDN and which are attention; `modules_to_not_convert` matches what is on disk). `loop_config.json`
+  is byte-for-byte the `loop_settings` block of `config.json`. **Nothing in any config describes a
+  norm-sign or fold convention**, and no per-layer α vector is stored in the checkpoint — so if the
+  AWQ export smoothed, its factors are only recoverable by solving for them.
+* **Where that leaves the phase.** AWQ as an encoding is done and fast (+35 %, §12E); *this* checkpoint
+  is a different parameterisation of the architecture and cannot be adopted by mixing files. The
+  cheapest remaining hypothesis, and the next experiment: solve the per-tensor factors —
+  `k_T = ⟨ref_T, awq_T⟩ / ⟨awq_T, awq_T⟩` per tensor, check `k` is a single number per tensor and that
+  `k_norm · k_branch ≈ 1` for each branch — and if it is, add a `rescale` job to the bridge and the
+  AWQ path becomes usable. If `k` is not consistent per tensor, the AWQ release simply is not this
+  model at the precision we can see, and the honest outcome is: keep GGUF, keep `q4_ag128` supported
+  for future AWQ releases, and record the finding.
+
 **F · Native safetensors loading — `sn run --model <hf-dir>`, no image (2–3 days).** §5's S2, promoted
 from "optional one-liner" to a phase, because the bridge (B–E) now exists and S2 is what makes the
 encoding useful to an operator rather than a build step. Scope, gates and the honest limits:

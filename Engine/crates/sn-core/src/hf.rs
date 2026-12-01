@@ -132,6 +132,9 @@ pub enum Job {
     /// un-shifted delta and the reference file (and therefore `forward.rs`'s rmsnorm) stores
     /// `1 + delta`. See [`Namer::norm`].
     WidenAdd1 { src: String, dtype: String },
+    /// Widen, then negate. The `post_attention_norm` family: measured against the reference file,
+    /// `image = -checkpoint` (not `+1`) — `Docs/awq-plan.md` §12F.
+    WidenNegate { src: String, dtype: String },
     /// Widen, then reorder fixed-size rows of each source (and concatenate the parts). The GDN conv
     /// taps and the beta/alpha rows, which the reference file keeps in tiled V-head order.
     WidenRows { parts: Vec<String>, dtype: String, row_elems: usize, perms: Vec<Vec<u32>> },
@@ -375,7 +378,7 @@ impl<'a> Namer<'a> {
             ne,
             n_dims,
             ty: ty::F32,
-            job: Job::WidenAdd1 { src: hf, dtype: info.dtype.clone() },
+            job: norm_job(&hf, &info.dtype, role),
         }))
     }
 
@@ -588,9 +591,9 @@ impl<'a> Namer<'a> {
                 job: if quant {
                     Job::Quantize { src, dtype: info.dtype.clone() }
                 } else if role.ends_with("norm") {
-                    // The draft block's norms follow the trunk's (+1), and the draft path reads them
-                    // the same way (`Namer::norm`).
-                    Job::WidenAdd1 { src, dtype: info.dtype.clone() }
+                    // The draft block's norms follow the trunk's convention, per family, and the draft
+                    // path reads them the same way (`norm_job`).
+                    norm_job(&src, &info.dtype, role)
                 } else {
                     Job::Widen { parts: vec![src], dtype: info.dtype.clone() }
                 },
@@ -711,7 +714,7 @@ impl<'a> Namer<'a> {
                 ne,
                 n_dims,
                 ty: ty::F32,
-                job: Job::WidenAdd1 { src: hf.to_string(), dtype: info.dtype.clone() },
+                job: norm_job(hf, &info.dtype, name),
             });
         }
 
@@ -948,6 +951,21 @@ fn repack_widen(dtype: &str, parts: &[&[u8]], dst: &mut [u8]) -> Result<()> {
 
 /// Widen, then add 1: the norm convention of this architecture. `repack_widen` has already written
 /// f32, so this is an in-place pass over the destination.
+/// The norm convention, by role. Two families, both measured against the reference file rather than
+/// assumed (`Docs/awq-plan.md` §12F): the trunk/head norm weights are stored shifted (`image =
+/// checkpoint + 1`, exact for `attn_q_norm`, exact-ish for `attn_norm`/`output_norm` where the AWQ
+/// export has not folded a factor into them), and `post_attention_norm` is stored **negated**
+/// (`image = -checkpoint`, exact to 0.4 % at two layers). A checkpoint whose branch weights carry AWQ
+/// scale factors is self-consistent only if the matching norm is read the same way, so this table is
+/// part of the numeric contract, not a detail.
+fn norm_job(src: &str, dtype: &str, role: &str) -> Job {
+    if role.contains("post_attention") {
+        Job::WidenNegate { src: src.to_string(), dtype: dtype.to_string() }
+    } else {
+        Job::WidenAdd1 { src: src.to_string(), dtype: dtype.to_string() }
+    }
+}
+
 fn repack_widen_add1(dtype: &str, parts: &[&[u8]], dst: &mut [u8]) -> Result<()> {
     repack_widen(dtype, parts, dst)?;
     for w in dst.chunks_exact_mut(4) {
@@ -1414,7 +1432,7 @@ pub fn convert(
                     used.insert(p);
                 }
             }
-            Job::WidenAdd1 { src, .. } => {
+            Job::WidenAdd1 { src, .. } | Job::WidenNegate { src, .. } => {
                 used.insert(src);
             }
         }
@@ -1644,6 +1662,17 @@ fn do_spec(
             let n = crate::qtypes::n_elements(&spec.ne) as usize;
             let mut dst = vec![0u8; n * 4];
             repack_widen_add1(dtype, &[b.as_slice()], &mut dst)?;
+            Ok((dst, 0.0))
+        }
+        Job::WidenNegate { src, dtype } => {
+            let b = ck(src)?.read(src)?;
+            let n = crate::qtypes::n_elements(&spec.ne) as usize;
+            let mut dst = vec![0u8; n * 4];
+            repack_widen(dtype, &[b.as_slice()], &mut dst)?;
+            for w in dst.chunks_exact_mut(4) {
+                let v = f32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+                w.copy_from_slice(&(-v).to_le_bytes());
+            }
             Ok((dst, 0.0))
         }
         Job::WidenRows { parts, dtype, row_elems, perms } => {

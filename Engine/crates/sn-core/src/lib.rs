@@ -38,6 +38,7 @@ pub mod plan;
 pub mod qtypes;
 pub mod score;
 pub mod sampler;
+pub mod splice;
 pub mod safetensors;
 pub mod stop;
 pub mod sys;
