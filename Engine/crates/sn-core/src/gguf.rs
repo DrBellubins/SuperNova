@@ -437,6 +437,10 @@ impl Gguf {
             // Naming it here is what makes `sn dump` report `AWQ-4B g128 (zp)` rather than
             // `file_type#255`.
             (255, "AWQ-4B g128 (zp)"),
+            // Same element type, different provenance: the matrices were encoded here from an
+            // unquantized checkpoint rather than transcribed out of an AWQ release
+            // (`Docs/custom-quant-plan.md` §5.1 - which image you are on must be visible).
+            (254, "Q4_AG128 g128 (min-max, from source)"),
         ];
         match self.opt_u32("general.file_type") {
             Some(n) => NAMES
@@ -894,9 +898,7 @@ pub struct DataWriter {
 
 impl DataWriter {
     pub fn write_at(&self, idx: usize, bytes: &[u8]) -> Result<()> {
-        let off = *self.offsets.get(idx).ok_or_else(|| {
-            Error::msg(format!("gguf::DataWriter: no tensor index {idx}"))
-        })?;
+        self.require_tensor(idx)?;
         let size = self.sizes[idx];
         require!(
             bytes.len() as u64 == size,
@@ -905,19 +907,43 @@ impl DataWriter {
                 bytes.len()
             ))
         );
+        self.write_chunk_at(idx, 0, bytes)
+    }
+
+    /// Write part of a reserved tensor's data. `at` is a byte offset **inside the tensor**, so a
+    /// converter can stream a large tensor row-chunk by row-chunk without ever holding it
+    /// (`Docs/custom-quant-plan.md` §1.1). Writes are offset-addressed, so chunks may land in any
+    /// order and from any thread, provided no two of them overlap.
+    pub fn write_chunk_at(&self, idx: usize, at: u64, bytes: &[u8]) -> Result<()> {
+        let off = self.require_tensor(idx)?;
+        let size = self.sizes[idx];
+        require!(
+            at.checked_add(bytes.len() as u64).map(|e| e <= size).unwrap_or(false),
+            Error::msg(format!(
+                "gguf::DataWriter: tensor {idx}: chunk {at}..{} does not fit in {size} bytes",
+                at.saturating_add(bytes.len() as u64)
+            ))
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
-            self.f.write_all_at(bytes, self.data_start + off).map_err(Error::Io)?;
+            self.f.write_all_at(bytes, self.data_start + off + at).map_err(Error::Io)?;
         }
         #[cfg(not(unix))]
         {
             use std::io::Seek;
             let mut f = self.f.try_clone().map_err(Error::Io)?;
-            f.seek(SeekFrom::Start(self.data_start + off)).map_err(Error::Io)?;
+            f.seek(SeekFrom::Start(self.data_start + off + at)).map_err(Error::Io)?;
             f.write_all(bytes).map_err(Error::Io)?;
         }
         Ok(())
+    }
+
+    fn require_tensor(&self, idx: usize) -> Result<u64> {
+        self.offsets
+            .get(idx)
+            .copied()
+            .ok_or_else(|| Error::msg(format!("gguf::DataWriter: no tensor index {idx}")))
     }
 }
 

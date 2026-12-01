@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::gguf::{Value, Writer};
+use crate::gguf::{DataWriter, Value, Writer};
 use crate::json::Json;
 use crate::plan::{Hyperparams, Plan, SlotRule};
 use crate::qtypes::ty;
@@ -44,6 +44,24 @@ pub enum MtpQuant {
     F32,
 }
 
+/// Which norm convention to write. The two are both *measured*, against different files
+/// (`Docs/awq-plan.md` §13): the bf16 checkpoint stores the un-shifted delta and the reference GGUF
+/// stores `1 + delta` for every norm except `ssm_norm`, while the AWQ release carries the norm the
+/// reference runtime loads with a bare `copy_`. A build that wants to compare byte-for-byte with the
+/// reference GGUF - which is what `Docs/custom-quant-plan.md` §1's contract is - wants
+/// [`NormRule::Plus1`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NormRule {
+    /// Whatever `SN_NORM_RULE` says, which is today's behaviour for `sn convert hf`: verbatim unless
+    /// the environment asks for `+1`.
+    #[default]
+    Env,
+    /// Store the checkpoint's value unchanged.
+    Verbatim,
+    /// Store `1 + checkpoint`, except for `ssm_norm`.
+    Plus1,
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     pub mtp: MtpQuant,
@@ -53,11 +71,40 @@ pub struct Options {
     /// Write only the manifest and report (no data), for reading the plan of a checkpoint that has
     /// not been converted yet.
     pub dry_run: bool,
+    /// Output tensor names that must come out `q4_ag128`. `sn convert quant` fills this from the
+    /// `--ref` image's own block-quantised tensors, so "which tensors get encoded" is a fact read
+    /// off the reference rather than a rule this file guesses at - and the two sets are compared
+    /// before a byte is written (`Docs/custom-quant-plan.md` §1: the contract becomes a check).
+    pub quant_names: std::collections::BTreeSet<String>,
+    pub norm: NormRule,
+    /// Rows per streaming chunk for a self-quantizing job. 0 = 4096, which is 32 MiB of bf16 in and
+    /// 2 MiB of blocks out - the two `[248320, 4096]` tensors are 2.03 GiB each, so streaming is not
+    /// an optimisation here, it is the requirement (§1.1's ≤ 2 GB RSS budget).
+    pub chunk_rows: usize,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { mtp: MtpQuant::Quantize, jobs: 0, alignment: 32, dry_run: false }
+        Options {
+            mtp: MtpQuant::Quantize,
+            jobs: 0,
+            alignment: 32,
+            dry_run: false,
+            quant_names: std::collections::BTreeSet::new(),
+            norm: NormRule::default(),
+            chunk_rows: 0,
+        }
+    }
+}
+
+impl Options {
+    /// The streaming chunk in rows.
+    pub fn rows_per_chunk(&self) -> usize {
+        if self.chunk_rows == 0 {
+            4096
+        } else {
+            self.chunk_rows
+        }
     }
 }
 
@@ -109,6 +156,28 @@ pub enum Gdn {
     BetaRows,
 }
 
+/// A plain (not pre-quantised) 2-D source feeding a self-quantized output matrix: `<module>.weight`
+/// as torch writes it, `[n, k]` row-major. The engine's `ne` is `[k, n]`, and one row of the source
+/// *is* one row of the destination, so a `q4_ag128` block is 128 consecutive source elements - the
+/// encode never has to transpose, only to stream.
+#[derive(Clone, Debug, Default)]
+pub struct QuantSrc {
+    pub src: String,
+    pub dtype: String,
+    /// The contiguous (engine `ne[0]`) extent.
+    pub k: usize,
+    /// The rows this part owns inside the concatenated output.
+    pub n: usize,
+    /// `row_perm[source_row] = destination row`, both counted inside this part (the caller adds the
+    /// concatenation offset). Empty is the identity. Same direction as [`AwqGemmSrc::row_perm`],
+    /// because the repack writes in source order either way.
+    pub row_perm: Vec<u32>,
+    /// `kblk_perm[destination block] = source block`. Empty is the identity. Whole 128-element
+    /// blocks only, exactly as in [`AwqGemmSrc::kblk_perm`] - the GDN V reorder is head-aligned and a
+    /// head is one block here.
+    pub kblk_perm: Vec<u32>,
+}
+
 #[derive(Clone, Debug)]
 pub enum Job {
     /// Transpose one or more `gemm`-packed sources into one k-contiguous q4_ag128 matrix,
@@ -135,8 +204,12 @@ pub enum Job {
     /// Widen, then reorder fixed-size rows of each source (and concatenate the parts). The GDN conv
     /// taps and the beta/alpha rows, which the reference file keeps in tiled V-head order.
     WidenRows { parts: Vec<String>, dtype: String, row_elems: usize, perms: Vec<Vec<u32>> },
-    /// Self-quantize an unquantized source (the draft block, §10).
-    Quantize { src: String, dtype: String },
+    /// Self-quantize plain sources onto `q4_ag128` with [`crate::dq::q4ag_encode] (min-max affine,
+    /// step E0 of `Docs/custom-quant-plan.md` §2), concatenated along the output dimension `n` in the
+    /// order given. Two producers: the draft block, which ships unquantized (§10 of `awq-plan.md`),
+    /// and every block-quantised role of a bf16 checkpoint (`Docs/custom-quant-plan.md` §1.1), which
+    /// is the whole point of this job. Encoded one block at a time and streamed by rows.
+    Quantize { parts: Vec<QuantSrc> },
     /// The GDN per-head vectors (`A_log`, `dt_bias`): widened, *transposed*, and for `A_log` also
     /// mapped to `-exp`. See [`repack_gdn_vector`].
     GdnVector {
@@ -158,8 +231,54 @@ pub struct Report {
     pub per_role: Vec<(String, u64, f64)>,
     pub seconds: f64,
     pub peak_rss: u64,
-    /// The largest absolute error the MTP self-quant introduced (0 when `MtpQuant::F32`).
+    /// The largest absolute error the self-quantization introduced (0 with `MtpQuant::F32` and no
+    /// block-quantised role).
     pub quant_worst_err: f32,
+    /// Per self-quantized tensor: the encoder's own report, which is gate G0 of
+    /// `Docs/custom-quant-plan.md` §4. Mean/worst are absolute errors **against the source**.
+    pub quant: Vec<QuantStat>,
+    /// One row per output tensor - name, role, dims, element type, and the job chosen to fill it.
+    /// Always filled: it is the audit surface `--dry-run` prints (§1.1's "the role table for all 490
+    /// tensors before a byte is written") and the element-type census the banners want.
+    pub table: Vec<TableRow>,
+    /// Bytes each source shard actually gave up, by path (`SN_LOAD_TRACE`). Streaming makes this a
+    /// different number from the checkpoint's size, and §7's budget is stated in it.
+    pub reads: Vec<(String, u64)>,
+}
+
+/// One row of the manifest table.
+#[derive(Clone, Debug)]
+pub struct TableRow {
+    pub name: String,
+    pub role: String,
+    pub ne: [u64; 4],
+    pub n_dims: u32,
+    pub ty: u32,
+    /// A short name for the job: `awq-gemm`, `awq-row-major`, `copy`, `widen`, `widen+1`,
+    /// `widen-rows`, `gdn-vector`, `quantize`.
+    pub job: &'static str,
+    /// The checkpoint tensors it reads.
+    pub src: Vec<String>,
+}
+
+/// The job's name and the sources it reads, for [`TableRow`].
+fn job_row(job: &Job) -> (&'static str, Vec<String>) {
+    match job {
+        Job::AwqGemm { parts } => (
+            "awq-gemm",
+            parts.iter().flat_map(|p| [p.qweight.clone(), p.qzeros.clone(), p.scales.clone()]).collect(),
+        ),
+        Job::AwqRowMajor { qweight, qzeros, scales, .. } => {
+            ("awq-row-major", vec![qweight.clone(), qzeros.clone(), scales.clone()])
+        }
+        Job::Copy { src, .. } => ("copy", vec![src.clone()]),
+        // A reorder plus `exp` for `A_log`: more than a copy, and worth naming in the table.
+        Job::GdnVector { src, .. } => ("gdn-vector", vec![src.clone()]),
+        Job::Widen { parts, .. } => ("widen", parts.clone()),
+        Job::WidenRows { parts, .. } => ("widen-rows", parts.clone()),
+        Job::WidenAdd1 { src, .. } => ("widen+1", vec![src.clone()]),
+        Job::Quantize { parts } => ("quantize", parts.iter().map(|p| p.src.clone()).collect()),
+    }
 }
 
 /// Read `config.json` (and `mtp/config.json` when the draft block is there).
@@ -260,13 +379,32 @@ impl<'a> Namer<'a> {
             let ne = engine_dims(&info.shape)?;
             let n_dims = ne.iter().filter(|&&x| x != 1).count() as u32;
             // f32 stays f32 with its bytes untouched; bf16/f16 are widened so every existing
-            // elementwise kernel and `Mat::row_f32` keeps working (§4.3).
-            let job = if info.dtype == "F32" {
+            // elementwise kernel and `Mat::row_f32` keeps working (§4.3) - unless this tensor's role
+            // is block-quantised in the image we are matching, in which case it is encoded instead.
+            let quant = self.quantisable(&out_name, &ne, n_dims);
+            let job = if quant {
+                Job::Quantize {
+                    parts: vec![QuantSrc {
+                        src: src.clone(),
+                        dtype: info.dtype.clone(),
+                        k: ne[0] as usize,
+                        n: ne[1] as usize,
+                        ..Default::default()
+                    }],
+                }
+            } else if info.dtype == "F32" {
                 Job::Copy { src: src.clone(), dtype: info.dtype.clone() }
             } else {
                 Job::Widen { parts: vec![src], dtype: info.dtype.clone() }
             };
-            Ok(Some(Spec { name: out_name, role: role.to_string(), ne, n_dims, ty: ty::F32, job }))
+            Ok(Some(Spec {
+                name: out_name,
+                role: role.to_string(),
+                ne,
+                n_dims,
+                ty: if quant { ty::Q4_AG128 } else { ty::F32 },
+                job,
+            }))
         } else {
             Ok(None)
         }
@@ -283,7 +421,7 @@ impl<'a> Namer<'a> {
         out_name: String,
     ) -> Result<Option<Spec>> {
         let mut parts: Vec<AwqGemmSrc> = Vec::new();
-        let mut plain: Vec<String> = Vec::new();
+        let mut plain: Vec<(String, usize)> = Vec::new();
         let mut k = 0usize;
         let mut n = 0usize;
         let mut dtype = String::new();
@@ -321,7 +459,7 @@ impl<'a> Namer<'a> {
                 k = kk;
                 n += nn;
                 dtype = info.dtype.clone();
-                plain.push(src);
+                plain.push((src, nn));
             } else {
                 return Ok(None);
             }
@@ -339,6 +477,26 @@ impl<'a> Namer<'a> {
                 ty: ty::Q4_AG128,
                 job: Job::AwqGemm { parts },
             }))
+        } else if self.quantisable(&out_name, &[k as u64, n as u64, 1, 1], 2) {
+            Ok(Some(Spec {
+                name: out_name,
+                role: role.to_string(),
+                ne: [k as u64, n as u64, 1, 1],
+                n_dims: 2,
+                ty: ty::Q4_AG128,
+                job: Job::Quantize {
+                    parts: plain
+                        .into_iter()
+                        .map(|(s, nn)| QuantSrc {
+                            src: s,
+                            dtype: dtype.clone(),
+                            k,
+                            n: nn,
+                            ..Default::default()
+                        })
+                        .collect(),
+                },
+            }))
         } else {
             Ok(Some(Spec {
                 name: out_name,
@@ -346,7 +504,7 @@ impl<'a> Namer<'a> {
                 ne: [k as u64, n as u64, 1, 1],
                 n_dims: 2,
                 ty: ty::F32,
-                job: Job::Widen { parts: plain, dtype },
+                job: Job::Widen { parts: plain.into_iter().map(|(s, _)| s).collect(), dtype },
             }))
         }
     }
@@ -376,8 +534,17 @@ impl<'a> Namer<'a> {
             ne,
             n_dims,
             ty: ty::F32,
-            job: norm_job(&hf, &info.dtype, role),
+            job: norm_job(self.opts.norm, &hf, &info.dtype, role),
         }))
+    }
+
+    /// Would this output tensor be self-quantized? True exactly when the caller's contract - the
+    /// `--ref` image's block-quantised tensor names, in [`Options::quant_names`] - asks for it *and*
+    /// the source can supply it: 2-D, with a contiguous extent that is a whole number of 128-element
+    /// blocks. Keying on the output name is what makes the reference file, and not a glob in this
+    /// source, the thing that decides which tensors get encoded.
+    fn quantisable(&self, out_name: &str, ne: &[u64; 4], n_dims: u32) -> bool {
+        n_dims == 2 && ne[0] % Q4AG_BLOCK as u64 == 0 && self.opts.quant_names.contains(out_name)
     }
 
     /// The four GDN roles whose rows or columns the reference converter reorders into tiled V-head
@@ -402,6 +569,22 @@ impl<'a> Namer<'a> {
                     p.kblk_perm = v_group_perm(hp);
                 }
             }
+            // The same decisions for a self-quantized role: the reorder is a property of the role,
+            // and the encoder must not be the thing that quietly drops it.
+            (Job::Quantize { parts }, Gdn::QkvRows) if parts.len() == 2 => {
+                parts[0].row_perm = self.v_row_perm(2 * hp.n_k_heads * hp.d_k);
+                parts[1].row_perm = self.v_row_perm(0);
+            }
+            (Job::Quantize { parts }, Gdn::VRows) => {
+                for p in parts.iter_mut() {
+                    p.row_perm = self.v_row_perm(0);
+                }
+            }
+            (Job::Quantize { parts }, Gdn::VCols) => {
+                for p in parts.iter_mut() {
+                    p.kblk_perm = v_group_perm(hp);
+                }
+            }
             // in_proj_a / in_proj_b: one row per value head. Each row is the whole input dimension,
             // because the role is a matmul and `weight` already decided the memory order is k-major.
             (Job::Widen { parts, dtype }, Gdn::BetaRows) => {
@@ -416,6 +599,12 @@ impl<'a> Namer<'a> {
             (Job::AwqGemm { parts }, Gdn::BetaRows) => {
                 for p in parts.iter_mut() {
                     p.row_perm = invert(&v_head_perm(hp, 1));
+                }
+            }
+            (Job::Quantize { parts }, Gdn::BetaRows) => {
+                let perm = invert(&v_head_perm(hp, 1));
+                for p in parts.iter_mut() {
+                    p.row_perm = perm.clone();
                 }
             }
             _ => {}
@@ -490,7 +679,15 @@ impl<'a> Namer<'a> {
             add!(self.gdn(
                 self.weight_pair(
                     self.main,
-                    [self.hf_base(slot, "linear_attn.in_proj_a"), self.hf_base(slot, "linear_attn.in_proj_b")],
+                    // **[beta, alpha] = [in_proj_b, in_proj_a]**, in that order. The reference file
+                    // fuses `ssm_beta_alpha` as `[ssm_beta | ssm_alpha]` (llama.cpp's
+                    // `conversion/qwen.py` fusion table, and `gguf-py`'s own note "[ssm_beta |
+                    // ssm_alpha]"), beta is `in_proj_b`, and measuring the reference against the
+                    // bf16 source row-for-row puts `in_proj_b`'s rows at `blk.N.ssm_beta_alpha[0..32]`
+                    // and `in_proj_a`'s at `[32..64]` - which is also what `forward.rs` reads
+                    // (`beta = ba[..n_v_heads]`). Listing `a` first is a silent swap of beta and
+                    // alpha, and it sat here until the source was measured.
+                    [self.hf_base(slot, "linear_attn.in_proj_b"), self.hf_base(slot, "linear_attn.in_proj_a")],
                     "ssm_beta_alpha",
                     out("ssm_beta_alpha", "weight"),
                 )?,
@@ -587,11 +784,19 @@ impl<'a> Namer<'a> {
                 n_dims,
                 ty: if quant { ty::Q4_AG128 } else { ty::F32 },
                 job: if quant {
-                    Job::Quantize { src, dtype: info.dtype.clone() }
+                    Job::Quantize {
+                        parts: vec![QuantSrc {
+                            src: src.clone(),
+                            dtype: info.dtype.clone(),
+                            k: ne[0] as usize,
+                            n: ne[1] as usize,
+                            ..Default::default()
+                        }],
+                    }
                 } else if role.ends_with("norm") {
                     // The draft block's norms follow the trunk's convention, per family, and the draft
                     // path reads them the same way (`norm_job`).
-                    norm_job(&src, &info.dtype, role)
+                    norm_job(self.opts.norm, &src, &info.dtype, role)
                 } else {
                     Job::Widen { parts: vec![src], dtype: info.dtype.clone() }
                 },
@@ -621,10 +826,17 @@ impl<'a> Namer<'a> {
         for (role, suffix) in [
             ("nextn.enorm", "pre_fc_norm_embedding.weight"),
             ("nextn.hnorm", "pre_fc_norm_hidden.weight"),
-            ("nextn.shared_head_norm", "main_norm.weight"),
         ] {
             plain(role, "weight", suffix)?;
         }
+        // The draft block's shared head norm is `mtp.main_norm.weight` in the AWQ release - where
+        // `mtp.norm.weight` is a spare the draft path never reads - and `mtp.norm.weight` when the
+        // draft block ships inline: measured against the reference file, `blk.56.nextn.shared_head_norm`
+        // is `mtp.norm.weight + 1` with zero residual (corr 1.00000), and that tensor is *not* a copy
+        // of the trunk's final norm (they differ by 0.318 mean, corr 0.88). Prefer the explicit name.
+        let shared =
+            if ck.has("mtp.main_norm.weight") { "main_norm.weight" } else { "norm.weight" };
+        plain("nextn.shared_head_norm", "weight", shared)?;
         Ok(())
     }
 
@@ -635,13 +847,12 @@ impl<'a> Namer<'a> {
         let mut specs: Vec<Spec> = Vec::new();
 
         // --- global tensors ------------------------------------------------------------------
-        // The embedding is the only `row_major` AWQ tensor (`quantization_config.embedding`).
+        // `embed_tokens` is the only tensor the AWQ release packs `row_major` - the shape of its
+        // `qweight` says so. A bf16 checkpoint ships it as a plain `[vocab, n_embd]` weight, and it
+        // is encoded here like any other block-quantised role. `quantization_config` is a hint that
+        // may be absent; the tensors present decide (§1.1), so both paths are tried in order.
         let emb = "model.language_model.embed_tokens";
-        require!(
-            self.main.has(&format!("{emb}.qweight")),
-            Error::msg("no model.language_model.embed_tokens.qweight in the checkpoint")
-        );
-        {
+        if self.main.has(&format!("{emb}.qweight")) {
             let q = self.main.info(&format!("{emb}.qweight"))?;
             let s = self.main.info(&format!("{emb}.scales"))?;
             require!(
@@ -673,8 +884,25 @@ impl<'a> Namer<'a> {
                     n,
                 },
             });
+        } else {
+            let want = [hp.n_embd as u64, hp.vocab as u64, 1, 1];
+            let s = self
+                .weight(self.main, emb, "token_embd.weight", self.plan.token_embd())?
+                .ok_or_else(|| {
+                    Error::msg(format!(
+                        "the checkpoint has neither {emb}.qweight nor {emb}.weight"
+                    ))
+                })?;
+            require!(
+                s.ne == want,
+                Error::msg(format!(
+                    "{emb}.weight is {:?} here, expected [{}, {}] (n_embd, vocab)",
+                    s.ne, hp.n_embd, hp.vocab
+                ))
+            );
+            specs.push(s);
         }
-        {
+        if self.main.has("lm_head.qweight") {
             let head = awq_gemm_dims(self.main, "lm_head.qweight", "lm_head.scales")?;
             require!(
                 head.1 == hp.vocab && head.0 == hp.n_embd,
@@ -700,6 +928,19 @@ impl<'a> Namer<'a> {
                     }],
                 },
             });
+        } else {
+            let want = [hp.n_embd as u64, hp.vocab as u64, 1, 1];
+            let s = self
+                .weight(self.main, "lm_head", "output.weight", self.plan.output())?
+                .ok_or_else(|| Error::msg("the checkpoint has neither lm_head.qweight nor lm_head.weight"))?;
+            require!(
+                s.ne == want,
+                Error::msg(format!(
+                    "lm_head.weight is {:?} here, expected [{}, {}] (n_embd, vocab)",
+                    s.ne, hp.n_embd, hp.vocab
+                ))
+            );
+            specs.push(s);
         }
         {
             let (name, hf) = ("output_norm.weight", "model.language_model.norm.weight");
@@ -712,7 +953,7 @@ impl<'a> Namer<'a> {
                 ne,
                 n_dims,
                 ty: ty::F32,
-                job: norm_job(hf, &info.dtype, name),
+                job: norm_job(self.opts.norm, hf, &info.dtype, name),
             });
         }
 
@@ -838,22 +1079,23 @@ fn repack_awq_gemm(part: &AwqGemmSrc, src: &[u8], qz: &[u8], sc: &[u8], dst: &mu
                 }
             }
         }
-        // The per-group scale and zero point, once per output column.
+        // The per-group scale and zero point, once per output column. Every byte here belongs to the
+        // *source* group `sg` this destination group was just filled from - reading them from `gi`
+        // instead is invisible while the permutation is the identity (which is every tensor except
+        // the V-reordered `out_proj`), and corrupts the scale's high byte and seven of the eight zero
+        // points the moment a group moves.
         for jj in 0..src_words {
             let zword = u32::from_le_bytes([
                 qz[(sg * src_words + jj) * 4],
-                qz[(gi * src_words + jj) * 4 + 1],
-                qz[(gi * src_words + jj) * 4 + 2],
-                qz[(gi * src_words + jj) * 4 + 3],
+                qz[(sg * src_words + jj) * 4 + 1],
+                qz[(sg * src_words + jj) * 4 + 2],
+                qz[(sg * src_words + jj) * 4 + 3],
             ]);
             for c in 0..8 {
                 let jc = jj * 8 + c;
                 let row = (n_off + dst_row(jc)) * (groups * Q4AG_BYTES);
                 let b = row + gi * Q4AG_BYTES;
-                let sh = u16::from_le_bytes([
-                    sc[(sg * n + jc) * 2],
-                    sc[(gi * n + jc) * 2 + 1],
-                ]);
+                let sh = u16::from_le_bytes([sc[(sg * n + jc) * 2], sc[(sg * n + jc) * 2 + 1]]);
                 dst[b + Q4AG_SCALE] = (sh & 0xFF) as u8;
                 dst[b + Q4AG_SCALE + 1] = (sh >> 8) as u8;
                 dst[b + Q4AG_ZP] = ((zword >> (4 * c)) & 0xF) as u8;
@@ -947,7 +1189,7 @@ fn repack_widen(dtype: &str, parts: &[&[u8]], dst: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-/// The norm convention, by role.
+/// The norm convention, by role and by rule.
 ///
 /// Measured against the bf16 source checkpoint (`Tools/orig-audit.py --mode norms`, recorded in
 /// `Docs/awq-plan.md` §13): the reference file is `checkpoint + 1` with a **zero** residual for all
@@ -957,19 +1199,21 @@ fn repack_widen(dtype: &str, parts: &[&[u8]], dst: &mut [u8]) -> Result<()> {
 /// rather than against the checkpoint the release claims to derive from, and that comparison is
 /// void: the AWQ tensors turn out not to be a quantisation of this checkpoint at all (§13).
 ///
-/// Default: **verbatim**. A checkpoint-native bridge follows the conventions of the runtime that
-/// ships with the checkpoint, and LightLLM's `sensenova_loop` (the reference runtime for that AWQ
-/// release) loads norm weights with a bare `copy_` and multiplies by them in `mhc/pre_norm.py` - no
-/// shift, no sign flip. `SN_NORM_RULE=gguf` selects the reference converter's `+1` rule instead,
-/// which is what an image built from a real HF checkpoint wants in order to compare byte-for-byte
-/// with a reference GGUF.
-fn norm_job(src: &str, dtype: &str, role: &str) -> Job {
-    if std::env::var("SN_NORM_RULE").as_deref() != Ok("gguf")
-        && std::env::var("SN_NORM_RULE").as_deref() != Ok("plus1")
-    {
-        return Job::Widen { parts: vec![src.to_string()], dtype: dtype.to_string() };
-    }
-    if role.contains("ssm_norm") {
+/// [`NormRule::Env`] (the default, and `sn convert hf`) keeps the historical behaviour: **verbatim**,
+/// because a checkpoint-native bridge follows the conventions of the runtime that ships with the
+/// checkpoint, and LightLLM's `sensenova_loop` loads norm weights with a bare `copy_` and multiplies
+/// by them in `mhc/pre_norm.py` - no shift, no sign flip. Set `SN_NORM_RULE=gguf` for the `+1` rule,
+/// or pass [`NormRule::Plus1`] explicitly, which is what `sn convert quant` does because the image it
+/// has to match is the reference GGUF.
+fn norm_job(rule: NormRule, src: &str, dtype: &str, role: &str) -> Job {
+    let plus1 = match rule {
+        NormRule::Verbatim => false,
+        NormRule::Plus1 => true,
+        NormRule::Env => {
+            std::env::var("SN_NORM_RULE").is_ok_and(|v| v == "gguf" || v == "plus1")
+        }
+    };
+    if !plus1 || role.contains("ssm_norm") {
         Job::Widen { parts: vec![src.to_string()], dtype: dtype.to_string() }
     } else {
         Job::WidenAdd1 { src: src.to_string(), dtype: dtype.to_string() }
@@ -1090,27 +1334,188 @@ fn widen_into(dtype: &str, b: &[u8], dst: &mut [u8]) {
     }
 }
 
-/// Self-quantize (the draft block, awq-plan §10): widen into a scratch row at a time, then encode
-/// each 128-element block. Streaming keeps host memory at one block, which matters: the draft block
-/// is 243 million weights.
-fn repack_quantize(dtype: &str, src: &[u8], dst: &mut [u8]) -> f32 {
-    let esz = crate::safetensors::elem_size(dtype).unwrap_or(4);
-    let mut worst = 0f32;
-    let mut row = [0f32; Q4AG_BLOCK];
-    for (b, chunk) in src.chunks_exact(esz * Q4AG_BLOCK).enumerate() {
-        let mut out = [0u8; Q4AG_BYTES];
-        for (i, c) in chunk.chunks_exact(esz).enumerate() {
-            let mut tmp = [0u8; 4];
-            widen_into(dtype, c, &mut tmp);
-            row[i] = f32::from_le_bytes(tmp);
+/// Self-quantize (awq-plan §10 for the draft block, `Docs/custom-quant-plan.md` §1.1 for every
+/// block-quantised role of a bf16 checkpoint): one 128-element block at a time, streamed by rows.
+///
+/// There is no transpose here, and that is the point: the source is torch `[n, k]` row-major and a
+/// `q4_ag128` row is the same `k` elements in the same order, so one block is 128 *consecutive*
+/// source elements and a row is exactly `k / 128` blocks. Peak host memory is one row chunk, which
+/// is what keeps a 2.03 GiB `embed_tokens` inside the §7 budget.
+#[derive(Clone, Debug)]
+pub struct QuantStat {
+    pub name: String,
+    pub blocks: u64,
+    /// Mean and worst absolute error the encoder introduced, **against the source**.
+    pub mean_err: f64,
+    pub worst_err: f32,
+    /// The largest block scale written: `2 x` that scale is the bound a correct 4-bit encoding of
+    /// these values cannot exceed (G0 of `Docs/custom-quant-plan.md` §4), because the worst error a
+    /// min-max fit makes is half its own step and no step here is wider than the widest.
+    pub max_scale: f32,
+    pub ms: f64,
+}
+
+impl QuantStat {
+    /// G0: did the encoder stay inside the arithmetic it is allowed? A failure is a packing or dtype
+    /// bug, never a quality opinion.
+    pub fn within_bound(&self) -> bool {
+        self.worst_err <= 2.0 * self.max_scale + f32::EPSILON
+    }
+}
+
+/// Widen a run of stored scalars into f32. The three types a checkpoint actually writes are
+/// specialised; everything else goes through the byte-at-a-time [`widen_into`].
+fn widen_f32(dtype: &str, src: &[u8], dst: &mut [f32]) -> Result<()> {
+    require!(
+        decode_count(dtype, src.len()) == dst.len(),
+        Error::msg(format!(
+            "widen_f32: {dtype} gives {} elements into a {}-element row",
+            decode_count(dtype, src.len()),
+            dst.len()
+        ))
+    );
+    match dtype {
+        "BF16" => {
+            for (d, c) in dst.iter_mut().zip(src.chunks_exact(2)) {
+                *d = f32::from_bits(u32::from_le_bytes([0, 0, c[0], c[1]]));
+            }
         }
-        let e = crate::dq::q4ag_encode(&row, &mut out);
-        dst[b * Q4AG_BYTES..b * Q4AG_BYTES + Q4AG_BYTES].copy_from_slice(&out);
-        if e > worst {
-            worst = e;
+        "F16" => {
+            for (d, c) in dst.iter_mut().zip(src.chunks_exact(2)) {
+                *d = crate::dq::f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+            }
+        }
+        "F32" => {
+            for (d, c) in dst.iter_mut().zip(src.chunks_exact(4)) {
+                *d = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+        }
+        other => {
+            let esz = crate::safetensors::elem_size(other).ok_or_else(|| {
+                Error::msg(format!("widen_f32: unsupported dtype {other}"))
+            })?;
+            let mut tmp = [0u8; 4];
+            for (d, c) in dst.iter_mut().zip(src.chunks_exact(esz)) {
+                widen_into(other, c, &mut tmp);
+                *d = f32::from_le_bytes(tmp);
+            }
         }
     }
-    worst
+    Ok(())
+}
+
+/// Encode one output matrix from its plain sources and write it, chunk by chunk, into `dw`.
+///
+/// Every destination row is written exactly once: a row permutation that sent two source rows to one
+/// row (or dropped a row) used to be a silent corruption, and here it is a hard error naming the row.
+fn quantise_stream(
+    parts: &[QuantSrc],
+    main: &Checkpoint,
+    mtp: Option<&Checkpoint>,
+    spec: &Spec,
+    dw: &DataWriter,
+    idx: usize,
+    chunk: usize,
+) -> Result<QuantStat> {
+    let t0 = std::time::Instant::now();
+    let ne1 = spec.ne[1] as usize;
+    require!(
+        spec.ne[0] as usize % Q4AG_BLOCK == 0,
+        Error::msg(format!("{}: a contiguous extent of {} is not a whole number of blocks", spec.name, spec.ne[0]))
+    );
+    let mut written = vec![false; ne1];
+    let (mut blocks, mut sum, mut worst, mut max_scale) = (0u64, 0f64, 0f32, 0f32);
+    let mut n_off = 0usize;
+    for p in parts {
+        let ck = ckpt(main, mtp, &p.src)?;
+        let esz = crate::safetensors::elem_size(&p.dtype).ok_or_else(|| {
+            Error::msg(format!("{}: unsupported source dtype {}", p.src, p.dtype))
+        })?;
+        require!(
+            p.k % Q4AG_BLOCK == 0,
+            Error::msg(format!("{}: k = {k} is not a whole number of blocks", p.src, k = p.k))
+        );
+        let (row_in, nb) = (p.k * esz, p.k / Q4AG_BLOCK);
+        let row_out = nb * Q4AG_BYTES;
+        require!(
+            p.row_perm.is_empty() || p.row_perm.len() == p.n,
+            Error::msg(format!("{}: a {}-entry row permutation for {} rows", p.src, p.row_perm.len(), p.n))
+        );
+        require!(
+            p.kblk_perm.is_empty() || p.kblk_perm.len() == nb,
+            Error::msg(format!("{}: a {}-entry block permutation for {} blocks", p.src, p.kblk_perm.len(), nb))
+        );
+        let rows = chunk.min(p.n);
+        let mut src = vec![0u8; row_in * rows];
+        let mut row = vec![0f32; p.k];
+        let mut dst = vec![0u8; row_out];
+        let mut blk = [0u8; Q4AG_BYTES];
+        let mut r0 = 0usize;
+        while r0 < p.n {
+            let r1 = (r0 + rows).min(p.n);
+            let take = (r1 - r0) * row_in;
+            ck.read_window_into(&p.src, (r0 * row_in) as u64, &mut src[..take])?;
+            for (i, sr) in (r0..r1).enumerate() {
+                widen_f32(&p.dtype, &src[i * row_in..(i + 1) * row_in], &mut row)?;
+                let d = n_off + if p.row_perm.is_empty() { sr } else { p.row_perm[sr] as usize };
+                require!(
+                    d < ne1 && !written[d],
+                    Error::msg(format!(
+                        "{}: source row {sr} of {} maps to destination row {d}, which is {}",
+                        spec.name, p.src, if d >= ne1 { "outside the tensor" } else { "already written" }
+                    ))
+                );
+                written[d] = true;
+                for b in 0..nb {
+                    let sb = if p.kblk_perm.is_empty() { b } else { p.kblk_perm[b] as usize };
+                    let e = crate::dq::q4ag_encode(&row[sb * Q4AG_BLOCK..][..Q4AG_BLOCK], &mut blk);
+                    let at = b * Q4AG_BYTES;
+                    dst[at..at + Q4AG_BYTES].copy_from_slice(&blk);
+                    let sc = crate::dq::f16_to_f32(u16::from_le_bytes([
+                        dst[at + Q4AG_SCALE],
+                        dst[at + Q4AG_SCALE + 1],
+                    ]));
+                    blocks += 1;
+                    sum += f64::from(e);
+                    if e > worst {
+                        worst = e;
+                    }
+                    if sc > max_scale {
+                        max_scale = sc;
+                    }
+                }
+                dw.write_chunk_at(idx, (d * row_out) as u64, &dst)?;
+            }
+            r0 = r1;
+        }
+        n_off += p.n;
+    }
+    if let Some(d) = written.iter().position(|w| !*w) {
+        return Err(Error::msg(format!(
+            "{}: destination row {d} was never written - the row permutations do not cover the tensor",
+            spec.name
+        )));
+    }
+    Ok(QuantStat {
+        name: spec.name.clone(),
+        blocks,
+        mean_err: sum / blocks.max(1) as f64,
+        worst_err: worst,
+        max_scale,
+        ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+/// Which checkpoint holds a name: the trunk's, or the draft block's.
+fn ckpt<'a>(main: &'a Checkpoint, mtp: Option<&'a Checkpoint>, name: &str) -> Result<&'a Checkpoint> {
+    if main.has(name) {
+        return Ok(main);
+    }
+    if let Some(m) = mtp {
+        require!(m.has(name), Error::msg(format!("{name}: not in the main or the draft checkpoint")));
+        return Ok(m);
+    }
+    Err(Error::msg(format!("{name}: not in the checkpoint")))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1394,30 +1799,129 @@ pub fn read_token_tables(dir: &std::path::Path, vocab_size: usize) -> Result<Tok
     })
 }
 
-/// Convert a checkpoint directory into an engine image.
+/// Convert a checkpoint directory into an engine image, deriving the metadata from `config.json`.
 pub fn convert(
     dir: &std::path::Path,
     out: &std::path::Path,
     opts: &Options,
 ) -> Result<(Report, Hyperparams)> {
+    convert_impl(dir, out, opts, None)
+}
+
+/// Convert a **bf16 / f16 checkpoint** into an image whose block-quantised tensors are encoded here,
+/// from the source, onto `q4_ag128` (`Docs/custom-quant-plan.md` §1.1). The reference image decides
+/// two things and neither is a guess made in this file:
+///
+/// * **which tensors get encoded** - every name the reference stores block-quantised (`q4_k` / `q6_k`
+///   / `q4_ag128`) must come out `q4_ag128` here, and the two sets are compared before a byte is
+///   written; and
+/// * **the metadata and tokenizer block**, which are copied from the reference verbatim (apart from
+///   the quantization description, which would otherwise lie) so that `--ref-tokens`, `sn score` and
+///   the golden corpus stay comparable (§1's artifact contract).
+///
+/// The norms get the reference's `+1` convention, because that is what was measured against this
+/// checkpoint.
+pub fn convert_quant(
+    dir: &std::path::Path,
+    out: &std::path::Path,
+    reference: &std::path::Path,
+    mut opts: Options,
+) -> Result<(Report, Hyperparams)> {
+    let r = crate::gguf::Gguf::open(reference)?;
+    opts.quant_names = r
+        .tensors()
+        .iter()
+        .filter(|t| {
+            matches!(t.ty, crate::qtypes::ty::Q4_K | crate::qtypes::ty::Q6_K | ty::Q4_AG128)
+        })
+        .map(|t| t.name.clone())
+        .collect();
+    require!(
+        !opts.quant_names.is_empty(),
+        Error::msg(format!(
+            "{} has no block-quantised tensor, so it cannot state which tensors an image should encode",
+            reference.display()
+        ))
+    );
+    opts.norm = NormRule::Plus1;
+    convert_impl(dir, out, &opts, Some(&r))
+}
+
+/// The contract check: the manifest's `q4_ag128` names must be exactly the reference's.
+fn check_contract(specs: &[Spec], want: &std::collections::BTreeSet<String>) -> Result<()> {
+    if want.is_empty() {
+        return Ok(());
+    }
+    let got: std::collections::BTreeSet<&str> =
+        specs.iter().filter(|s| s.ty == ty::Q4_AG128).map(|s| s.name.as_str()).collect();
+    let list = |v: Vec<String>| {
+        let head = v.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        if v.len() > 5 {
+            format!("{head} (and {} more)", v.len() - 5)
+        } else {
+            head
+        }
+    };
+    let missing: Vec<String> =
+        want.iter().filter(|n| !got.contains(&n.as_str())).cloned().collect();
+    require!(
+        missing.is_empty(),
+        Error::msg(format!(
+            "the reference block-quantises {} tensor(s) this checkpoint does not encode: {}. A source \
+             extent that is not a whole number of 128-element blocks, or `--mtp f32`, does this.",
+            missing.len(),
+            list(missing)
+        ))
+    );
+    let extra: Vec<String> =
+        got.iter().filter(|n| want.get::<str>(n).is_none()).map(|n| n.to_string()).collect();
+    require!(
+        extra.is_empty(),
+        Error::msg(format!(
+            "this manifest encodes {} tensor(s) the reference keeps unquantized: {}",
+            extra.len(),
+            list(extra)
+        ))
+    );
+    Ok(())
+}
+
+fn convert_impl(
+    dir: &std::path::Path,
+    out: &std::path::Path,
+    opts: &Options,
+    reference: Option<&crate::gguf::Gguf>,
+) -> Result<(Report, Hyperparams)> {
     let t0 = std::time::Instant::now();
     let (cfg, mtp_cfg) = read_configs(dir)?;
-    let hp = Hyperparams::from_hf_config(&cfg, mtp_cfg.as_ref())?;
-    let plan = Plan::build(hp.clone())?;
     let main = Checkpoint::open(dir)?;
     let mtp_ckpt = if dir.join("mtp").is_dir() {
         Some(Checkpoint::open(dir.join("mtp"))?)
     } else {
         None
     };
+    // A checkpoint that ships its draft block inside the main shards (`mtp.*` names in the same
+    // directory, which is how the bf16 release does it) has no `mtp/config.json`: the depth comes
+    // from this config's `text_config.mtp_num_hidden_layers` (`plan.rs`), the tensors here are the
+    // evidence the block exists, and the draft block is read from this same checkpoint.
+    let inline_mtp = mtp_ckpt.is_none() && main.names().iter().any(|n| n.starts_with("mtp."));
+    let hp = Hyperparams::from_hf_config(&cfg, mtp_cfg.as_ref())?;
+    let plan = Plan::build(hp.clone())?;
     let namer = Namer {
         plan: &plan,
         out_rule: SlotRule::Gguf,
         main: &main,
-        mtp: mtp_ckpt.as_ref(),
+        mtp: mtp_ckpt.as_ref().or(if inline_mtp { Some(&main) } else { None }),
         opts: opts.clone(),
     };
     let specs = namer.manifest()?;
+    let table: Vec<TableRow> = specs
+        .iter()
+        .map(|s| {
+            let (job, src) = job_row(&s.job);
+            TableRow { name: s.name.clone(), role: s.role.clone(), ne: s.ne, n_dims: s.n_dims, ty: s.ty, job, src }
+        })
+        .collect();
 
     // Classify every source tensor: used, or unused with a reason. An unattributed tensor is an
     // error here for exactly the reason `budget::build` refuses one there (§4.3).
@@ -1436,8 +1940,13 @@ pub fn convert(
                 used.insert(qzeros);
                 used.insert(scales);
             }
-            Job::Copy { src, .. } | Job::Quantize { src, .. } | Job::GdnVector { src, .. } => {
+            Job::Copy { src, .. } | Job::GdnVector { src, .. } => {
                 used.insert(src);
+            }
+            Job::Quantize { parts } => {
+                for p in parts {
+                    used.insert(&p.src);
+                }
             }
             Job::Widen { parts, .. } | Job::WidenRows { parts, .. } => {
                 for p in parts {
@@ -1485,6 +1994,7 @@ pub fn convert(
         }
     }
 
+    check_contract(&specs, &opts.quant_names)?;
     if opts.dry_run {
         return Ok((
             Report {
@@ -1500,16 +2010,75 @@ pub fn convert(
                 seconds: t0.elapsed().as_secs_f64(),
                 peak_rss: peak_rss(),
                 quant_worst_err: 0.0,
+                quant: specs
+                    .iter()
+                    .filter(|s| s.ty == ty::Q4_AG128)
+                    .map(|s| QuantStat {
+                        name: s.name.clone(),
+                        blocks: crate::qtypes::n_elements(&s.ne) / Q4AG_BLOCK as u64,
+                        mean_err: 0.0,
+                        worst_err: 0.0,
+                        max_scale: 0.0,
+                        ms: 0.0,
+                    })
+                    .collect(),
+                reads: Vec::new(),
+                table: table.clone(),
             },
             hp,
         ));
     }
 
-    let tok = read_token_tables(dir, hp.vocab)?;
     let source_tensors = main.n_tensors() + mtp_ckpt.as_ref().map(|m| m.n_tensors()).unwrap_or(0);
     let source_bytes = main.data_bytes() + mtp_ckpt.as_ref().map(|m| m.data_bytes()).unwrap_or(0);
     let mut w = Writer::create(out, opts.alignment)?;
-    write_meta(&mut w, &hp, &tok)?;
+    match reference {
+        // §1's artifact contract: every KV pair - `general.architecture`, the whole tokenizer block
+        // with `tokenizer.ggml.pre = nova2.5-bpe`, the rope and mHC scalars - comes from the
+        // reference file, never rebuilt here. Only the description of the encoding is ours, because
+        // the reference's would claim a different one.
+        Some(r) => {
+            require!(
+                r.arch()? == hp.arch,
+                Error::msg(format!(
+                    "{} is a {} model, this checkpoint is {}",
+                    r.path().display(),
+                    r.arch()?,
+                    hp.arch
+                ))
+            );
+            for key in ["sensenova_loop.block_count", "sensenova_loop.embedding_length"] {
+                let theirs = r.opt_u32(key);
+                let mine = if key.ends_with("block_count") { hp.n_layer_all } else { hp.n_embd };
+                require!(
+                    theirs == Some(mine as u32),
+                    Error::msg(format!(
+                        "{key}: {} says {theirs:?}, this checkpoint's config derives {mine}",
+                        r.path().display()
+                    ))
+                );
+            }
+            for (k, v) in r.kv() {
+                if !matches!(k.as_str(), "general.file_type" | "general.quantization.description") {
+                    w.kv(k, v.clone());
+                }
+            }
+            w.kv("general.file_type", Value::U32(254));
+            w.kv(
+                "general.quantization.description",
+                Value::Str(format!(
+                    "bf16 source -> q4_ag128 (min-max affine, 128-element blocks, {} block-quantised \
+                     roles copied from {})",
+                    opts.quant_names.len(),
+                    r.path().display()
+                )),
+            );
+        }
+        None => {
+            let tok = read_token_tables(dir, hp.vocab)?;
+            write_meta(&mut w, &hp, &tok)?;
+        }
+    }
     for s in &specs {
         w.reserve(&s.name, &s.ne, s.n_dims, s.ty)?;
     }
@@ -1523,18 +2092,20 @@ pub fn convert(
     let next = Arc::new(AtomicUsize::new(0));
     let timings = Arc::new(Mutex::new(Vec::<(String, u64, f64)>::new()));
     let worst_err = Arc::new(Mutex::new(0f32));
+    let stats = Arc::new(Mutex::new(Vec::<QuantStat>::new()));
     let failed: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let jobs = if opts.jobs == 0 {
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
     } else {
         opts.jobs
     };
+    let chunk = opts.rows_per_chunk();
     let specs = Arc::new(specs);
     let main = Arc::new(main);
     let mtp_ckpt = Arc::new(mtp_ckpt);
     std::thread::scope(|sc| {
         for _ in 0..jobs.min(32) {
-            let (next, specs, main, mtp_ckpt, dw, timings, failed, worst_err) = (
+            let (next, specs, main, mtp_ckpt, dw, timings, failed, worst_err, stats) = (
                 next.clone(),
                 specs.clone(),
                 main.clone(),
@@ -1543,6 +2114,7 @@ pub fn convert(
                 timings.clone(),
                 failed.clone(),
                 worst_err.clone(),
+                stats.clone(),
             );
             sc.spawn(move || {
                 loop {
@@ -1555,15 +2127,46 @@ pub fn convert(
                     }
                     let s = &specs[i];
                     let t = std::time::Instant::now();
-                    match do_spec(&s.job, &main, mtp_ckpt.as_ref().as_ref(), s) {
-                        Ok((bytes, err)) => {
-                            if let Err(e) = dw.write_at(i, &bytes) {
-                                *failed.lock().unwrap() = Some(e.to_string());
-                                break;
+                    // A self-quantizing job streams: it writes its own bytes, chunk by chunk, and
+                    // never returns a whole tensor.
+                    let out = match &s.job {
+                        Job::Quantize { parts } => quantise_stream(
+                            parts,
+                            &main,
+                            mtp_ckpt.as_ref().as_ref(),
+                            s,
+                            &dw,
+                            i,
+                            chunk,
+                        )
+                        .map(|st| {
+                            let bytes = crate::qtypes::bytes_for_n(crate::qtypes::n_elements(&s.ne), s.ty)
+                                .unwrap_or(0);
+                            (None, st.worst_err, Some(st), bytes as usize)
+                        }),
+                        job => do_spec(job, &main, mtp_ckpt.as_ref().as_ref(), s)
+                            .map(|(bytes, err)| (Some(bytes), err, None, 0usize)),
+                    };
+                    match out {
+                        Ok((buf, err, stat, streamed)) => {
+                            // A streamed job has already written its own bytes; everything else is
+                            // one buffer, written whole.
+                            let bytes = match buf {
+                                Some(b) => {
+                                    if let Err(e) = dw.write_at(i, &b) {
+                                        *failed.lock().unwrap() = Some(e.to_string());
+                                        break;
+                                    }
+                                    b.len() as u64
+                                }
+                                None => streamed as u64,
+                            };
+                            if let Some(st) = stat {
+                                stats.lock().unwrap().push(st);
                             }
                             timings.lock().unwrap().push((
                                 s.role.clone(),
-                                bytes.len() as u64,
+                                bytes,
                                 t.elapsed().as_secs_f64() * 1000.0,
                             ));
                             if err > 0.0 {
@@ -1594,6 +2197,16 @@ pub fn convert(
         e.1 += *ms;
     }
     let worst = *worst_err.lock().unwrap();
+    let mut quant = std::mem::take(&mut *stats.lock().unwrap());
+    quant.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut reads: Vec<(String, u64)> = main
+        .read_stats()
+        .into_iter()
+        .map(|(p, b)| (p.display().to_string(), b))
+        .collect();
+    if let Some(m) = mtp_ckpt.as_ref().as_ref() {
+        reads.extend(m.read_stats().into_iter().map(|(p, b)| (p.display().to_string(), b)));
+    }
     Ok((
         Report {
             tensors: w.n_tensors(),
@@ -1605,6 +2218,9 @@ pub fn convert(
             seconds: t0.elapsed().as_secs_f64(),
             peak_rss: peak_rss(),
             quant_worst_err: worst,
+            quant,
+            reads,
+            table,
         },
         hp,
     ))
@@ -1695,13 +2311,9 @@ fn do_spec(
             repack_gdn_vector(dtype, &b, *exp_negate, *groups, &mut dst)?;
             Ok((dst, 0.0))
         }
-        Job::Quantize { src, dtype } => {
-            let b = ck(src)?.read(src)?;
-            let blocks = crate::qtypes::n_elements(&spec.ne) as usize / Q4AG_BLOCK;
-            let mut dst = vec![0u8; blocks * Q4AG_BYTES];
-            let err = repack_quantize(dtype, &b, &mut dst);
-            Ok((dst, err))
-        }
+        Job::Quantize { .. } => Err(Error::msg(
+            "internal: a self-quantizing job is streamed by `quantise_stream`, never materialised",
+        )),
     }
 }
 
@@ -1716,4 +2328,240 @@ fn peak_rss() -> u64 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dq::{q4ag_dequant, q4ag_encode, Mat};
+    use crate::gguf::Gguf;
+
+    /// A one-shard safetensors directory holding one row-major `[n, k]` BF16 tensor, written by
+    /// hand so the test does not depend on any checkpoint being on disk.
+    fn write_bf16(dir: &std::path::Path, name: &str, n: usize, k: usize, mut f: impl FnMut(usize, usize) -> f32) {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut data: Vec<u8> = Vec::with_capacity(n * k * 2);
+        for r in 0..n {
+            for c in 0..k {
+                let bits = f(r, c).to_bits();
+                data.push((bits >> 16) as u8); // little-endian bf16 is the high half of the f32
+                data.push((bits >> 24) as u8);
+            }
+        }
+        let hdr = format!(
+            "\"{name}\":{{\"dtype\":\"BF16\",\"shape\":[{n},{k}],\"data_offsets\":[0,{}]}}",
+            n * k * 2
+        );
+        let hdr = format!("{{{hdr}}}");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        raw.extend_from_slice(hdr.as_bytes());
+        raw.extend_from_slice(&data);
+        std::fs::write(dir.join("model-00001.safetensors"), raw).unwrap();
+    }
+
+    fn spec(ne: [u64; 4]) -> Spec {
+        Spec {
+            name: "t".into(),
+            role: "t".into(),
+            ne,
+            n_dims: 2,
+            ty: ty::Q4_AG128,
+            job: Job::Copy { src: String::new(), dtype: String::new() },
+        }
+    }
+
+    /// What the encoder should have produced, block by block, from the same source rows.
+    fn expect_rows(rows: &[Vec<f32>], kblk_perm: &[u32]) -> Vec<u8> {
+        let nb = rows[0].len() / Q4AG_BLOCK;
+        let mut out = Vec::new();
+        for row in rows {
+            for b in 0..nb {
+                let sb = if kblk_perm.is_empty() { b } else { kblk_perm[b] as usize };
+                let mut blk = [0u8; Q4AG_BYTES];
+                q4ag_encode(&row[sb * Q4AG_BLOCK..][..Q4AG_BLOCK], &mut blk);
+                out.extend_from_slice(&blk);
+            }
+        }
+        out
+    }
+
+    fn run(
+        dir: &std::path::Path,
+        img: &std::path::Path,
+        n: usize,
+        k: usize,
+        row_perm: Vec<u32>,
+        kblk_perm: Vec<u32>,
+        chunk: usize,
+    ) -> Result<Vec<u8>> {
+        let ck = Checkpoint::open(dir).unwrap();
+        let ne = [k as u64, n as u64, 1, 1];
+        let mut w = Writer::create(img, 32).unwrap();
+        let idx = w.reserve("t", &ne, 2, ty::Q4_AG128).unwrap();
+        w.finish_header().unwrap();
+        let dw = w.data_writer().unwrap();
+        let parts = [QuantSrc {
+            src: "w.weight".into(),
+            dtype: "BF16".into(),
+            k,
+            n,
+            row_perm,
+            kblk_perm,
+        }];
+        quantise_stream(&parts, &ck, None, &spec(ne), &dw, idx, chunk)?;
+        drop(dw);
+        w.finish().unwrap();
+        let g = Gguf::open(img).unwrap();
+        Ok(g.tensor_data(g.tensor("t").unwrap()).to_vec())
+    }
+
+    #[test]
+    fn streaming_encode_reproduces_the_block_by_block_encoder() {
+        let base = std::env::temp_dir().join(format!("sn-quant-{}", std::process::id()));
+        let (n, k) = (5usize, 512usize); // 4 blocks per row
+        let val = |r: usize, c: usize| ((r * 977 + c * 37) % 401) as f32 * 0.11 - 22.0;
+        write_bf16(&base, "w.weight", n, k, val);
+        // The shard stores bf16, so the truth the encoder sees is the rounded value: comparing
+        // against the unrounded f32 would compare the encoder against a different tensor.
+        let b16 = |v: f32| f32::from_bits(v.to_bits() & 0xFFFF_0000);
+        let rows: Vec<Vec<f32>> =
+            (0..n).map(|r| (0..k).map(|c| b16(val(r, c))).collect()).collect();
+        let img = base.join("out.gguf");
+
+        // Identity, and a chunk smaller than the tensor: every row must still be written once.
+        let got = run(&base, &img, n, k, vec![], vec![], 2).unwrap();
+        assert_eq!(got, expect_rows(&rows, &[]), "identity perm");
+
+        // A k-block reorder: destination block b reads source block perm[b].
+        let kb = vec![3u32, 1, 0, 2];
+        let got = run(&base, &img, n, k, vec![], kb.clone(), 3).unwrap();
+        assert_eq!(got, expect_rows(&rows, &kb), "k-block perm");
+
+        // A row reorder: source row r lands at destination row perm[r].
+        let rp = vec![2u32, 0, 4, 1, 3];
+        let want: Vec<Vec<f32>> = (0..n).map(|d| rows[rp.iter().position(|s| *s as usize == d).unwrap()].clone()).collect();
+        let got = run(&base, &img, n, k, rp, vec![], 1).unwrap();
+        assert_eq!(got, expect_rows(&want, &[]), "row perm");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn streaming_encode_refuses_a_permutation_that_is_not_a_bijection() {
+        let base = std::env::temp_dir().join(format!("sn-quant-bad-{}", std::process::id()));
+        let (n, k) = (4usize, 128usize);
+        write_bf16(&base, "w.weight", n, k, |r, c| (r + c) as f32 * 0.5);
+        let img = base.join("out.gguf");
+        // Two source rows onto one destination row.
+        let e = run(&base, &img, n, k, vec![0, 0, 2, 3], vec![], 4).unwrap_err().to_string();
+        assert!(e.contains("already written"), "{e}");
+        // A row nobody writes.
+        let e = run(&base, &img, n, k, vec![0, 1, 3, 3], vec![], 4);
+        let e = match e {
+            Ok(_) => "no error".to_string(),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("already written") || e.contains("never written"), "{e}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_encoder_self_reports_inside_its_own_bound() {
+        let base = std::env::temp_dir().join(format!("sn-quant-stat-{}", std::process::id()));
+        let (n, k) = (3usize, 256usize);
+        write_bf16(&base, "w.weight", n, k, |r, c| ((r * 31 + c) % 61) as f32 - 30.0);
+        let ck = Checkpoint::open(&base).unwrap();
+        let ne = [k as u64, n as u64, 1, 1];
+        let mut w = Writer::create(base.join("o.gguf"), 32).unwrap();
+        let idx = w.reserve("t", &ne, 2, ty::Q4_AG128).unwrap();
+        w.finish_header().unwrap();
+        let dw = w.data_writer().unwrap();
+        let st = quantise_stream(
+            &[QuantSrc { src: "w.weight".into(), dtype: "BF16".into(), k, n, ..Default::default() }],
+            &ck,
+            None,
+            &spec(ne),
+            &dw,
+            idx,
+            4096,
+        )
+        .unwrap();
+        assert_eq!(st.blocks, (n * k / Q4AG_BLOCK) as u64);
+        assert!(st.within_bound(), "{st:?}");
+        // Half a step of the tensor's widest block is what a min-max fit cannot beat.
+        assert!(st.worst_err <= st.max_scale / 2.0 + 1e-3, "{st:?}");
+        // And the bytes on disk dequantise to what the encoder said they would.
+        drop(dw);
+        w.finish().unwrap();
+        let g = Gguf::open(base.join("o.gguf")).unwrap();
+        let m = Mat::by_name(&g, "t").unwrap();
+        let mut row = vec![0.0f32; k];
+        m.dequant_row(0, &mut row);
+        let mut blk = [0u8; Q4AG_BYTES];
+        let mut want = vec![0.0f32; Q4AG_BLOCK];
+        let mut src = vec![0f32; Q4AG_BLOCK];
+        for (c, v) in src.iter_mut().enumerate() {
+            *v = (c % 61) as f32 - 30.0;
+        }
+        q4ag_encode(&src, &mut blk);
+        q4ag_dequant(&blk, &mut want);
+        assert_eq!(row[..Q4AG_BLOCK], want[..], "block 0 of row 0");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn widen_f32_matches_the_byte_at_a_time_widening() {
+        let raw: Vec<u8> = (0..64).map(|i| (i * 7) as u8).collect();
+        for dt in ["BF16", "F16", "F32"] {
+            let mut got = vec![0f32; decode_count(dt, raw.len())];
+            widen_f32(dt, &raw, &mut got).unwrap();
+            let mut tmp = [0u8; 4];
+            for (i, c) in raw.chunks_exact(crate::safetensors::elem_size(dt).unwrap()).enumerate() {
+                widen_into(dt, c, &mut tmp);
+                assert_eq!(got[i].to_bits(), f32::from_le_bytes(tmp).to_bits(), "{dt} {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_contract_check_is_two_sided() {
+        let want: std::collections::BTreeSet<String> =
+            ["a".to_string(), "b".to_string()].into_iter().collect();
+        let s = |name: &str, t: u32| Spec {
+            name: name.into(),
+            role: name.into(),
+            ne: [128, 1, 1, 1],
+            n_dims: 2,
+            ty: t,
+            job: Job::Copy { src: String::new(), dtype: String::new() },
+        };
+        // Exactly the reference's set: fine.
+        check_contract(&[s("a", ty::Q4_AG128), s("b", ty::Q4_AG128), s("c", ty::F32)], &want).unwrap();
+        // The reference quantises one the manifest does not.
+        let e = check_contract(&[s("a", ty::Q4_AG128)], &want).unwrap_err().to_string();
+        assert!(e.contains("block-quantises 1 tensor") && e.contains("b"), "{e}");
+        // And one it keeps unquantized.
+        let e = check_contract(&[s("a", ty::Q4_AG128), s("b", ty::Q4_AG128), s("d", ty::Q4_AG128)], &want)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("keeps unquantized") && e.contains("d"), "{e}");
+        // No contract stated at all: nothing to check.
+        check_contract(&[], &std::collections::BTreeSet::new()).unwrap();
+    }
+
+    /// The direction `v_head_perm` writes with, fixed by measuring the reference file against the
+    /// bf16 source: destination `i * n_k_heads + g` (tiled) reads source `g * per + i` (grouped).
+    #[test]
+    fn v_head_permutation_is_tiled_reading_grouped() {
+        let hp = crate::plan::Dims { n_k_heads: 16, n_v_heads: 32, d_v: 128, ..Default::default() };
+        let p = v_head_perm(&hp, 1);
+        assert_eq!(p.len(), 32);
+        for (dest, &s) in p.iter().enumerate() {
+            let (i, g) = (dest / 16, dest % 16);
+            assert_eq!(s as usize, g * 2 + i, "destination {dest}");
+        }
+        // The tiled order is not the grouped order, and it is not its own inverse either.
+        assert!(p.iter().enumerate().any(|(d, s)| *s as usize != d));
+        assert_ne!(p, invert(&p));
+    }
 }

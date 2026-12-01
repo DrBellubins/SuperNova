@@ -16,10 +16,11 @@
 //! a time and writes its repacked output straight to the destination file: a 5.6 GB checkpoint mapped
 //! next to a 4.8 GB output slab does not fit on the card this engine targets (§9).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use crate::json::Json;
 use crate::{require, Error, Result};
@@ -75,6 +76,10 @@ pub struct Checkpoint {
     /// Tensor names in a deterministic order (sorted), for reporting.
     order: Vec<String>,
     bytes: u64,
+    /// Bytes read out of each shard, for `SN_LOAD_TRACE`. A converter reads a 2 GiB tensor in row
+    /// chunks, so "how many bytes did this file actually give up" is a question the report should
+    /// answer without re-reading (`Docs/custom-quant-plan.md` §1.1's host-cost budget).
+    reads: Mutex<BTreeMap<usize, u64>>,
 }
 
 impl Checkpoint {
@@ -102,6 +107,7 @@ impl Checkpoint {
             index: HashMap::new(),
             order: Vec::new(),
             bytes: 0,
+            reads: Mutex::new(BTreeMap::new()),
         };
         for path in files {
             let shard = ck.shards.len();
@@ -191,29 +197,43 @@ impl Checkpoint {
         self.index.len()
     }
 
-    /// Read one tensor's bytes into `buf`, which must already be the right length. This is the only
-    /// data path: one `seek` + one `read_exact`, so peak host memory is the largest tensor.
+    /// Read one tensor's bytes into `buf`, which must already be the right length: one `pread`, so
+    /// peak host memory is the largest tensor.
     pub fn read_into(&self, name: &str, buf: &mut [u8]) -> Result<()> {
+        self.read_window_into(name, 0, buf)
+    }
+
+    /// Read a byte *window* of one tensor: `buf.len()` bytes starting `byte_off` bytes into the
+    /// tensor's data. Offsets are byte-exact, which is the property a row-chunked encode needs — a
+    /// safetensors header is `8 + len(json)` bytes and rarely aligned, so anything that reaches a
+    /// tensor through an item-sized offset reads the wrong bytes.
+    pub fn read_window_into(&self, name: &str, byte_off: u64, buf: &mut [u8]) -> Result<()> {
         let t = self.info(name)?;
         require!(
-            buf.len() as u64 == t.len,
-            Error::msg(format!("{name}: buffer is {} bytes, the tensor is {}", buf.len(), t.len))
+            byte_off.checked_add(buf.len() as u64).map(|e| e <= t.len).unwrap_or(false),
+            Error::msg(format!(
+                "{name}: window {byte_off}..{} is outside a {}-byte tensor",
+                byte_off.saturating_add(buf.len() as u64),
+                t.len
+            ))
         );
         let path = &self.shards[t.shard].path;
         let f = File::open(path).map_err(|e| Error::msg(format!("open {}: {e}", path.display())))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
-            let start = self.shards[t.shard].data_start + t.off;
+            let start = self.shards[t.shard].data_start + t.off + byte_off;
             f.read_exact_at(buf, start).map_err(Error::Io)?;
         }
         #[cfg(not(unix))]
         {
             use std::io::Seek;
-            f.seek(std::io::SeekFrom::Start(self.shards[t.shard].data_start + t.off))
+            let mut f = f;
+            f.seek(std::io::SeekFrom::Start(self.shards[t.shard].data_start + t.off + byte_off))
                 .map_err(Error::Io)?;
             f.read_exact(buf).map_err(Error::Io)?;
         }
+        *self.reads.lock().unwrap().entry(t.shard).or_insert(0) += buf.len() as u64;
         Ok(())
     }
 
@@ -222,6 +242,14 @@ impl Checkpoint {
         let mut b = vec![0u8; t.len as usize];
         self.read_into(name, &mut b)?;
         Ok(b)
+    }
+
+    /// Bytes read out of each shard so far, paired with the shard's path, in shard order.
+    pub fn read_stats(&self) -> Vec<(PathBuf, u64)> {
+        let m = self.reads.lock().unwrap();
+        m.iter()
+            .map(|(s, b)| (self.shards[*s].path.clone(), *b))
+            .collect()
     }
 }
 

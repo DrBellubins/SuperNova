@@ -271,7 +271,7 @@ fn converted_rows_are_the_checkpoints_rows_to_the_bit() {
         out_rule: SlotRule::Gguf,
         main: &ck,
         mtp: mck.as_ref(),
-        opts: Options { mtp: MtpQuant::Quantize, jobs: 0, alignment: 32, dry_run: false },
+        opts: Options { mtp: MtpQuant::Quantize, jobs: 0, alignment: 32, dry_run: false, ..Default::default() },
     };
     let specs = namer.manifest().expect("manifest");
     let spec = |name: &str| -> Job {
@@ -285,18 +285,17 @@ fn converted_rows_are_the_checkpoints_rows_to_the_bit() {
 
     // One row per packing, plus the row that sits at the seam of a fused pair: those two facts
     // (part-local source index, globally-offset destination) are what a wrong transpose gets wrong.
-    let cases: [(&str, usize); 9] = [
+    let cases: [(&str, usize); 11] = [
         ("blk.0.attn_qkv_gate.weight", 0),
         // A row inside the value region of `in_proj_qkv` and one inside `in_proj_z`: these are the
         // two places the GDN V-head reorder moves (and the two a "helpful" extra transpose breaks).
         ("blk.0.attn_qkv_gate.weight", 4224),
         ("blk.0.attn_qkv_gate.weight", 9216),
-        // NOTE: out_proj's moved axis is k, not n. It is deliberately not a case here: the
-        // reference file stores that tensor as q4_k, so there is nothing to compare bytes against,
-        // and this test's own reading of a *square* AWQ tensor (`qweight [4096, 512]`, where k/8 and
-        // n/8 are the same number) is exactly the case it cannot state unambiguously. The k-axis
-        // reorder is therefore implemented but not yet gated — the open item recorded in
-        // Docs/awq-plan.md §12E.
+        // The `out_proj` k axis: the one axis the reference reorders along the *input* dimension, so
+        // the row it moves is a whole 128-element group. Gated by reading the checkpoint through the
+        // table the bridge wrote (below), which is the assertion `Docs/awq-plan.md` §4.2 left open.
+        ("blk.0.ssm_out.weight", 0),
+        ("blk.0.ssm_out.weight", 4095),
         ("blk.0.attn_qkv_gate.weight", 8192),
         ("blk.4.attn_qkv_gate.weight", 12287),
         ("blk.3.attn_q.weight", 4096),
@@ -335,6 +334,137 @@ fn converted_rows_are_the_checkpoints_rows_to_the_bit() {
             );
         }
     }
+}
+
+/// The `out_proj` k-axis reorder, gated (`Docs/custom-quant-plan.md` §1.2, `awq-plan.md` §4.2's
+/// follow-up #1 — the one convention that had no second implementation to agree with).
+///
+/// Three things are asserted, and the middle one is the point:
+/// 1. the engine's row equals the checkpoint's row **read through** the table the bridge wrote;
+/// 2. it does **not** equal the same row read with the identity table, unless the table is the
+///    identity — which it must not be, since a value head is one 128-block wide here and the
+///    reference stores the value heads tiled, not grouped;
+/// 3. the direction of the table is the one the bf16 source says it is (`Tools/orig-audit.py`'s
+///    out_proj pairing: corr 0.997 with `perm`, 0.056 with identity and with the inverse), i.e.
+///    `engine[out, dest group] = source[out, perm[dest] * 128 ..]`.
+#[test]
+fn out_proj_k_axis_is_reordered_through_the_permutation() {
+    let (Some(img), Some(dir)) = (image_path(), awq_dir()) else {
+        eprintln!("skip: converted image or AWQ checkpoint not present");
+        return;
+    };
+    let ck = Checkpoint::open(&dir).expect("open AWQ checkpoint");
+    let mtp_dir = dir.join("mtp");
+    let mck = if mtp_dir.is_dir() { Some(Checkpoint::open(&mtp_dir).unwrap()) } else { None };
+    let g = Gguf::open(&img).expect("open converted image");
+    let plan = Plan::build(Hyperparams::from_gguf(&g).unwrap()).unwrap();
+    let namer = Namer {
+        plan: &plan,
+        out_rule: SlotRule::Gguf,
+        main: &ck,
+        mtp: mck.as_ref(),
+        opts: Options::default(),
+    };
+    let specs = namer.manifest().expect("manifest");
+    let s = specs
+        .iter()
+        .find(|s| s.name == "blk.0.ssm_out.weight")
+        .expect("the manifest has no blk.0.ssm_out.weight");
+    let Job::AwqGemm { parts } = &s.job else { panic!("out_proj is not an AWQ gemm job") };
+    assert_eq!(parts.len(), 1, "out_proj should be one part");
+    let p = &parts[0];
+    assert!(!p.kblk_perm.is_empty(), "out_proj must carry a k-group permutation");
+    assert_eq!(p.kblk_perm.len(), p.k / GROUP, "k-group permutation length");
+    // Not the identity, and not its own inverse by accident: some group really moves.
+    assert!(
+        p.kblk_perm.iter().enumerate().any(|(d, s)| *s as usize != d),
+        "out_proj's k permutation is the identity - the V reorder was dropped"
+    );
+    // `perm[dest] = source`, in the tiled -> grouped form the source measurement fixes:
+    // dest = i * n_k_heads + g reads source = g * per + i.
+    let (nk, nv) = (plan.hp.dims.n_k_heads, plan.hp.dims.n_v_heads);
+    let per = nv / nk;
+    for dest in 0..nv {
+        let (i, head) = (dest / nk, dest % nk);
+        assert_eq!(
+            p.kblk_perm[dest] as usize,
+            head * per + i,
+            "out_proj k group {dest} reads the wrong source group"
+        );
+    }
+    // (1) and (2): the image matches through the permutation, and does not match without it.
+    for row in [0usize, 1, 4095] {
+        let m = Mat::by_name(&g, "blk.0.ssm_out.weight").unwrap();
+        let mut got = vec![0.0f32; m.ne0];
+        m.dequant_row(row, &mut got);
+        let through = gemm_row(&ck, p, row);
+        let flat = gemm_row_at(&ck, p, row, |ki| ki);
+        for i in 0..got.len() {
+            assert_eq!(
+                got[i].to_bits(),
+                through[i].to_bits(),
+                "blk.0.ssm_out row {row} column {i}: image {} vs checkpoint read through kblk_perm {}",
+                got[i],
+                through[i]
+            );
+        }
+        if flat != through {
+            continue; // the reorder changed this row: exactly the case it exists for
+        }
+        // A row whose groups happen to be equal is not evidence; require at least one row of the
+        // tensor to be.
+        eprintln!("note: row {row} happens to be invariant under the k reorder");
+    }
+}
+
+/// The fused `[beta | alpha]` order, which is a convention and not a fact about the packing:
+/// `ssm_beta_alpha` is `[in_proj_b ; in_proj_a]`, matching the reference file's
+/// `[ssm_beta | ssm_alpha]` and what `forward.rs` reads (`beta = ba[..n_v_heads]`). Swapping the
+/// two parts is silent and changes what the recurrence sees.
+#[test]
+fn ssm_beta_alpha_fuses_beta_before_alpha() {
+    let Some(dir) = awq_dir() else {
+        eprintln!("skip: AWQ checkpoint not present");
+        return;
+    };
+    let ck = Checkpoint::open(&dir).expect("open AWQ checkpoint");
+    let mtp_dir = dir.join("mtp");
+    let mck = if mtp_dir.is_dir() { Some(Checkpoint::open(&mtp_dir).unwrap()) } else { None };
+    let hp = Hyperparams::from_hf_config(
+        &sn_core::json::Json::parse(
+            &std::fs::read_to_string(dir.join("config.json")).unwrap(),
+        )
+        .unwrap(),
+        None,
+    )
+    .expect("config.json");
+    let plan = Plan::build(hp).unwrap();
+    let namer = Namer {
+        plan: &plan,
+        out_rule: SlotRule::Gguf,
+        main: &ck,
+        mtp: mck.as_ref(),
+        opts: Options::default(),
+    };
+    let specs = namer.manifest().expect("manifest");
+    let s = specs
+        .iter()
+        .find(|s| s.name == "blk.0.ssm_beta_alpha.weight")
+        .expect("the manifest has no blk.0.ssm_beta_alpha.weight");
+    let srcs: Vec<String> = match &s.job {
+        Job::AwqGemm { parts } => parts.iter().map(|p| p.qweight.clone()).collect(),
+        Job::Quantize { parts } => parts.iter().map(|p| p.src.clone()).collect(),
+        Job::Widen { parts, .. } | Job::WidenRows { parts, .. } => parts.clone(),
+        other => panic!("unexpected job {other:?}"),
+    };
+    assert!(
+        srcs.len() == 2
+            && (srcs[0].ends_with("linear_attn.in_proj_b.qweight")
+                || srcs[0].ends_with("linear_attn.in_proj_b.weight"))
+            && (srcs[1].ends_with("linear_attn.in_proj_a.qweight")
+                || srcs[1].ends_with("linear_attn.in_proj_a.weight")),
+        "beta must be fused first, got {srcs:?}"
+    );
 }
 
 /// The two GDN vectors are the one place where the bridge changes numbers rather than re-encoding

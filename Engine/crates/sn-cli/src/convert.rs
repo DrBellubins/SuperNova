@@ -22,9 +22,14 @@ pub fn cmd_convert(
     if sub == "requant" {
         return cmd_requant(opt_val, flag);
     }
+    if sub == "quant" {
+        return cmd_quant(positional, opt_val, flag);
+    }
     if sub != "hf" {
         return Ok("sn convert hf --in <checkpoint-dir> --out <image.gguf> \
                    [--mtp quantize|f32] [--jobs N] [--dry-run]\n\
+                   sn convert quant --in <bf16-checkpoint-dir> --ref <image.gguf> --out <image.gguf> \
+[--encoder minmax|clip] [--encoder-tune n] [--jobs N] [--chunk-rows n] [--dry-run]\n\
                    sn convert splice --base <image.gguf> --other <other.gguf> \
 --roles '<glob>,<glob>' --out <out.gguf>\n".into());
     }
@@ -46,27 +51,136 @@ pub fn cmd_convert(
         Some(v) => v.parse::<usize>().map_err(|_| sn_core::Error::msg("--jobs wants a count"))?,
         None => 0,
     };
-    let opts = Options { mtp, jobs, alignment: 32, dry_run: flag("--dry-run") };
+    let opts = Options { mtp, jobs, alignment: 32, dry_run: flag("--dry-run"), ..Default::default() };
     let dir = PathBuf::from(&dir);
     let t0 = std::time::Instant::now();
     let (rep, hp) = sn_core::hf::convert(&dir, &PathBuf::from(&out), &opts)?;
+    let _ = t0;
+    Ok(render("convert hf", &dir.display().to_string(), &out, &rep, &hp, opts, jobs))
+}
 
+/// `sn convert quant` - encode a **bf16 checkpoint** straight onto `q4_ag128`, instead of re-encoding
+/// another image's codes. `Docs/custom-quant-plan.md` §1.1: the `--ref` image supplies the metadata /
+/// tokenizer block *and* the list of block-quantisable roles, so which tensors get encoded is a fact
+/// read off the reference rather than a rule this tool guesses at.
+pub fn cmd_quant(
+    positional: &[String],
+    opt_val: &impl Fn(&str) -> Option<String>,
+    flag: &impl Fn(&str) -> bool,
+) -> Result<String> {
+    let need = |k: &str| -> Result<String> {
+        opt_val(k).ok_or_else(|| sn_core::Error::msg(format!("convert quant needs {k}")))
+    };
+    let dir = opt_val("--in").or_else(|| positional.get(2).cloned()).unwrap_or_default();
+    let dir = if dir.is_empty() { need("--in")? } else { dir };
+    let (out, reference) = (need("--out")?, need("--ref")?);
+    let encoder = opt_val("--encoder").unwrap_or_else(|| "minmax".into());
+    require!(
+        encoder == "minmax",
+        sn_core::Error::msg(format!(
+            "--encoder {encoder}: only `minmax` (step E0) is implemented. `clip` - the per-block \
+             MSE-optimal clip search (E1) - is `Docs/custom-quant-plan.md` §8 row 6, and it is kept \
+             only if it clears E0 by 0.05 ppl at G3."
+        ))
+    );
+    if opt_val("--encoder-tune").is_some() {
+        return Err(sn_core::Error::msg(
+            "--encoder-tune tunes the `clip` encoder, which does not exist yet",
+        ));
+    }
+    let jobs = match opt_val("--jobs") {
+        Some(v) => v.parse::<usize>().map_err(|_| sn_core::Error::msg("--jobs wants a count"))?,
+        None => 0,
+    };
+    let mtp = match opt_val("--mtp").as_deref() {
+        None | Some("quantize") | Some("q4ag") => MtpQuant::Quantize,
+        Some("f32") => MtpQuant::F32,
+        Some(other) => {
+            return Err(sn_core::Error::msg(format!("--mtp expects quantize or f32, got {other}")))
+        }
+    };
+    let opts = Options {
+        mtp,
+        jobs,
+        alignment: 32,
+        dry_run: flag("--dry-run"),
+        chunk_rows: match opt_val("--chunk-rows") {
+            Some(v) => v.parse::<usize>().map_err(|_| sn_core::Error::msg("--chunk-rows wants a row count"))?,
+            None => 0,
+        },
+        ..Default::default()
+    };
+    let (rep, hp) = sn_core::hf::convert_quant(
+        std::path::Path::new(&dir),
+        std::path::Path::new(&out),
+        std::path::Path::new(&reference),
+        opts.clone(),
+    )?;
+    let mut s = render("convert quant", &dir, &out, &rep, &hp, opts, jobs);
+    s.push_str(&format!("  encoded from     : {dir} (bf16 source), contract from {reference}\n"));
+    // Gate G0: the encoder's own numbers, per tensor, against the source.
+    if !rep.quant.is_empty() {
+        let fail: Vec<&sn_core::hf::QuantStat> =
+            rep.quant.iter().filter(|q| !q.within_bound()).collect();
+        s.push_str(&format!(
+            "  G0 self-report   : {} tensor(s) encoded, worst block error {:.3e}; {} over the \
+             2x-scale bound{}\n",
+            rep.quant.len(),
+            rep.quant.iter().map(|q| q.worst_err).fold(0.0f32, f32::max),
+            fail.len(),
+            if fail.is_empty() { "" } else { " - a packing or dtype bug, not a quality issue" }
+        ));
+        for q in fail.iter().take(10) {
+            s.push_str(&format!(
+                "      ! {:<34} worst {:.3e} over bound {:.3e} (max scale {:.3e})\n",
+                q.name, q.worst_err, 2.0 * q.max_scale, q.max_scale
+            ));
+        }
+        if std::env::var("SN_LOAD_TRACE").is_ok() {
+            s.push_str(&format!("  {:36}{:>10}{:>12}{:>12}{:>10}\n", "tensor", "blocks", "mean", "worst", "ms"));
+            for q in &rep.quant {
+                s.push_str(&format!(
+                    "  {:36}{:>10}{:>12.3e}{:>12.3e}{:>10.1}\n",
+                    q.name, q.blocks, q.mean_err, q.worst_err, q.ms
+                ));
+            }
+            s.push_str(&format!("  {:36}{:>10}{:>12}{:>12}\n", "shard bytes read", "", "", ""));
+            for (p, b) in &rep.reads {
+                s.push_str(&format!("  {p:36}{:>10.3} GB\n", *b as f64 / 1e9));
+            }
+        } else {
+            s.push_str("      (SN_LOAD_TRACE=1 prints the per-tensor and per-shard table)\n");
+        }
+    }
+    Ok(s)
+}
+
+/// The shared report: what was read, what was written, what was skipped, and what it cost. Used by
+/// both `convert hf` and `convert quant`, because the two artifacts must be comparable line for line.
+fn render(
+    what: &str,
+    src: &str,
+    out: &str,
+    rep: &sn_core::hf::Report,
+    hp: &sn_core::plan::Hyperparams,
+    opts: Options,
+    jobs: usize,
+) -> String {
     let mut s = String::new();
     s.push_str(&format!(
-        "convert hf: {} ({} tensors, {:.3} GB of data) -> {}\n",
-        dir.display(),
+        "{what}: {} ({} tensors, {:.3} GB of data) -> {}\n",
+        src,
         rep.source_tensors,
         rep.source_bytes as f64 / 1e9,
         out
     ));
     s.push_str(&format!(
-        "  plan            : {} visits, {} physical blocks, {} vocab, {}",
+        "  plan            : {} visits, {} physical blocks, {} vocab, {}\n",
         hp.n_layer_all,
         hp.n_layer_all - (hp.loop_count - 1) * (hp.loop_end - hp.loop_start),
         hp.vocab,
         hp.quant_label
     ));
-    s.push('\n');
     s.push_str(&format!(
         "  image           : {} tensors, {:.3} GB stored, {} bytes of tensor data\n",
         rep.tensors,
@@ -75,10 +189,20 @@ pub fn cmd_convert(
     ));
     if rep.quant_worst_err > 0.0 {
         s.push_str(&format!(
-            "  draft self-quant: largest absolute error {:.3e} (draft output only, never emitted tokens)\n",
+            "  self-quant      : largest absolute error {:.3e} (against the source)\n",
             rep.quant_worst_err
         ));
     }
+    let mut census: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for r in &rep.table {
+        *census.entry(sn_core::qtypes::name(r.ty)).or_insert(0) += 1;
+    }
+    let cen = census
+        .iter()
+        .map(|(t, n)| format!("{n} x {t}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    s.push_str(&format!("  element types   : {cen}\n"));
     let unused_bytes: u64 = rep.unused.iter().map(|(_, _, b)| *b).sum();
     s.push_str(&format!(
         "  not loaded      : {} tensors, {:.3} GB\n",
@@ -96,16 +220,35 @@ pub fn cmd_convert(
         s.push_str(&format!("      {reason:50} {n:>4} tensors {:>10.1} MB\n", *b as f64 / 1e6));
     }
     if opts.dry_run {
+        s.push_str(&format!(
+            "  manifest        : {} tensors, job and destination type each\n",
+            rep.table.len()
+        ));
+        s.push_str(&format!("  {:38}{:>16}{:>14}{:>18}\n", "tensor", "dims", "type", "job"));
+        for r in &rep.table {
+            let dims = r.ne[..r.n_dims as usize]
+                .iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>()
+                .join("x");
+            s.push_str(&format!(
+                "  {:38}{:>14}{:>16}{:>18}\n",
+                r.name,
+                dims,
+                sn_core::qtypes::name(r.ty),
+                r.job
+            ));
+        }
         s.push_str("  (dry run: no image written)\n");
-        return Ok(s);
+        return s;
     }
     s.push_str(&format!(
         "  repack          : {:.1} s wall, {} worker(s), peak host {:.2} GB\n",
         rep.seconds,
-        if opts.jobs == 0 {
+        if jobs == 0 {
             std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
         } else {
-            opts.jobs
+            jobs
         },
         rep.peak_rss as f64 / 1e9
     ));
@@ -118,8 +261,7 @@ pub fn cmd_convert(
     if rows.len() > 24 {
         s.push_str(&format!("  ... {} more roles\n", rows.len() - 24));
     }
-    let _ = t0;
-    Ok(s)
+    s
 }
 
 /// `sn convert splice` — the AWQ phase F.0 instrument: an image that takes a named family of roles

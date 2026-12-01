@@ -498,12 +498,18 @@ impl Hyperparams {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        // The draft block is a separate checkpoint with its own config; `mtp_num_hidden_layers` in
-        // the main config is 0 even when the directory is there (§1.4).
-        let n_layer_nextn = mtp_config
-            .and_then(|m| m.at(&["text_config", "mtp_num_hidden_layers"]))
-            .and_then(|v| v.as_usize())
-            .unwrap_or(0);
+        // The draft block is normally a separate checkpoint with its own config, and
+        // `mtp_num_hidden_layers` in the main config is 0 even when that directory is there (§1.4).
+        // A checkpoint that ships the draft block *inside* its own shards (`mtp.*` tensors, which is
+        // how the bf16 release does it) has no second config at all - then this config's own
+        // `mtp_num_hidden_layers` states the depth.
+        let n_layer_nextn = match mtp_config {
+            Some(m) => m
+                .at(&["text_config", "mtp_num_hidden_layers"])
+                .and_then(|v| v.as_usize())
+                .unwrap_or(0),
+            None => tc.at(&["mtp_num_hidden_layers"]).and_then(|v| v.as_usize()).unwrap_or(0),
+        };
 
         let width = loop_end.saturating_sub(loop_start);
         let extra = loop_count.saturating_sub(1) * width;
@@ -540,14 +546,17 @@ impl Hyperparams {
             }
             il - extra
         };
-        let mtp_full_attention = mtp_config
-            .map(|m| {
+        let mtp_full_attention = match mtp_config {
+            // No second config: the depth above came from this config's `mtp_num_hidden_layers`,
+            // which describes the `mtp.layers.<k>.self_attn.*` tensors - a full-attention block.
+            None => n_layer_nextn > 0,
+            Some(m) => {
                 m.at(&["text_config", "full_attention_interval"])
                     .and_then(|v| v.as_usize())
                     .unwrap_or(1)
                     == 1
-            })
-            .unwrap_or(false);
+            }
+        };
         let full_attention_interval = tc
             .at(&["full_attention_interval"])
             .and_then(|v| v.as_usize())

@@ -290,3 +290,40 @@ against the source.
 The habit that makes these worth reading: **null controls first, every time.** Splice the reference with
 nothing matched → ΔCE +0.0000; splice byte-identical tensors → identical to the last bit. Without those,
 a "no difference" is uninterpretable (`awq-plan` §12F's `[[control-before-comparison]]`).
+
+---
+
+## 9. Phase 1 result (2026-12-01)
+
+`sn convert quant --in <bf16 dir> --ref <Q4_K_M.gguf> --out <image> [--jobs N] [--chunk-rows N] [--dry-run]`
+now exists and produces the source-native image: `Engine/target/q4ag-src/SenseNova-Loop-9B-q4ag-src.gguf`.
+
+* **Contract (§1.1)** - 490 tensors, exactly the reference's set (210 `q4_ag128` replacing its
+  177 `q4_k` + 33 `q6_k`, 280 `f32`); the name sets are asserted equal and `general.architecture`,
+  `block_count`, `embedding_length` are checked. Metadata and tokenizer are copied from the reference;
+  only `general.file_type` (254) and the quantization description differ. Norms use `Plus1` (measured
+  convention), and `--dry-run` prints the whole manifest so a contract break is visible before bytes.
+* **Streaming (§1.1, §9's open question)** - row-chunked encode (default 4096 rows), `write_chunk_at`
+  into a pre-sized file: **14.2 s wall with 8 jobs, peak host 0.56 GB** for the whole 18 GiB source,
+  against the §9 budget of ≤ 15 min / ≤ 2 GB. Per-shard bytes, per-role ms and peak RSS are printed;
+  `SN_LOAD_TRACE=1` adds the per-tensor table.
+* **G0 (encoder self-report)** - 210 tensors, worst block error 8.130e-2, 0 blocks over the 2×scale
+  bound.
+* **§1.2 gate closed on both sides.** Rust: `out_proj_k_axis_is_reordered_through_the_permutation` (8/8
+  in `sn-core/tests/awq_bridge.rs`). Tool: the V-axis pairing is now stated in `orig-audit.py`
+  (`v_head_perm`, `source_vrows`, the `ssm_out` k perm, `ROLES` row bases, `[beta | alpha]`), and
+  reference-vs-source rose to corr 0.9968-0.9998 / 100 % within half a step for `in_proj_qkv`,
+  `in_proj_z` (0.0008 → 0.9974), `ssm_out` (0.0561 → 0.9973) and `ssm_beta_alpha`.
+  Two defects fell out of this gate: `repack_awq_gemm` took the per-group scale's high byte and seven
+  zero points from the destination group instead of the source group (invisible until a permutation
+  was gated), and `q4ag_encode` was not round-to-nearest - it derived codes from an unrounded zero
+  point while storing the rounded one, and used a step (`span/15`) the unsigned-`zp` format cannot
+  always represent. Both fixed; `dq::roundtrip_tests::q4ag_encode_rounds_to_nearest_within_half_a_step`
+  pins the property (was 3.714 % of elements over half a step, worst 0.6535; now 0.000 %, 0.5000).
+* **G1 open, and it is the instrument, not the encoder.** The tool reports 97.34 % within half a step
+  (floor control 99.95 %, corr 0.9941, worst 0.688) while the Rust round-trip proves every element
+  within 0.5000 steps. `Accum.add` rescales the truth by a per-input-channel LS fit (built to undo AWQ
+  folds) before measuring, but its floor control encodes the raw truth - the two are not comparable.
+  Next step: a no-fit path (`--no-fold-fit`) and re-run; expected ≈ 99.9 %. Self-control of the new
+  image against itself is corr 1.0000 / 100 %, so the lattice reader and writer agree bit for bit.
+* Not yet run: G2-G7 (coherence, ppl, throughput). The kill switch (ppl ≤ 10.44) still applies.

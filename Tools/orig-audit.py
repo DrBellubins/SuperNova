@@ -55,6 +55,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dequant_ref import (GGUF_TYPE_F16, GGUF_TYPE_F32, GGUF_TYPE_Q4_K, GGUF_TYPE_Q6_K, Q4K_BYTES,
                          Q6K_BYTES, deq_q4k_np, deq_q6k_np, f16_np, read_header)
 
+# The uniform 128-block format this repository produces (`dq.rs`: value = (code - zp) * scale, the
+# scale f16 at byte 64, the zero point a u8 at byte 66, 128 codes low-nibble-first in k order). It is
+# transcribed here rather than trusted: the lattice verdict on a `q4_ag128` image is the thing the
+# whole gate rests on.
+GGUF_TYPE_Q4_AG128 = 60  # `qtypes::ty::Q4_AG128`; 255/254 are general.file_type ids, not element types
+Q4AG_BYTES = 67
+Q4AG_BLOCK = 128
+
 TRUNK = "model.language_model.layers"
 AWQ_GROUP = 128  # quantization_config.group_size, and q4_ag128's block
 
@@ -62,18 +70,25 @@ AWQ_GROUP = 128  # quantization_config.group_size, and q4_ag128's block
 # The gguf fuses two modules per role in a GDN block, so stating the row ranges is what keeps the
 # comparison honest: a comparison made at a guessed row offset proves nothing.
 ROLES = {
-    "q_proj":      ("attn_q.weight",         [("self_attn.q_proj", 4096)]),
-    "k_proj":      ("attn_k.weight",         [("self_attn.k_proj", 1024)]),
-    "v_proj":      ("attn_v.weight",         [("self_attn.v_proj", 1024)]),
-    "o_proj":      ("attn_output.weight",    [("self_attn.o_proj", 4096)]),
-    "gate":        ("ffn_gate.weight",       [("mlp.gate_proj", 12288)]),
-    "up":          ("ffn_up.weight",         [("mlp.up_proj", 12288)]),
-    "down":        ("ffn_down.weight",       [("mlp.down_proj", 4096)]),
-    "in_proj_qkv": ("attn_qkv_gate.weight",  [("linear_attn.in_proj_qkv", 8192)]),
-    "in_proj_z":   ("attn_qkv_gate.weight",  [("linear_attn.in_proj_z", 4096)]),
-    "ssm_out":     ("ssm_out.weight",        [("linear_attn.out_proj", 4096)]),
-    "beta_alpha":  ("ssm_beta_alpha.weight", [("linear_attn.in_proj_a", 32),
-                                              ("linear_attn.in_proj_b", 32)]),
+    # short role -> (gguf tensor suffix, [(hf module, rows it owns, its base row inside the gguf
+    # tensor)]). The gguf fuses two modules per GDN role, so stating the row ranges is what keeps the
+    # comparison honest: a comparison made at a guessed row offset proves nothing. The bases and the
+    # order are measured, not assumed: `in_proj_z` lives at 8192 (it scored corr 0.0008 until it
+    # moved there), and `ssm_beta_alpha` is [beta | alpha] = [in_proj_b ; in_proj_a], which is how
+    # llama.cpp's converter fuses it (conversion/qwen.py's SSM_BETA_ALPHA_CAT, "ssm_beta | ssm_alpha")
+    # and where the source says its rows are.
+    "q_proj":      ("attn_q.weight",         [("self_attn.q_proj", 4096, 0)]),
+    "k_proj":      ("attn_k.weight",         [("self_attn.k_proj", 1024, 0)]),
+    "v_proj":      ("attn_v.weight",         [("self_attn.v_proj", 1024, 0)]),
+    "o_proj":      ("attn_output.weight",    [("self_attn.o_proj", 4096, 0)]),
+    "gate":        ("ffn_gate.weight",       [("mlp.gate_proj", 12288, 0)]),
+    "up":          ("ffn_up.weight",         [("mlp.up_proj", 12288, 0)]),
+    "down":        ("ffn_down.weight",       [("mlp.down_proj", 4096, 0)]),
+    "in_proj_qkv": ("attn_qkv_gate.weight",  [("linear_attn.in_proj_qkv", 8192, 0)]),
+    "in_proj_z":   ("attn_qkv_gate.weight",  [("linear_attn.in_proj_z", 4096, 8192)]),
+    "ssm_out":     ("ssm_out.weight",        [("linear_attn.out_proj", 4096, 0)]),
+    "beta_alpha":  ("ssm_beta_alpha.weight", [("linear_attn.in_proj_b", 32, 0),
+                                              ("linear_attn.in_proj_a", 32, 32)]),
 }
 NORMS = {  # gguf/engine name -> hf module
     "attn_norm": "input_layernorm",
@@ -203,6 +218,20 @@ class Gguf:
     def rows(self, name, r0, r1):
         ne, dt, off = self.info[name]
         n_in = ne[0]
+        if dt == GGUF_TYPE_Q4_AG128:
+            per_row = Q4AG_BYTES * (n_in // Q4AG_BLOCK)
+            with open(self.path, "rb") as f:
+                f.seek(self.base + off + r0 * per_row)
+                raw = f.read((r1 - r0) * per_row)
+            b = np.frombuffer(raw, dtype=np.uint8).reshape(r1 - r0, n_in // Q4AG_BLOCK, Q4AG_BYTES)
+            sc = (b[:, :, 64:66].copy().view(np.uint16).reshape(-1)
+                  .view(np.float16).astype(np.float32).reshape(r1 - r0, -1))
+            zp = b[:, :, 66].astype(np.float32)[:, :, None]
+            q = np.empty((b.shape[0], b.shape[1], Q4AG_BLOCK), dtype=np.uint8)
+            q[:, :, 0::2] = b[:, :, 0:64] & 0xF
+            q[:, :, 1::2] = b[:, :, 0:64] >> 4
+            a = ((q.astype(np.float32) - zp) * sc[:, :, None]).reshape(r1 - r0, n_in)
+            return a, sc  # the per-group scale is the lattice spacing
         per_row = {GGUF_TYPE_F32: n_in * 4, GGUF_TYPE_F16: n_in * 2}.get(dt)
         if per_row is None:
             per_row = (Q4K_BYTES if dt == GGUF_TYPE_Q4_K else Q6K_BYTES) * (n_in // 256)
@@ -361,6 +390,67 @@ def slots(gguf):
 
 # ------------------------------------------------------------------------------- the modes
 
+# ------------------------------------------------------------------------------- the V-axis layout
+#
+# The reference converter rewrites the GDN value axis into "tiled" order (llama.cpp's
+# `conversion/qwen.py::_reorder_v_heads`: reshape to [k_head, v_per_k, channel], then swap the two
+# head axes), while the checkpoint stores it "grouped". Measured against the source, row for row, on
+# the reference file: `in_proj_z` rows corr 0.9974 through this table vs 0.0677 with the identity,
+# the value region of `in_proj_qkv` 0.9973 vs 0.0618, `out_proj`'s k axis 0.9973 vs 0.0561 - and
+# `out_proj` is the role that made this section necessary, because its moved axis is the *input* one,
+# so a naive row-for-row comparison scores 0.06 on a tensor that is stored correctly (`Docs/
+# custom-quant-plan.md` §1.2). The bridge's tables are the same permutation (`hf::v_head_perm`), and
+# their direction is gated by `out_proj_k_axis_is_reordered_through_the_permutation`.
+
+LAYOUT = {"n_k": 16, "n_v": 32, "d_v": 128}
+
+
+def read_layout(d):
+    """The head layout, from the checkpoint's own config rather than from a constant."""
+    import json
+    try:
+        with open(os.path.join(d, "config.json")) as f:
+            tc = json.load(f).get("text_config", {})
+    except OSError:
+        return
+    for key, name in (("linear_num_key_heads", "n_k"), ("linear_num_value_heads", "n_v"),
+                      ("linear_value_head_dim", "d_v")):
+        if key in tc:
+            LAYOUT[name] = tc[key]
+
+
+def v_head_perm(head):
+    """`perm[destination] = source` over `n_v * head` entries: tiled reading grouped."""
+    nk, nv = LAYOUT["n_k"], LAYOUT["n_v"]
+    per = nv // nk
+    p = np.zeros(nv * head, dtype=np.int64)
+    for g in range(nk):
+        for i in range(per):
+            for dd in range(head):
+                p[(i * nk + g) * head + dd] = (g * per + i) * head + dd
+    return p
+
+
+def source_vrows(role, path, off, n, k):
+    """A part's source rows in the artifacts' order, or None when the identity does it.
+
+    Gathered over the whole part at once (at most 8192 x 4096 f32 = 134 MB here), because a chunk of
+    the tiled order pulls rows from anywhere inside the value region.
+    """
+    if role == "in_proj_qkv":
+        v = n - LAYOUT["n_v"] * LAYOUT["d_v"]
+        rows = np.concatenate([np.arange(v), v + v_head_perm(LAYOUT["d_v"])])
+    elif role == "in_proj_z":
+        rows = v_head_perm(LAYOUT["d_v"])[:n]
+    elif role == "beta_alpha":
+        rows = v_head_perm(1)[:n]
+    else:
+        return None
+    return bf16_rows(path, off, k, 0, n)[rows]
+
+
+# ------------------------------------------------------------------------------- the modes
+
 def pair(orig, awq, gguf, sl, layer, role, side, chunk, keep=True, truth=None):
     """Compare one role against the truth for one side; returns [stats per hf part].
 
@@ -370,15 +460,21 @@ def pair(orig, awq, gguf, sl, layer, role, side, chunk, keep=True, truth=None):
     instrument is lying (`Docs/awq-plan.md` §12F's [[control-before-comparison]] rule).
 
     Shapes, row counts and the role map always come from the source, whichever truth is in use: a
-    comparison whose row offset was guessed proves nothing.
+    comparison whose row offset was guessed proves nothing. Against the *source*, the source side is
+    also re-ordered onto the artifacts' V-axis layout (`source_vrows`, and the k perm for `ssm_out`);
+    against another GGUF both sides are already tiled, so nothing is reordered - and that asymmetry is
+    why the pairing is stated here rather than in the accumulator.
     """
     tgguf, tsl = (None, None) if (truth is None or truth[0] != "gguf") else (truth[1], truth[2])
     suffix, parts = ROLES[role]
-    res, row_off = [], 0
-    for mod, nrows in parts:
+    # `ssm_out`'s value axis is its k axis: `v_head_perm(d_v)` is the element-level form of the group
+    # permutation, exactly valid because a value head is one 128-block wide in this model.
+    kperm = v_head_perm(LAYOUT["d_v"]) if (role == "ssm_out" and tgguf is None) else None
+    res = []
+    for mod, nrows, base in parts:
         p = f"{TRUNK}.{layer}.{mod}"
         if p + ".weight" not in orig:
-            row_off += nrows
+            res.append(None)
             continue
         _, oshape, opath, ooff, _ = orig[p + ".weight"]
         n, k = oshape[0], (oshape[1] if len(oshape) > 1 else 1)
@@ -390,36 +486,40 @@ def pair(orig, awq, gguf, sl, layer, role, side, chunk, keep=True, truth=None):
                  if (tgguf is not None and suffix and tsl.get(layer) is not None) else None)
         if side == "awq" and apath is None:
             res.append(None)
-            row_off += nrows
             continue
         if side == "gguf" and (gname is None or not gguf.has(gname)):
             res.append(None)
-            row_off += nrows
             continue
         if tgguf is not None and (tname is None or not tgguf.has(tname)):
             res.append(None)
-            row_off += nrows
             continue
         if side == "gguf":
             dt = gguf.info[gname][1]
             grp, codes = {GGUF_TYPE_Q4_K: (32, 16), GGUF_TYPE_Q6_K: (16, 64)}.get(dt, (AWQ_GROUP, 16))
         else:
             grp, codes = AWQ_GROUP, 16
+        gather = source_vrows(role, opath, ooff, n, k) if tgguf is None else None
         acc = Accum(k, grp, codes, keep=keep)
         for r0 in range(0, rows, chunk):
             r1 = min(r0 + chunk, rows)
-            o = (bf16_rows(opath, ooff, k, r0, r1) if tgguf is None
-                 else tgguf.rows(tname, row_off + r0, row_off + r1)[0])
+            if tgguf is None:
+                o = bf16_rows(opath, ooff, k, r0, r1) if gather is None else gather[r0:r1]
+                if kperm is not None:
+                    assert kperm.size == k, f"{role}: k perm covers {kperm.size}, not {k}"
+                    o = o[:, kperm]
+            else:
+                o = tgguf.rows(tname, base + r0, base + r1)[0]
             if side == "awq":
+                # Module-local: the AWQ release keeps each module's rows in the checkpoint's own
+                # order, so only the gguf side needs the fusion base.
                 a, st = awq.cols(apath, r0, r1)
             else:
-                a, st = gguf.rows(gname, row_off + r0, row_off + r1)
+                a, st = gguf.rows(gname, base + r0, base + r1)
             if o.shape != a.shape:
                 raise SystemExit(f"{role} L{layer} {side}: truth {o.shape} vs candidate {a.shape} "
                                  "- the two files disagree about this tensor's shape")
             acc.add(o, a, st)
         res.append(acc.finish())
-        row_off += nrows
     return res
 
 
@@ -566,6 +666,7 @@ def main():
     ap.add_argument("--chunk", type=int, default=512)
     args = ap.parse_args()
     args.chunk -= args.chunk % 8
+    read_layout(args.orig)
     orig = st_index(args.orig)
     awq = Awq(st_index(args.awq))
     gguf = Gguf(args.gguf)

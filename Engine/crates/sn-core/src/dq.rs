@@ -229,7 +229,21 @@ pub fn q4ag_encode(src: &[f32], dst: &mut [u8]) -> f32 {
         lo = 0.0;
         hi = 0.0;
     }
-    let scale = f16_round((hi - lo) / 15.0);
+    let mut scale = f16_round((hi - lo) / 15.0);
+    // The levels this format can express are `{(q - zp) * scale}` with a 4-bit code and an *unsigned
+    // integer* zero point, so the run of 16 levels is anchored on the lattice of multiples of
+    // `scale` and its top is at most `15 * scale`. Min-max's ideal step, span / 15, is therefore not
+    // always representable: any block whose maximum is positive needs a slightly larger step to fit
+    // at all (`hi <= 15.5 * scale`), and using a step that is too small silently pushes the top codes
+    // against the clamp - up to a whole step of error, and 3.7 % of a real checkpoint's elements past
+    // half a step. Rounding the step *up* (never down, which would clip) fixes it: with the zero point
+    // chosen as below, every element then lands within half a step by construction.
+    let mut guard = 0u32;
+    while hi - lo.min(0.0) > 14.5 * scale && guard < 4096 {
+        scale = f16_to_f32(f32_to_f16(scale) + 1);
+        guard += 1;
+    }
+    let _ = guard;
     dst[Q4AG_SCALE..Q4AG_SCALE + 2].copy_from_slice(&f32_to_f16(scale).to_le_bytes());
     dst[Q4AG_QS..Q4AG_QS + Q4AG_BLOCK / 2].fill(0);
     if scale == 0.0 {
@@ -238,12 +252,22 @@ pub fn q4ag_encode(src: &[f32], dst: &mut [u8]) -> f32 {
         dst[Q4AG_ZP] = 0;
         return src.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
     }
-    // zp = round(-lo / s) clamped into the unsigned range; q = round(w / s) + zp, also clamped.
-    let zpf = (lo / -scale).round().clamp(0.0, 15.0);
-    let zp = zpf as u8;
+    // The grid this format can represent is `{ (q - zp) * s }` with an *integer* zp: a code and the
+    // zero point are the only facts the decoder has. Deriving the code from an unrounded `zpf` while
+    // storing the rounded `zp` put the two on different origins and left up to half a step of
+    // permanent offset on every element (3.7 % of a real block landed beyond half a step, worst
+    // 0.654 - which is what the G1 gate measured as 97.5 % instead of 99.9 %). With `zp` an integer,
+    // `round(v / s) + zp` is exactly `round(v / s + zp)`, so every element is within half a step.
+    // `-zp * scale` is where the run of levels starts. Rounding `lo` to a multiple of the step keeps
+    // the run's bottom within half a step of the block's minimum, and the loop above keeps the top
+    // within reach; an unsigned zero point can only anchor the run at or below zero, which is the
+    // format's one real geometric constraint (a block far from zero with a tiny span cannot be
+    // represented at 4 bits, and `worst` says so rather than hiding it).
+    let zp = (lo / -scale).round().clamp(0.0, 255.0) as u8;
+    debug_assert!(zp == 0 || (lo / -scale - zp as f32).abs() <= 0.5);
     let mut worst = 0f32;
     for (i, &v) in src.iter().enumerate() {
-        let q = ((v / scale).round() + zpf).round().clamp(0.0, 15.0) as u8;
+        let q = ((v / scale).round() + zp as f32).round().clamp(0.0, 15.0) as u8;
         if i & 1 == 0 {
             dst[Q4AG_QS + i / 2] = q;
         } else {
@@ -1137,5 +1161,59 @@ mod tests {
             assert!((r - v).abs() <= v.abs() * 5e-4 + 6e-8, "{v} -> {r}");
             assert_eq!(f16_round(r).to_bits(), r.to_bits(), "{v} not idempotent");
         }
+    }
+}
+
+#[cfg(test)]
+mod roundtrip_tests {
+    use super::*;
+
+    /// `q4ag_encode` must round to nearest: every element of a block has to land within half a step
+    /// of its own lattice point, and `Tools/orig-audit.py`'s G1 gate measures exactly that. If this
+    /// ever fails, the 97.5 % (not 99.9 %) half-step fraction the gate reports is ours.
+    #[test]
+    fn q4ag_encode_rounds_to_nearest_within_half_a_step() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed as f64 / u64::MAX as f64) * 2.0 - 1.0
+        };
+        let mut over = 0usize;
+        let mut total = 0usize;
+        let mut worst = 0.0f32;
+        for t in 0..2000u32 {
+            let mut blk = [0f32; Q4AG_BLOCK];
+            for (i, v) in blk.iter_mut().enumerate() {
+                // Mixed distributions, including degenerate (all equal) and tiny-span blocks.
+                *v = match t % 4 {
+                    0 => (i as f64 * 0.017).sin() as f32 * rnd() as f32,
+                    1 => rnd() as f32,
+                    2 => (rnd() as f32 - 0.5) * 1e-4,
+                    _ => if i % 7 == 0 { 12.0 } else { 0.5 },
+                };
+            }
+            let mut dst = [0u8; Q4AG_BYTES];
+            q4ag_encode(&blk, &mut dst);
+            let (s, zp) = q4ag_scale_zp(&dst);
+            assert!(s > 0.0 || blk.iter().all(|v| *v == blk[0]), "zero scale on a varied block");
+            if s <= 0.0 {
+                continue;
+            }
+            let mut out = [0f32; Q4AG_BLOCK];
+            q4ag_dequant(&dst, &mut out);
+            for (v, q) in blk.iter().zip(&out) {
+                let e = (v - q).abs() / s;
+                total += 1;
+                worst = worst.max(e);
+                if e > 0.5 + 1e-3 {
+                    over += 1;
+                }
+            }
+        }
+        eprintln!("blocks 2000, elements {total}, over half a step: {over} ({:.3} %), worst {worst:.4} steps",
+                  100.0 * over as f64 / total as f64);
+        assert!(over == 0, "{over} of {total} elements sit more than half a step from the lattice");
     }
 }
