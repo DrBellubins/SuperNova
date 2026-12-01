@@ -1946,9 +1946,10 @@ so the arithmetic is not in question.
 **The two halves of the gate disagree, and the reason is the loop.** Perplexity moves by +0.085
 nats/token (+9 %) — statistically the model is almost the same model — while the argmax moves on one
 position in five. Of the 265 argmax disagreements, **261 keep the reference's top‑1 inside the top 16**:
-the distribution is intact, the *chain* changes. This architecture executes 32 layers out of 4 physical
-blocks, so a 1e‑3 relative weight difference is re-applied several times per token and greedy decoding
-then compounds every divergence. Measured across four encodings, agreement falls roughly linearly with
+the distribution is intact, the *chain* changes. `sn dump --plan` reports **57 executions per token
+(56 trunk + 1 MTP) over 33 physical blocks** — loop `[4,28)` run twice, i.e. 24 extra visits — so a
+1e‑3 relative weight difference is re-applied on each re-entry and greedy decoding then compounds
+every divergence. Measured across four encodings, agreement falls roughly linearly with
 how many tensors move (all FFN only: 86.7 %; + attention and embeddings kept: 85.2 %; everything:
 80.8 %) while CE stays within 0.1 nats. **99 % greedy stability is therefore not reachable by
 re-encoding at 4.19 bpw** — it is not a defect to tune out, it is the noise floor of *any* re‑quantisation
