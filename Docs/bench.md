@@ -1909,3 +1909,88 @@ emitting near-uniform distributions is an artifact, not a gate. The `openai-chec
 a pass for the same reason. What is frozen instead is the bridge: `awq_bridge`'s row-equality test now
 covers the GDN V-region rows (a value row of `in_proj_qkv`, a row of the fused `in_proj_z` half) and
 compares them to the checkpoint's permuted rows to the bit.
+
+## 12. A uniform `q4_ag128` build of the *reference* model — decision memo (2026‑12‑01)
+
+§11 ended with the vendor's AWQ checkpoint unusable but the encoding 35 % faster. This section answers
+the question that actually matters for the default build: **can we re-encode the model we already trust
+onto the one fast encoding and ship it?** Not the vendor's weights — ours, through `sn convert requant
+--roles '*' --only-quantised` (`sn-core::splice`), which dequantises every block-quantised tensor in a
+GGUF and re-encodes it as `q4_ag128` (67‑byte blocks, 4.1875 bpw). No AWQ dependency, no vendor release
+risk, one element type, no mixed Q4_K/Q6_K.
+
+Input: `SenseNova-Loop-9B-Q4_K_M.gguf` (5,818,631,072 B). Output:
+`Engine/target/q4ag/SenseNova-Loop-9B-q4ag.gguf` (**4,841,423,776 B, −16.8 %**). 210 tensors
+re-encoded, 280 left: the f32 norms/vectors, and every role whose contiguous extent is not a whole
+number of 128‑element blocks (`ssm_conv1d` extent 4, `ssm_a`/`ssm_dt` 32, `hc_*_fn.bias` 8 — reported
+by the tool, not silently skipped). Sweep takes 61 s. Our encoder is plain min‑max per 128‑block (no
+imatrix): mean block error 1.98e‑3…3.97e‑3, worst 7.63e‑2 across the sweep.
+
+### 12.1 Coherence gate — the CE half passes, the greedy-stability half does not
+
+`sn score` over the 1 378-position corpus (`Docs/golden-awq/score/*` + `Docs/golden/tokens/p*`),
+against the frozen scores of the reference file:
+
+| | Q4_K_M (current default) | all-`q4_ag128` | keep `output`+`token_embd` | + keep attention |
+|---|---|---|---|---|
+| image | 5.819 GB | **4.841 GB** | 5.183 GB | 5.412 GB |
+| mean CE (gate < 4) | 2.2795 | **2.3646** | 2.3563 | 2.3421 |
+| perplexity | 9.771 | 10.640 | 10.551 | 10.403 |
+| greedy top-1 (gate ≥ 99 %) | — | **80.8 %** | 82.4 % | 85.2 % |
+| top-16 overlap | — | 79.5 % | 80.1 % | 83.4 % |
+| bytes/token (§12.2 A/B) | 8.242 GB | 6.903 GB | — | — |
+
+`sn run --ref-tokens 5` on the new image: worst logits NMSE **2.040e‑10** — GPU against the CPU oracle,
+so the arithmetic is not in question.
+
+**The two halves of the gate disagree, and the reason is the loop.** Perplexity moves by +0.085
+nats/token (+9 %) — statistically the model is almost the same model — while the argmax moves on one
+position in five. Of the 265 argmax disagreements, **261 keep the reference's top‑1 inside the top 16**:
+the distribution is intact, the *chain* changes. This architecture executes 32 layers out of 4 physical
+blocks, so a 1e‑3 relative weight difference is re-applied several times per token and greedy decoding
+then compounds every divergence. Measured across four encodings, agreement falls roughly linearly with
+how many tensors move (all FFN only: 86.7 %; + attention and embeddings kept: 85.2 %; everything:
+80.8 %) while CE stays within 0.1 nats. **99 % greedy stability is therefore not reachable by
+re-encoding at 4.19 bpw** — it is not a defect to tune out, it is the noise floor of *any* re‑quantisation
+of this model (a byte-identical spliced copy is 100.0 %, so the floor is zero noise, not 4‑bit noise).
+
+### 12.2 Throughput — the reason to want this
+
+`Tools/quant-ab.py Q4_K_M q4_ag --reps 150 --rounds 5`, `phase9-prompt.ids`, `--ctx 2048 --draft 0`:
+
+```
+bytes/token   8.242 GB -> 6.903 GB   (-1.339 GB)
+median step   64.667 ms -> 46.930 ms    =  +37.79 % t/s   (15.46 -> 21.31 t/s)
+per-round deltas -18.00 -18.43 -17.96 -16.11 -16.80 ms     (5/5 negative)
+byte model at 215 GB/s predicts -6.230 ms; measured/predicted 2.88; marginal bandwidth 74.6 GB/s
+```
+
+The biggest decode win measured in this project, and the same lesson a third time: the byte model
+predicts a sixth of it. What `q4_ag128` actually buys is fewer bytes *and* cheaper decode per weight
+(`Docs/awq-plan.md` §12D).
+
+### 12.3 Decision
+
+**Recommendation: Q4_K_M stays the default.** Not because `q4_ag128` is slow — it is 38 % faster and
+17 % smaller — but because the phase gate the operator set (CE < 4 **and** 99 % greedy stability against
+the current image) cannot be met by any re-encoding at this bit rate, and the golden corpus, the
+`--ref-tokens` continuity and every frozen continuation in `Docs/golden/` are keyed to greedy stability.
+The honest framing of the choice for whoever picks this up: **it is not quality versus speed, it is
+"speed for a re-frozen corpus" versus "continuity".**
+
+What would make the change worth taking, in order of cost:
+1. **Accept it and re-freeze** (hours, not days: the corpus inputs are already token ids). Quality is
+   +9 % perplexity, decode +38 %, one element type instead of three, 0.96 GiB of VRAM back for caches.
+   `Docs/golden/` and `chat-check.py` expectations would be regenerated from the new image; `sn score
+   --against` keeps the old JSON so the delta stays visible.
+2. **Pay for a better encoder.** Our min-max quantiser is the weak link, not the format: an
+   imatrix/activation-aware calibration (what real AWQ adds) needs the unquantized `SenseNova-Loop-9B`
+   (~18 GB, not on this machine) and a calibration pass, then the same sweep should hold more of the
+   19 % of argmaxes we are losing. That is the only path I see to 99 %.
+3. **Mixed encoding at a boundary we choose deliberately** — e.g. keep `q6_k` on `output.weight` /
+   `token_embd` (measured: +1.6 points of agreement for 0.34 GB, ppl −0.09) — useful if the goal shifts
+   from default-build to, say, a VRAM-constrained build where the trunk can afford 4.19 bpw.
+
+Not recommended: shipping the all-`q4_ag128` image while keeping the Q4_K_M golden corpus. It would
+pass the CE gate and fail the stability gate, and a suite that is red on the default path is worth more
+than 38 %.

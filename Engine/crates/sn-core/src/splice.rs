@@ -43,15 +43,32 @@ pub fn matches(pattern: &str, name: &str) -> bool {
     p[i..].iter().all(|c| *c == '*')
 }
 
+/// Options for [`requant`].
+#[derive(Default)]
+pub struct Options<'a> {
+    /// Name patterns to re-encode.
+    pub patterns: &'a [String],
+    /// Patterns to leave alone even when `patterns` matches — the mixed-encoding knob, e.g. keep
+    /// `q6_k` on the roles where 4.19 bpw costs too much coherence.
+    pub keep: &'a [String],
+    /// Sweep mode: touch only block-quantised tensors (f32 / f16 / bf16 pass through), and report a
+    /// quantised tensor whose contiguous extent is not a whole number of 128-element blocks in
+    /// `Report.skipped` instead of failing the run. With `--roles '*'` that is a fact about a few
+    /// small roles, not an error the caller has to work around.
+    pub only_quantised: bool,
+}
+
 /// Re-encode the matched roles as `q4_ag128` (dequantise the base's bytes, encode them again). The
 /// other half of the same instrument: it puts a *known* amount of quantisation noise into named roles
 /// of a model that works, which is how you tell "this checkpoint's weights are different" apart from
-/// "this model cannot tolerate any re-quantisation". `Report.replaced` carries the encoder's own
-/// worst-case error per tensor, so the comparison is quantitative rather than a perplexity guess.
-pub fn requant(base: &Path, patterns: &[String], out: &Path, alignment: u64) -> Result<Report> {
+/// "this model cannot tolerate any re-quantisation". It is also how you build a uniform-`q4_ag128`
+/// image out of a GGUF that is already known good (`Docs/bench.md` §12). `Report.replaced` carries the
+/// encoder's own mean and worst block error per tensor, so the comparison is quantitative.
+pub fn requant(base: &Path, opts: &Options, out: &Path, alignment: u64) -> Result<Report> {
     use crate::dq::{q4ag_encode, Mat, Q4AG_BLOCK, Q4AG_BYTES};
     use crate::qtypes::ty;
     let a = Gguf::open(base)?;
+    let plain = |t: u32| matches!(t, ty::F32 | ty::F16 | ty::BF16);
     let mut rep = Report::default();
     let mut w = Writer::create(out, alignment)?;
     for (k, v) in a.kv() {
@@ -59,18 +76,23 @@ pub fn requant(base: &Path, patterns: &[String], out: &Path, alignment: u64) -> 
     }
     let mut plan: Vec<(usize, bool, &crate::gguf::TensorInfo)> = Vec::new();
     for t in a.tensors() {
-        let hit = patterns.iter().any(|p| matches(p, &t.name));
-        if hit {
+        let want = patterns_match(opts.patterns, &t.name) && !patterns_match(opts.keep, &t.name);
+        let hit = want && !(opts.only_quantised && plain(t.ty));
+        let blocks_ok = t.ne[0] % Q4AG_BLOCK as u64 == 0;
+        if want && !blocks_ok {
             require!(
-                t.ne[0] % Q4AG_BLOCK as u64 == 0,
+                opts.only_quantised,
                 Error::msg(format!(
-                    "requant: {} has a contiguous extent of {}, which is not a whole number of                      128-element blocks",
+                    "requant: {} has a contiguous extent of {}, which is not a whole number of \
+                     128-element blocks",
                     t.name, t.ne[0]
                 ))
             );
+            rep.skipped.push(format!("{}: extent {} is not a whole number of blocks", t.name, t.ne[0]));
         }
-        let idx = w.reserve(&t.name, &t.ne, t.n_dims, if hit { ty::Q4_AG128 } else { t.ty })?;
-        plan.push((idx, hit, t));
+        let do_it = hit && blocks_ok;
+        let idx = w.reserve(&t.name, &t.ne, t.n_dims, if do_it { ty::Q4_AG128 } else { t.ty })?;
+        plan.push((idx, do_it, t));
     }
     w.finish_header()?;
     for (idx, hit, t) in plan {
@@ -82,21 +104,33 @@ pub fn requant(base: &Path, patterns: &[String], out: &Path, alignment: u64) -> 
         let m = Mat::by_name(&a, &t.name)?;
         let (mut row, mut blk) = (vec![0.0f32; m.ne0], vec![0u8; Q4AG_BYTES]);
         let mut bytes = Vec::with_capacity(m.ne0 / Q4AG_BLOCK * Q4AG_BYTES * m.ne1);
-        let mut worst = 0.0f32;
+        let (mut worst, mut sum, mut n_blk) = (0.0f32, 0.0f64, 0usize);
         for j in 0..m.ne1 {
             m.dequant_row(j, &mut row);
             for b in 0..m.ne0 / Q4AG_BLOCK {
                 let e = q4ag_encode(&row[b * Q4AG_BLOCK..][..Q4AG_BLOCK], &mut blk);
                 worst = worst.max(e);
+                sum += f64::from(e);
+                n_blk += 1;
                 bytes.extend_from_slice(&blk);
             }
         }
         w.write_at(idx, &bytes)?;
-        rep.replaced.push(format!("{} (worst block error {worst:.3e})", t.name));
+        rep.replaced.push(format!(
+            "{:<34} {} -> q4_ag128   mean block error {:.3e}  worst {:.3e}",
+            t.name,
+            crate::qtypes::name(t.ty),
+            sum / n_blk as f64,
+            worst
+        ));
     }
     w.finish()?;
     rep.out_bytes = std::fs::metadata(out)?.len();
     Ok(rep)
+}
+
+fn patterns_match(patterns: &[String], name: &str) -> bool {
+    patterns.iter().any(|p| matches(p, name))
 }
 
 #[derive(Debug, Default)]
@@ -108,6 +142,9 @@ pub struct Report {
     /// Patterns that matched nothing — almost always a typo, and it would otherwise report a clean
     /// run that changed nothing.
     pub unmatched: Vec<String>,
+    /// What a sweep left on its existing encoding (not block-quantised, or an extent that is not a
+    /// whole number of blocks). Reported so a sweep's coverage is visible, not silent.
+    pub skipped: Vec<String>,
     pub out_bytes: u64,
 }
 

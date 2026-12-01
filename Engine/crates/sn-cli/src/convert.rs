@@ -20,7 +20,7 @@ pub fn cmd_convert(
         return cmd_splice(opt_val, flag);
     }
     if sub == "requant" {
-        return cmd_requant(opt_val);
+        return cmd_requant(opt_val, flag);
     }
     if sub != "hf" {
         return Ok("sn convert hf --in <checkpoint-dir> --out <image.gguf> \
@@ -166,23 +166,48 @@ fn cmd_splice(opt_val: &impl Fn(&str) -> Option<String>, _flag: &impl Fn(&str) -
 }
 
 /// `sn convert requant` — same instrument, other question: put a known amount of quantisation noise
-/// into named roles. See `sn_core::splice::requant`.
-fn cmd_requant(opt_val: &impl Fn(&str) -> Option<String>) -> Result<String> {
+/// into named roles, or sweep a whole trusted file onto one encoding. See `sn_core::splice::requant`.
+fn cmd_requant(
+    opt_val: &impl Fn(&str) -> Option<String>,
+    flag: &impl Fn(&str) -> bool,
+) -> Result<String> {
     let (base, out) = (
         opt_val("--base").ok_or_else(|| sn_core::Error::msg("convert requant needs --base"))?,
         opt_val("--out").ok_or_else(|| sn_core::Error::msg("convert requant needs --out"))?,
     );
-    let patterns: Vec<String> = opt_val("--roles")
-        .unwrap_or_default()
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let list = |k: &str| -> Vec<String> {
+        opt_val(k)
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let patterns = list("--roles");
     require!(!patterns.is_empty(), sn_core::Error::msg("--roles wants at least one name pattern"));
-    let rep = sn_core::splice::requant(std::path::Path::new(&base), &patterns, std::path::Path::new(&out), 32)?;
-    let mut s = format!("requant: {} kept, {} re-encoded -> {}\n", rep.kept, rep.replaced.len(), out);
-    for n in rep.replaced.iter().take(8) {
-        s.push_str(&format!("  {n}\n"));
+    let opts = sn_core::splice::Options {
+        patterns: &patterns,
+        keep: &list("--keep"),
+        only_quantised: flag("--only-quantised"),
+    };
+    let rep = sn_core::splice::requant(std::path::Path::new(&base), &opts, std::path::Path::new(&out), 32)?;
+    let mut s = format!(
+        "requant: {} re-encoded, {} left as they were -> {} bytes\n",
+        rep.replaced.len(),
+        rep.kept,
+        rep.out_bytes
+    );
+    for r in &rep.replaced {
+        s.push_str(&format!("  {r}\n"));
+    }
+    for r in rep.skipped.iter().take(12) {
+        s.push_str(&format!("  skipped {r}\n"));
+    }
+    if rep.skipped.len() > 12 {
+        s.push_str(&format!("  ... and {} more skipped\n", rep.skipped.len() - 12));
+    }
+    for p in &rep.unmatched {
+        s.push_str(&format!("  ! pattern matched nothing: {p}\n"));
     }
     Ok(s)
 }
