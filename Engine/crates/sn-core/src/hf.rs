@@ -959,6 +959,14 @@ fn repack_widen(dtype: &str, parts: &[&[u8]], dst: &mut [u8]) -> Result<()> {
 /// scale factors is self-consistent only if the matching norm is read the same way, so this table is
 /// part of the numeric contract, not a detail.
 fn norm_job(src: &str, dtype: &str, role: &str) -> Job {
+    // Experiment switch for the AWQ bridge (`SN_NORM_RULE=verbatim|negate`): the reference runtime
+    // for this checkpoint (LightLLM `sensenova_loop`) loads norm weights verbatim and multiplies by
+    // them, so `verbatim` is the third candidate convention alongside the reference file's two.
+    match std::env::var("SN_NORM_RULE").as_deref() {
+        Ok("verbatim") => return Job::Widen { parts: vec![src.to_string()], dtype: dtype.to_string() },
+        Ok("negate") => return Job::WidenNegate { src: src.to_string(), dtype: dtype.to_string() },
+        _ => {}
+    }
     if role.contains("post_attention") {
         Job::WidenNegate { src: src.to_string(), dtype: dtype.to_string() }
     } else {

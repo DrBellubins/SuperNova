@@ -952,8 +952,12 @@ checkpoint's weights?** It is the checkpoint's weights. Measured, with the contr
   (checkpoint values ≈ −0.897, reference ≈ +0.894); `attn_q_norm` = `checkpoint + 1` to **0.00000**;
   `attn_norm` = `+1` exactly at L0 (residual 0.4 %) but with per-layer scale factors elsewhere
   (best-fit 0.48 / 0.76 / 0.92 at L3/L7/L20, correlation 0.99); `output_norm` = `+1` to 1.6 %.
-  `norm_job` now encodes the two conventions. **It does not fix the model** (ppl 2.41·10⁶, unchanged
-  within noise) — one family of the pairing is right now, the rest of the discrepancy is not norms.
+  `norm_job` now encodes the two conventions, with `SN_NORM_RULE=verbatim|negate` as an experiment
+  switch. **None of the three conventions fixes the model**: reference-style (`+1` / negate by family)
+  2.41·10⁶, **verbatim** (what LightLLM's `sensenova_loop` does — `norm_weight.py` `copy_`s the tensor
+  and `mhc/pre_norm.py` multiplies by it directly, no shift, no sign flip) **7.04·10⁵** — measurably
+  the least wrong of the three, still catastrophic. One family of the pairing is now read the
+  reference's way; the rest of the discrepancy is not norms.
 * **Pairs are the unit, and that is the one useful sign.** Taking the AWQ FFN *alone* is 34 232;
   taking the AWQ FFN **with** its `post_attention_norm` is **16.7** (65.5 % top-1). The checkpoint's
   branch weights and its branch norm are self-consistent; it is the mixing with the reference file's
