@@ -267,7 +267,7 @@ class Gguf:
 class Accum:
     """Streaming statistics for one (side, row range). O(1) + O(k) + O(n); no [rows, k] survives."""
 
-    def __init__(self, k, group, codes, keep=True):
+    def __init__(self, k, group, codes, keep=True, fit=False):
         self.k, self.group, self.codes, self.keep = k, group, codes, keep
         self.dot = self.aa = self.oo = self.sm = self.sa = 0.0
         self.n = 0
@@ -278,13 +278,27 @@ class Accum:
         self.rnum, self.rden = [], []
         self.err_sum = self.err_n = self.half = self.one = 0
         self.err_max = 0.0
+        self.fit = fit
+        self.fit_sum = self.fit_n = self.fit_half = 0
+        self.fit_max = 0.0
+        self.fit_dev_max = 0.0
         self.floor_sum = self.floor_n = self.floor_half = 0
         self.floor_max = 0.0
 
     def add(self, o, a, step=None):
         """`step` is the artifact's lattice spacing at group resolution [rows, k/group], or None to
         infer it from the block span (an approximation: it is only right when codes 0 and max are
-        both used, which is why AWQ and Q4_K pass the real value instead)."""
+        both used, which is why AWQ and Q4_K pass the real value instead).
+
+        The lattice numbers are measured against the **raw** truth, always. That is what makes G1 of
+        `Docs/custom-quant-plan.md` §4 mean what it says - `is dequant(artifact) a 4-bit rounding of
+        the bf16 truth?` - and it is what makes them comparable to the `floor` control below, which
+        encodes that same raw truth. Measuring after a per-input-channel fit instead (see `--fold-fit`)
+        moves the truth off the grid by an amount proportional to the fit's own noise, so the verdict
+        depends on how much data the accumulator has seen: on a source-native image, where there is no
+        fold to undo, the fitted reading scored 97.34 % while the round-trip proof says every element
+        is within half a step. The fit is a *diagnostic* for a release that really does carry a
+        diagonal (AWQ), never the gate number."""
         oa = o * a
         self.dot += float(oa.sum())
         self.aa += float((a * a).sum())
@@ -303,24 +317,32 @@ class Accum:
         self.rden.append((a * a).sum(axis=1))
         if k % g:
             return
-        # Per-input-channel fit first: if the artifact carries an AWQ fold, the *rescaled* truth is
-        # what has to land on the grid, so fitting first is what makes the verdict fair to the
-        # artifact. A different checkpoint still fails, because the mismatch is per element.
-        if self.keep:
-            kv = self.cnum / np.maximum(self.cden, 1e-30)
-            ofit = o * kv[None, :]
-        else:
-            ofit = o * (self.dot / self.aa)
         blk = a.reshape(rows, k // g, g)
         if step is None:
             step = (blk.max(axis=2) - blk.min(axis=2)) / (self.codes - 1)
         step = np.maximum(step.reshape(rows, k // g), 1e-30)
-        e = np.abs(ofit.reshape(rows, k // g, g) - blk) / step[:, :, None]
+        o3 = o.reshape(rows, k // g, g)
+        e = np.abs(o3 - blk) / step[:, :, None]
         self.err_sum += float(e.sum())
         self.err_n += e.size
         self.err_max = max(self.err_max, float(e.max()))
         self.half += int((e <= 0.5).sum())
         self.one += int((e <= 1.0).sum())
+        if self.fit:
+            # Fold-aware control: undo the best diagonal on the input axis, then re-ask. A release
+            # that really is W*diag(alpha) passes here and fails above; a different checkpoint fails
+            # both. The diagonal is a running estimate over the rows seen so far, so the first chunks
+            # are measured against a partial fit - diagnostic only, and reported with its own name.
+            if self.keep:
+                kv = (self.cnum / np.maximum(self.cden, 1e-30)).reshape(1, k // g, g)
+            else:
+                kv = self.dot / max(self.aa, 1e-30)
+            ef = np.abs(o3 * kv - blk) / step[:, :, None]
+            self.fit_sum += float(ef.sum())
+            self.fit_n += ef.size
+            self.fit_half += int((ef <= 0.5).sum())
+            self.fit_max = max(self.fit_max, float(ef.max()))
+            self.fit_dev_max = max(self.fit_dev_max, float(np.abs(kv - 1.0).max()))
         # control: what a *correct* min-max 4-bit encoding of the truth scores on the same grid
         lo = o.reshape(rows, k // g, g).min(axis=2, keepdims=True)
         hi = o.reshape(rows, k // g, g).max(axis=2, keepdims=True)
@@ -355,6 +377,10 @@ class Accum:
             "err_max": self.err_max,
             "half": self.half / max(self.err_n, 1),
             "one": self.one / max(self.err_n, 1),
+            "fit_mean": self.fit_sum / max(self.fit_n, 1),
+            "fit_max": self.fit_max,
+            "fit_half": self.fit_half / max(self.fit_n, 1),
+            "fit_dev_max": self.fit_dev_max,
             "floor_mean": self.floor_sum / max(self.floor_n, 1),
             "floor_half": self.floor_half / max(self.floor_n, 1),
             "row_rms": np.sqrt(rn) / np.maximum(np.sqrt(rd), 1e-30),
@@ -451,7 +477,7 @@ def source_vrows(role, path, off, n, k):
 
 # ------------------------------------------------------------------------------- the modes
 
-def pair(orig, awq, gguf, sl, layer, role, side, chunk, keep=True, truth=None):
+def pair(orig, awq, gguf, sl, layer, role, side, chunk, keep=True, truth=None, fit=False):
     """Compare one role against the truth for one side; returns [stats per hf part].
 
     The truth is the bf16 source unless `truth = ("gguf", Gguf, slots)` names another GGUF - which is
@@ -499,7 +525,7 @@ def pair(orig, awq, gguf, sl, layer, role, side, chunk, keep=True, truth=None):
         else:
             grp, codes = AWQ_GROUP, 16
         gather = source_vrows(role, opath, ooff, n, k) if tgguf is None else None
-        acc = Accum(k, grp, codes, keep=keep)
+        acc = Accum(k, grp, codes, keep=keep, fit=fit)
         for r0 in range(0, rows, chunk):
             r1 = min(r0 + chunk, rows)
             if tgguf is None:
@@ -562,33 +588,35 @@ def mode_weights(args, orig, awq, gguf, sl):
         print(f"truth = {os.path.basename(args.ref_gguf)} (not the source): the lattice test is applied "
               f"to the candidate against that file. Point it at the same file as --gguf for the null "
               f"control: corr 1.0 and 100 % within half a step, or the instrument is wrong.")
-    print(f"{'L':>3} {'role':<12} {'src':<5} {'corr':>7} {'c|col':>7} {'c|row':>7} {'k_fit':>8} "
-          f"{'col p1/p50/p99':>22} {'logsd':>6} | {'err mean/max':>14} {'<=.5':>6} {'<=1':>6} "
-          f"| {'floor mean':>10} {'<=.5':>6}")
+    if args.fold_fit:
+        print("fold fit ON: the '<=0.5' column reads the truth after undoing a fitted per-input-channel "
+              "diagonal (the AWQ fold). It is a diagnostic, and it is NOT the G1 number - G1 reads that "
+              "column with the flag off.")
+    print(f"{'L':>3} {'role':<12} {'side':<5} {'corr':>7} {'c|col':>7} {'c|row':>7} {'k_fit':>8} "
+          f"{'col p1/p50/p99':>23} {'logsd':>6} | {'rel err':>8} {'err mean/max':>14} {'<=.5':>6} {'<=1':>6} "
+          + (f"{'fit<=.5':>8} {'|dv|':>6} " if args.fold_fit else "")
+          + f"| {'floor mean':>10} {'<=.5':>6}")
     for L in [int(x) for x in args.layers.split(",")]:
         for role in args.roles.split(","):
             for side in args.sides.split(","):
                 for i, s in enumerate(pair(orig, awq, gguf, sl, L, role, side, args.chunk,
-                                           truth=truth)):
+                                           truth=truth, fit=args.fold_fit)):
                     if s is None:
                         print(f"{L:>3} {role:<12} {side:<5} -- no tensor --")
                         continue
                     parts = ROLES[role][1]
                     tag = f"{role}:{parts[i][0].split('.')[-1]}" if len(parts) > 1 else role
-                    if s["col"] is None:
-                        print(f"{L:>3} {tag:<12} {side:<5} {s['corr']:>7.4f} {s['corr_col']:>8.4f} "
-                              f"{s['corr_row']:>8.4f} {s['k_scalar']:>8.4f} {'':>22} {'':>6} "
-                              f"| {s['err_mean']:>6.3f}/"
-                              f"{s['err_max']:>7.1f} {s['half'] * 100:>5.1f}% {s['one'] * 100:>5.1f}%"
-                              f" | {s['floor_mean']:>10.3f} {s['floor_half'] * 100:>5.1f}%")
-                    else:
-                        print(f"{L:>3} {tag:<12} {side:<5} {s['corr']:>7.4f} {s['corr_col']:>8.4f} "
-                              f"{s['corr_row']:>8.4f} {s['k_scalar']:>8.4f} "
-                              f"{s['col_p1']:>6.3f}/{s['col_med']:>6.3f}/"
-                              f"{s['col_p99']:>6.3f} {s['col_logsd']:>6.3f} | {s['err_mean']:>6.3f}/"
-                              f"{s['err_max']:>7.1f} {s['half'] * 100:>5.1f}% "
-                              f"{s['one'] * 100:>5.1f}% | {s['floor_mean']:>10.3f} "
-                              f"{s['floor_half'] * 100:>5.1f}%")
+                    fit = (f"{s['fit_half'] * 100:>7.1f}% {s['fit_dev_max']:>6.3f} "
+                           if args.fold_fit else "")
+                    # The per-channel fit vector is only worth its columns when they were kept; the
+                    # lattice verdict columns are printed either way.
+                    cols = (f"{s['col_p1']:>7.3f}/{s['col_med']:>7.3f}/{s['col_p99']:>7.3f} "
+                            f"{s['col_logsd']:>6.3f}" if s["col"] is not None else " " * 30)
+                    print(f"{L:>3} {tag:<12} {side:<5} {s['corr']:>7.4f} {s['corr_col']:>8.4f} "
+                          f"{s['corr_row']:>8.4f} {s['k_scalar']:>8.4f} {cols} "
+                          f"| {100.0 * s['rel_raw']:>7.3f}% {s['err_mean']:>6.3f}/{s['err_max']:>7.1f} "
+                          f"{s['half'] * 100:>5.1f}% {s['one'] * 100:>5.1f}% {fit}"
+                          f"| {s['floor_mean']:>10.3f} {s['floor_half'] * 100:>5.1f}%")
 
 
 def mode_norms(args, orig, awq, gguf, sl):
@@ -660,12 +688,19 @@ def main():
     ap.add_argument("--ref-gguf", default="",
                     help="use another GGUF as the truth instead of the bf16 source (G1 in "
                     "Docs/custom-quant-plan.md; identical to --gguf for the null control)")
-    ap.add_argument("--roles", default="gate,up,down,q_proj,o_proj")
+    ap.add_argument("--fold-fit", action="store_true",
+                    help="additionally measure the lattice error after undoing a fitted per-input-channel "
+                    "diagonal, i.e. the reading that is fair to a release carrying an AWQ fold. Off by "
+                    "default: G1 reads the raw-truth number (see Accum.add).")
+    ap.add_argument("--roles", default="gate,up,down,q_proj,o_proj",
+                    help="comma-separated role names from ROLES, or '*' for all of them")
     ap.add_argument("--sides", default="awq,gguf")
     ap.add_argument("--layers", default="0,3,20")
     ap.add_argument("--chunk", type=int, default=512)
     args = ap.parse_args()
     args.chunk -= args.chunk % 8
+    if args.roles == "*":
+        args.roles = ",".join(ROLES)
     read_layout(args.orig)
     orig = st_index(args.orig)
     awq = Awq(st_index(args.awq))

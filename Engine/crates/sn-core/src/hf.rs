@@ -62,6 +62,45 @@ pub enum NormRule {
     Plus1,
 }
 
+/// Which rung of the encoder ladder (`Docs/custom-quant-plan.md` §2) a self-quantizing job uses.
+/// Only the two rungs D4 scheduled exist: E0 min-max, and E1, the per-block MSE clip search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Encoder {
+    /// E0: scale and zero point from the block's own min/max.
+    #[default]
+    MinMax,
+    /// E1: grid-search how far short of each end the run of 16 levels stops, and keep the candidate
+    /// with the smallest sum of squared errors. The payload is the grid size per axis
+    /// (0 = `dq::CLIP_STEPS`).
+    Clip(usize),
+}
+
+impl Encoder {
+    /// The argument `dq::q4ag_encode_clip` wants, i.e. the grid size per axis; `0` means “use the
+    /// default”, and only [`Encoder::MinMax`] means “do not search at all”. Conflating the two is a
+    /// defect that a byte-for-byte comparison of a clipped image against a min-max image catches -
+    /// the first build of one came out identical, because `Clip(0)` asked for a grid of zero size.
+    pub fn clip_steps(&self) -> usize {
+        match self {
+            Encoder::MinMax => 0,
+            Encoder::Clip(0) => crate::dq::CLIP_STEPS,
+            Encoder::Clip(n) => *n,
+        }
+    }
+    /// G0's bound, in units of the block's own lattice step: the worst error this encoder can make by
+    /// construction, with the plan's 2x margin. E0's is half a step; E1 may put an outlier a whole
+    /// clip (up to `CLIP_MAX` of the block's span = `15 x CLIP_MAX` steps) beyond the run's end. A
+    /// weaker bound for E1 is the honest statement of what it does - it trades a bounded number of
+    /// steps for a smaller error on the other 127 elements - and exceeding it is still a packing or
+    /// dtype bug, which is what G0 is for.
+    pub fn g0_bound_steps(&self) -> f32 {
+        match self {
+            Encoder::MinMax => 1.0,
+            Encoder::Clip(_) => 2.0 * (0.5 + 15.0 * crate::dq::CLIP_MAX),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     pub mtp: MtpQuant,
@@ -81,6 +120,8 @@ pub struct Options {
     /// 2 MiB of blocks out - the two `[248320, 4096]` tensors are 2.03 GiB each, so streaming is not
     /// an optimisation here, it is the requirement (§1.1's ≤ 2 GB RSS budget).
     pub chunk_rows: usize,
+    /// The encoder rung for `Job::Quantize`; see [`Encoder`].
+    pub encoder: Encoder,
 }
 
 impl Default for Options {
@@ -93,6 +134,7 @@ impl Default for Options {
             quant_names: std::collections::BTreeSet::new(),
             norm: NormRule::default(),
             chunk_rows: 0,
+            encoder: Encoder::default(),
         }
     }
 }
@@ -1352,6 +1394,13 @@ pub struct QuantStat {
     /// these values cannot exceed (G0 of `Docs/custom-quant-plan.md` §4), because the worst error a
     /// min-max fit makes is half its own step and no step here is wider than the widest.
     pub max_scale: f32,
+    /// The same worst error measured **in the block's own lattice steps**, which is the unit G0 and
+    /// G1 are stated in and the only unit that compares two encoders (or two formats) honestly: a
+    /// step is a different absolute distance per block. E0 measures 0.5 here by construction; the
+    /// round-trip test in `dq` pins that, and this field is the same fact measured on real data.
+    pub worst_steps: f32,
+    /// The bound [`Encoder::g0_bound_steps`] the encoder that produced this stat is held to.
+    pub g0_bound: f32,
     pub ms: f64,
 }
 
@@ -1359,7 +1408,7 @@ impl QuantStat {
     /// G0: did the encoder stay inside the arithmetic it is allowed? A failure is a packing or dtype
     /// bug, never a quality opinion.
     pub fn within_bound(&self) -> bool {
-        self.worst_err <= 2.0 * self.max_scale + f32::EPSILON
+        self.worst_steps <= self.g0_bound + f32::EPSILON
     }
 }
 
@@ -1404,6 +1453,19 @@ fn widen_f32(dtype: &str, src: &[u8], dst: &mut [f32]) -> Result<()> {
     Ok(())
 }
 
+/// What a streaming self-quantizing job streams and with which encoder. Bundled because the encoder
+/// rung and the chunk size are both job configuration, and passing them as separate parameters pushed
+/// `quantise_stream` past a readable number of arguments.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamCfg {
+    /// Rows per chunk.
+    pub chunk: usize,
+    /// 0 = min-max (E0); otherwise the clip grid per axis (E1).
+    pub clip: usize,
+    /// The G0 bound that encoder is held to, in lattice steps.
+    pub g0_bound: f32,
+}
+
 /// Encode one output matrix from its plain sources and write it, chunk by chunk, into `dw`.
 ///
 /// Every destination row is written exactly once: a row permutation that sent two source rows to one
@@ -1415,9 +1477,10 @@ fn quantise_stream(
     spec: &Spec,
     dw: &DataWriter,
     idx: usize,
-    chunk: usize,
+    cfg: StreamCfg,
 ) -> Result<QuantStat> {
     let t0 = std::time::Instant::now();
+    let (chunk, clip, g0_bound) = (cfg.chunk, cfg.clip, cfg.g0_bound);
     let ne1 = spec.ne[1] as usize;
     require!(
         spec.ne[0] as usize % Q4AG_BLOCK == 0,
@@ -1425,6 +1488,7 @@ fn quantise_stream(
     );
     let mut written = vec![false; ne1];
     let (mut blocks, mut sum, mut worst, mut max_scale) = (0u64, 0f64, 0f32, 0f32);
+    let mut worst_steps = 0f32;
     let mut n_off = 0usize;
     for p in parts {
         let ck = ckpt(main, mtp, &p.src)?;
@@ -1468,7 +1532,15 @@ fn quantise_stream(
                 written[d] = true;
                 for b in 0..nb {
                     let sb = if p.kblk_perm.is_empty() { b } else { p.kblk_perm[b] as usize };
-                    let e = crate::dq::q4ag_encode(&row[sb * Q4AG_BLOCK..][..Q4AG_BLOCK], &mut blk);
+                    let e = if clip == 0 {
+                        crate::dq::q4ag_encode(&row[sb * Q4AG_BLOCK..][..Q4AG_BLOCK], &mut blk)
+                    } else {
+                        crate::dq::q4ag_encode_clip(
+                            &row[sb * Q4AG_BLOCK..][..Q4AG_BLOCK],
+                            &mut blk,
+                            clip,
+                        )
+                    };
                     let at = b * Q4AG_BYTES;
                     dst[at..at + Q4AG_BYTES].copy_from_slice(&blk);
                     let sc = crate::dq::f16_to_f32(u16::from_le_bytes([
@@ -1482,6 +1554,9 @@ fn quantise_stream(
                     }
                     if sc > max_scale {
                         max_scale = sc;
+                    }
+                    if sc > 0.0 {
+                        worst_steps = worst_steps.max(e / sc);
                     }
                 }
                 dw.write_chunk_at(idx, (d * row_out) as u64, &dst)?;
@@ -1502,6 +1577,8 @@ fn quantise_stream(
         mean_err: sum / blocks.max(1) as f64,
         worst_err: worst,
         max_scale,
+        worst_steps,
+        g0_bound,
         ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
 }
@@ -2019,6 +2096,8 @@ fn convert_impl(
                         mean_err: 0.0,
                         worst_err: 0.0,
                         max_scale: 0.0,
+                        worst_steps: 0.0,
+                        g0_bound: opts.encoder.g0_bound_steps(),
                         ms: 0.0,
                     })
                     .collect(),
@@ -2100,6 +2179,12 @@ fn convert_impl(
         opts.jobs
     };
     let chunk = opts.rows_per_chunk();
+    // The encoder rung, read once for every worker (`Docs/custom-quant-plan.md` §2).
+    let stream = StreamCfg {
+        chunk,
+        clip: opts.encoder.clip_steps(),
+        g0_bound: opts.encoder.g0_bound_steps(),
+    };
     let specs = Arc::new(specs);
     let main = Arc::new(main);
     let mtp_ckpt = Arc::new(mtp_ckpt);
@@ -2137,7 +2222,7 @@ fn convert_impl(
                             s,
                             &dw,
                             i,
-                            chunk,
+                            stream,
                         )
                         .map(|st| {
                             let bytes = crate::qtypes::bytes_for_n(crate::qtypes::n_elements(&s.ne), s.ty)
@@ -2409,7 +2494,7 @@ mod tests {
             row_perm,
             kblk_perm,
         }];
-        quantise_stream(&parts, &ck, None, &spec(ne), &dw, idx, chunk)?;
+        quantise_stream(&parts, &ck, None, &spec(ne), &dw, idx, StreamCfg { chunk, clip: 0, g0_bound: 1.0 })?;
         drop(dw);
         w.finish().unwrap();
         let g = Gguf::open(img).unwrap();
@@ -2465,6 +2550,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Step E1 must actually be a different encoder. The first clipped image this repository built came
+    /// out **byte-identical** to the min-max one: `Encoder::Clip(0)` asked for a grid of zero size and
+    /// `quantise_stream` read that as “no search”. Nothing else notices - the contract check, the type
+    /// census, the G0 bound all pass for either encoder - so the gate is “the bytes differ”, plus
+    /// “a clipped block reports more than half a step and still inside its own bound”.
+    #[test]
+    fn the_clip_rung_is_not_a_no_op() {
+        assert_eq!(Encoder::MinMax.clip_steps(), 0);
+        assert_eq!(Encoder::Clip(0).clip_steps(), crate::dq::CLIP_STEPS);
+        assert_eq!(Encoder::Clip(4).clip_steps(), 4);
+        assert!(Encoder::Clip(0).g0_bound_steps() > Encoder::MinMax.g0_bound_steps());
+
+        let base = std::env::temp_dir().join(format!("sn-quant-clip-{}", std::process::id()));
+        let (n, k) = (4usize, 512usize);
+        // Inliers spread narrowly with an outlier every 31st element: the shape `Tools/clip-probe.py`
+        // measures as gaining on real blocks (median 15 % of the squared error removed).
+        write_bf16(&base, "w.weight", n, k, |r, c| {
+            // A near-Gaussian block (four uniform terms summed): the shape `Tools/clip-probe.py`
+            // measures a 15 % median squared-error gain on. An earlier version of this test used
+            // “narrow band plus a few far outliers”, where min-max is already near-optimal - see the
+            // matching note in the `dq` clip test.
+            let u = |m: usize| {
+                (((c * 2654435761 + r * 40503 + m * 7919) % 1009) as f32) / 1009.0 - 0.5
+            };
+            (u(1) + u(2) + u(3) + u(4)) * 0.6
+        });
+        let ck = Checkpoint::open(&base).unwrap();
+        let ne = [k as u64, n as u64, 1, 1];
+        let encode = |clip: usize, g0: f32| {
+            let path = base.join(format!("o{clip}.gguf"));
+            let mut w = Writer::create(&path, 32).unwrap();
+            let idx = w.reserve("t", &ne, 2, ty::Q4_AG128).unwrap();
+            w.finish_header().unwrap();
+            let dw = w.data_writer().unwrap();
+            let st = quantise_stream(
+                &[QuantSrc {
+                    src: "w.weight".into(),
+                    dtype: "BF16".into(),
+                    k,
+                    n,
+                    ..Default::default()
+                }],
+                &ck,
+                None,
+                &spec(ne),
+                &dw,
+                idx,
+                StreamCfg {
+                    chunk: 4096,
+                    clip,
+                    g0_bound: g0,
+                },
+            )
+            .unwrap();
+            drop(dw);
+            w.finish().unwrap();
+            (st, std::fs::read(&path).unwrap())
+        };
+        let (a, ab) = encode(0, Encoder::MinMax.g0_bound_steps());
+        let (b, bb) = encode(crate::dq::CLIP_STEPS, Encoder::Clip(0).g0_bound_steps());
+        assert_ne!(a.worst_err, 0.0);
+        // E0 sits at exactly half a step, always; E1 buys the inliers by moving outliers further.
+        assert!(a.worst_steps <= 0.5 + 1e-3, "min-max measured {a:?}");
+        assert!(
+            b.worst_steps > 0.5 + 1e-3,
+            "the clip rung left every block at min-max: {b:?} vs {a:?}"
+        );
+        assert!(b.within_bound(), "{b:?}");
+        assert_eq!(ab.len(), bb.len());
+        let diff = ab.iter().zip(&bb).filter(|(x, y)| x != y).count();
+        eprintln!("min-max vs clip: {diff} differing bytes of {} (of {} blocks)", ab.len(), a.blocks);
+        assert!(diff > 0, "the two encoders wrote the same bytes");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn the_encoder_self_reports_inside_its_own_bound() {
         let base = std::env::temp_dir().join(format!("sn-quant-stat-{}", std::process::id()));
@@ -2483,7 +2643,7 @@ mod tests {
             &spec(ne),
             &dw,
             idx,
-            4096,
+            StreamCfg { chunk: 4096, clip: 0, g0_bound: 1.0 },
         )
         .unwrap();
         assert_eq!(st.blocks, (n * k / Q4AG_BLOCK) as u64);

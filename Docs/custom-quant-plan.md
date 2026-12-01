@@ -7,6 +7,14 @@ at least as good as what we ship today, and make it what `sn` loads when nobody 
 Read `Docs/awq-plan.md` §12G and `Docs/bench.md` §12 first — this plan exists because of those two
 sections and reuses their measurements rather than repeating them.
 
+> **Result (2026-12-02, §10).** The gate ladder ran. G0/G1/G2/G7 pass — the image is a bit-faithful
+> 4-bit encoding of the source (100 % within half a step) and **+33.83 % t/s** with every paired round
+> negative — but **G3 fails: ppl 10.859**, worse than the double-quant image it was meant to replace.
+> At 4.19 bpw the `q4_ag128` lattice is 1.47× coarser than Q4_K's, so removing the double quantisation
+> *added* error. E1 (MSE clip) reduces weight error and makes the model worse (10.964), so it is
+> dropped. Phase 3 (default flip, corpus re-freeze) does not happen; the mixed-build option stays, and
+> G4 (§10.7) says the damage is additive and 64 % of it lives in FFN + attention q/k/v.
+
 ---
 
 ## 0. State of play (measured, 2026-12-01 — do not re-measure these)
@@ -327,3 +335,143 @@ now exists and produces the source-native image: `Engine/target/q4ag-src/SenseNo
   Next step: a no-fit path (`--no-fold-fit`) and re-run; expected ≈ 99.9 %. Self-control of the new
   image against itself is corr 1.0000 / 100 %, so the lattice reader and writer agree bit for bit.
 * Not yet run: G2-G7 (coherence, ppl, throughput). The kill switch (ppl ≤ 10.44) still applies.
+
+---
+
+## 10. Phase 2 result (2026-12-02): the ladder ran, and the kill switch fired
+
+Sequence rows 4 and 6 are done; row 5 is in flight. Every number below is from a run in this session
+(logs under `Engine/target/gates/`, images under `Engine/target/q4ag-src/`).
+
+### 10.1 The ladder became instruments
+
+| new file | what it is |
+|---|---|
+| `Tools/phase2-gates.sh` | §4's ladder as one command: G1 → G2 → G3/G5 → G7 → G8, self-controls first, one log per gate, a summary per image. |
+| `Tools/score-gate.py` | G3 and G5 from one `sn score` pass over the frozen 1378-position corpus (`Docs/golden-awq/score/*.ids` + every prompt in `Docs/golden/expected.tsv`), with the pass rules next to the numbers. Re-produces the reference exactly: 1378 positions, CE 2.2795, ppl 9.771. |
+| `Tools/phase2-ablate.sh` | G4, both directions, per family, with the "nothing matched" null control in both bases. |
+| `Tools/clip-probe.py` | Measures an encoder rung's *own* objective on real checkpoint blocks before any GPU time is spent on it. |
+| `Tools/orig-audit.py` | **The G1 instrument was lying and is fixed.** `Accum.add` rescaled the truth by a per-input-channel LS fit (built to undo an AWQ fold) before measuring the lattice error, so the verdict depended on how much data the accumulator had seen: 97.34 % on a source-native image where the Rust round-trip *proves* every element is within half a step. The lattice numbers are now measured against the raw truth always; `--fold-fit` re-enables the fold-fair reading as a labelled diagnostic; `--roles '*'` works; and a `rel err` column was added, which is the only column that compares two *different formats* honestly (lattice steps cannot - a step is a different distance per block). Regression control: the Q4_K_M release against the source is 99.8-100.0 % within half a step under the fixed instrument, the same verdict as the fitted one, so the fix moved no other artifact's answer. |
+
+### 10.2 Gate results
+
+| gate | E0 (min-max, source-native) | verdict |
+|---|---|---|
+| G0 encoder self-report | 210 tensors, worst block error **0.50 lattice steps** against a bound of 1.0; 0 over | PASS |
+| G1 lattice fidelity vs the bf16 source | **100.0 %** of elements within half a step on every role at L0/L3/L16/L27, worst exactly 0.500 steps, corr 0.9914-0.9946; null control (image vs itself) corr 1.0000 / 100 % | **PASS** (was reported as 97.34 % - the instrument, §10.1) |
+| G2 GPU ≡ CPU oracle | worst logits NMSE **2.202e-10** over 5 positions (gate 1e-9) | PASS |
+| G3 CE / perplexity | CE 2.3850 (+0.1055 nats/token over the reference's 2.2795), **ppl 10.859** - gate ≤ 10.44, and *worse than the double-quant image's 10.640* | **FAIL - the kill switch** |
+| G5 top-16 containment (D1) | 304 argmaxes moved, 298 keep the reference's top-1 inside top-16 = **98.0 %** at a 98.0 % gate | marginal |
+| G7 speed / footprint | **62.240 → 46.508 ms = +33.83 % t/s**, all 5 paired rounds negative (−13.95…−16.40 ms); bytes/token −16.25 %; `sn gpu gemm` 58 checks 0 failing, `sn gpu phase6` 64 checks 0 failing | **PASS** |
+| G4 per-family ablation, both directions | no family costs more than 0.04 nats; costs sum to +0.1077 vs a measured +0.1055 (interaction +0.002) | **PASS**, §10.7 |
+| G8 long context | `p5-loop-pressure` at ctx 8192: top-1 matches the fork's (220, logprob -0.1417) - no divergence. **MTP leg fails**: `--draft 1 --sp-check` errors with `the verify program still has 1 pending launches: ["gemv_q4_ag128_rows"]` - the speculative verify program has no launch for the multi-row `q4_ag128` GEMV (open gap, §10.5) | partial |
+
+G7's `measured / predicted` was again far from 1 (−15.7 ms measured against −6.2 ms predicted from
+1.34 GB/token at 215 GB/s: marginal bandwidth of the differing bytes 85 GB/s), the same finding
+`awq-plan` §12D/§12E report, now on a third artifact. The speed half of this plan is real and is not
+in question.
+
+### 10.3 Why G3 failed: the format, not the double quantisation
+
+G1 says the encoding is a *perfect* 4-bit rounding of the source. It still loses 0.11 nats of
+coherence, because at equal lattice fidelity the lattice itself is coarser than the reference's.
+Relative RMS weight error against the bf16 source (`orig-audit`'s new `rel err` column, L3/L16):
+
+| role | Q4_K_M release | our `q4_ag128` |
+|---|---|---|
+| ffn_gate | 7.14 % | 10.47 % |
+| ffn_down | 1.79 % | 10.53 % |
+| attn_q | 7.17 % | 10.51 % |
+| attn_output | 7.26 % | 10.76 % |
+| attn_qkv_gate | 7.30 % | 10.83 % |
+
+Q4_K spends 4.5 bpw on an f16 super-block scale plus eight 6-bit sub-block scales (one per 32
+elements); `q4_ag128` spends 4.1875 on one f16 scale per 128. At 4.19 bpw that is a 1.47× coarser
+lattice, so **removing the double quantisation added error**: the second loss §0 wanted to remove was
+much the smaller of the two, and the plan's premise ("encode the source instead of Q4_K's output") is
+true but not worth anything at this bit budget. Per §4's own reading of a G3 failure, this plan stops
+here; §12's mixed-build option stays, and §10.5 is the data for it.
+
+### 10.4 E1 (MSE clip search) is dropped by its own gate, and it is instructive
+
+Built (`sn convert quant --encoder clip`, 210 tensors, encode cost ≈ E0's + a factor the plan
+predicted), probed first on real blocks (`clip-probe.py`: the clip grid removes **16 %** of total
+squared error, median 15.6 % per block, and beats a drop-count grid 16 % vs 6.8 %), and it does what
+it claims: G1's `rel err` falls from 10.5 % to 9.8 % while 99.7 % of elements stay within half a step
+(G1 still passes). The model gets **worse**: ppl **10.964** vs E0's 10.859, dCE +0.1151 vs +0.1055,
+containment 97.6 % vs 98.0 %. So §2's rule - "never let the encoder's own reported error be the only
+evidence" - is not a caution, it is the result: on this model at this budget the weight-space error
+and the model's error moved in *opposite* directions, because the outliers MSE happily sacrifices are
+load-bearing. E1 is dropped; **if a mixed build goes ahead, its encoder is E0.** (D4 scheduled E1; this
+is the measurement that answers it, and §2's "a step that does not pay gets dropped" is the rule that
+decides.)
+
+### 10.5 Defects the gates caught, and one they did not
+
+Fixed in this phase:
+
+* `Encoder::Clip(0)` asked for a grid of zero size, so the first "clipped" image came out
+  **byte-identical** to the min-max one. The report, the type census, the contract check and the G0
+  bound all pass for either encoder - only the byte comparison says anything. `Clip(0)` now means the
+  default grid, and `hf::tests::the_clip_rung_is_not_a_no_op` asserts the two rungs write different
+  bytes and that a clipped block reports more than half a step while staying inside its own bound.
+* `orig-audit`'s fitted lattice number (§10.1).
+* My own assumption about what clipping is for: "narrow band plus a couple of far outliers" is *not*
+  where min-max loses (there the outliers land on the end codes for free); a near-Gaussian block is.
+  Both cases are now in the `dq` test with the verdicts attached.
+
+Pre-existing at `18a6d59`, **not** from this work (verified with my changes stashed):
+`sn-core/tests/awq_bridge.rs` is **6/8**, not 8/8 as §9 claims. Both failures are
+`blk.0.ssm_out.weight` row 0 column 128 - the first column of the second k-block, i.e. exactly where
+the V-group `kblk_perm` first applies - with a ~2e-3 mismatch between the image's bytes and the
+checkpoint read through the same table (`repack_awq_gemm`, `hf.rs:1102`), the signature of a
+source-group/destination-group scale or zero-point mix-up surviving the previous phase's fix. The
+source-native path is *not* affected (G1 measures `ssm_out` against the source through the same
+permutation and reports 100 % within half a step), and this plan retires the AWQ path, but §1.2's
+"gate closed on both sides" should not be quoted as green until that test is fixed or removed.
+
+### 10.6 What happens next
+
+* **Phase 3 does not happen**: D2's precondition is G7 *and* G3 green, and G3 is not. No corpus
+  re-freeze, no `paths::resolve_model`, no default flip, no `bench.md` §13 memo.
+* The encoding's speed claim stands on its own (+33.83 %, 5/5 rounds) and applies to any mixed build.
+* G4's bidirectional table is the input to the mixed-build decision: it says which families can carry
+  `q4_ag128` (that is the `A<-family` column, measured against the reference's own rows) and which of
+  our families are actually doing the damage (`B<-family`).
+* If a mixed build is pursued, the encoder is E0 and the remaining quality lever is a *format* one
+  (a finer lattice where it matters), not a better rounding of the same lattice - which is what
+  §12's `requant --roles '<glob>' --keep '<glob>'` knob and `q6_k` are for.
+
+### 10.7 G4, both directions — the damage is additive, and it is concentrated
+
+`Tools/phase2-ablate.sh` with `A` = the Q4_K_M release and `B` = the source-native E0 image; every
+hybrid scored against the **reference's own rows**, so `dCE` is nats/token relative to ppl 9.771
+(`Engine/target/gates/ablate/table.txt`). The whole-image difference is **+0.1055 nats**, and the two
+null controls say the instrument is honest: base + a pattern matching nothing gives **+0.0000** /
+ppl 9.771 / top-1 100 % for A, and reproduces B's own +0.1055 / 10.859 exactly for B.
+
+| family (GGUF roles) | `A←family` cost of moving it to `q4_ag128` | `B←family` remaining damage | recovered by moving it back | asymmetry |
+|---|---|---|---|---|
+| ffn (`ffn_gate/up/down`) | **+0.0379** | +0.0722 | +0.0333 | +0.0046 |
+| attn (`attn_q/k/v`) | **+0.0299** | +0.0685 | +0.0370 | −0.0071 |
+| gdn_out (`ssm_out`) | +0.0145 | +0.1021 | +0.0034 | +0.0111 |
+| head (`output`) | +0.0124 | +0.0962 | +0.0093 | +0.0031 |
+| gdn_qkv (`attn_qkv_gate`, `ssm_beta_alpha`) | +0.0096 | +0.1000 | +0.0055 | +0.0041 |
+| embed (`token_embd`) | +0.0058 | +0.1037 | +0.0018 | +0.0040 |
+| attn_out (`attn_output`) | **−0.0024** | +0.1039 | +0.0016 | −0.0040 |
+
+**G4's pass rule is met** — no family costs more than its 0.04-nat limit — and the asymmetry needs no
+mechanism: the two directions agree within 0.004…0.011 nats, and the per-family costs sum to
+**+0.1077** against a measured whole-image **+0.1055**, i.e. the interaction term is +0.002 nats, at
+the level of the run-to-run spread. The loop does not *amplify* a family's error into other families'
+interactions; it applies each family's error more often, which is a per-family fact. That is a
+useful simplification and it makes a mixed build predictable: its cost is the sum of the rows you pick.
+
+What it says about the mixed build: FFN and the attention projections carry ~64 % of the quality bill
+(0.068 of 0.1055 nats) and are exactly the roles a `q4_k`/`q6_k` lattice protects; the GDN roles,
+`embed`, `head` and `attn_output` cost 0.006…0.015 nats each to move, and moving `attn_output` is free
+to within measurement (ppl 9.748 vs the reference's 9.771 in that one hybrid — read it as "no effect",
+not as "better"). Keeping `q4_k` for FFN + attention and taking `q4_ag128` everywhere else would leave
+about **+0.035 nats** (ppl ≈ 10.14, inside the ≤ 10.44 margin) — but the byte side of that choice has
+to be priced per family (`sn dump --tensors` on both images, or `Tools/roofline.py`) before it is worth
+building, since `embed`/`head` are where most of the 1.34 GB/token difference sits.

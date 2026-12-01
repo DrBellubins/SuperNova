@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use sn_core::hf::{MtpQuant, Options};
+use sn_core::hf::{Encoder, MtpQuant, Options};
 use sn_core::require;
 use sn_core::Result;
 
@@ -74,20 +74,26 @@ pub fn cmd_quant(
     let dir = opt_val("--in").or_else(|| positional.get(2).cloned()).unwrap_or_default();
     let dir = if dir.is_empty() { need("--in")? } else { dir };
     let (out, reference) = (need("--out")?, need("--ref")?);
-    let encoder = opt_val("--encoder").unwrap_or_else(|| "minmax".into());
-    require!(
-        encoder == "minmax",
-        sn_core::Error::msg(format!(
-            "--encoder {encoder}: only `minmax` (step E0) is implemented. `clip` - the per-block \
-             MSE-optimal clip search (E1) - is `Docs/custom-quant-plan.md` §8 row 6, and it is kept \
-             only if it clears E0 by 0.05 ppl at G3."
-        ))
-    );
-    if opt_val("--encoder-tune").is_some() {
-        return Err(sn_core::Error::msg(
-            "--encoder-tune tunes the `clip` encoder, which does not exist yet",
-        ));
-    }
+    let encoder_name = opt_val("--encoder").unwrap_or_else(|| "minmax".into());
+    let tune = match opt_val("--encoder-tune") {
+        None => 0,
+        Some(v) => v
+            .parse::<usize>()
+            .map_err(|_| sn_core::Error::msg("--encoder-tune wants a grid size per axis"))?,
+    };
+    let encoder = match encoder_name.as_str() {
+        // E0: min-max. The baseline every other rung is compared against.
+        "minmax" | "min-max" => Encoder::MinMax,
+        // E1: the per-block MSE clip search (`Docs/custom-quant-plan.md` §2), kept only if it clears
+        // E0 by 0.05 ppl at G3 - which is a measurement, not a flag.
+        "clip" => Encoder::Clip(tune),
+        other => {
+            return Err(sn_core::Error::msg(format!(
+                "--encoder {other}: expected `minmax` (E0) or `clip` (E1, the per-block MSE clip \
+                 search; --encoder-tune sets its grid per axis, 0 = the default)"
+            )))
+        }
+    };
     let jobs = match opt_val("--jobs") {
         Some(v) => v.parse::<usize>().map_err(|_| sn_core::Error::msg("--jobs wants a count"))?,
         None => 0,
@@ -100,6 +106,7 @@ pub fn cmd_quant(
         }
     };
     let opts = Options {
+        encoder,
         mtp,
         jobs,
         alignment: 32,
@@ -118,22 +125,35 @@ pub fn cmd_quant(
     )?;
     let mut s = render("convert quant", &dir, &out, &rep, &hp, opts, jobs);
     s.push_str(&format!("  encoded from     : {dir} (bf16 source), contract from {reference}\n"));
+    s.push_str(&format!("  encoder          : {encoder_name}{}\n", match encoder {
+        Encoder::MinMax => " (E0: min-max)".to_string(),
+        Encoder::Clip(t) => format!(
+            " (E1: MSE clip search, {} candidates per block; the min-max corner is one of them, so \n                     the squared error can never exceed E0's on that objective)",
+            if t == 0 {
+                sn_core::dq::CLIP_STEPS * sn_core::dq::CLIP_STEPS
+            } else {
+                t * t
+            }
+        ),
+    }));
     // Gate G0: the encoder's own numbers, per tensor, against the source.
     if !rep.quant.is_empty() {
         let fail: Vec<&sn_core::hf::QuantStat> =
             rep.quant.iter().filter(|q| !q.within_bound()).collect();
         s.push_str(&format!(
-            "  G0 self-report   : {} tensor(s) encoded, worst block error {:.3e}; {} over the \
-             2x-scale bound{}\n",
+            "  G0 self-report   : {} tensor(s) encoded, worst block error {:.3e} = {:.2} lattice \
+             steps (bound {:.1} for this encoder); {} over the bound{}\n",
             rep.quant.len(),
             rep.quant.iter().map(|q| q.worst_err).fold(0.0f32, f32::max),
+            rep.quant.iter().map(|q| q.worst_steps).fold(0.0f32, f32::max),
+            rep.quant.first().map(|q| q.g0_bound).unwrap_or(0.0),
             fail.len(),
             if fail.is_empty() { "" } else { " - a packing or dtype bug, not a quality issue" }
         ));
         for q in fail.iter().take(10) {
             s.push_str(&format!(
-                "      ! {:<34} worst {:.3e} over bound {:.3e} (max scale {:.3e})\n",
-                q.name, q.worst_err, 2.0 * q.max_scale, q.max_scale
+                "      ! {:<34} worst {:.3e} = {:.2} steps over bound {:.1} (max scale {:.3e})\n",
+                q.name, q.worst_err, q.worst_steps, q.g0_bound, q.max_scale
             ));
         }
         if std::env::var("SN_LOAD_TRACE").is_ok() {

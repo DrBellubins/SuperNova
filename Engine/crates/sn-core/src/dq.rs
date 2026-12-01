@@ -214,9 +214,7 @@ fn q4ag_dot(blk: &[u8], x: &[f32]) -> f32 {
 /// Returns the largest absolute error it introduced, which `hf` reports.
 pub fn q4ag_encode(src: &[f32], dst: &mut [u8]) -> f32 {
     assert_eq!(src.len(), Q4AG_BLOCK, "q4ag_encode takes exactly one block");
-    assert!(dst.len() >= Q4AG_BYTES);
-    let mut lo = f32::MAX;
-    let mut hi = f32::MIN;
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
     for &v in src {
         if v < lo {
             lo = v;
@@ -229,6 +227,19 @@ pub fn q4ag_encode(src: &[f32], dst: &mut [u8]) -> f32 {
         lo = 0.0;
         hi = 0.0;
     }
+    q4ag_encode_span(src, dst, lo, hi).0
+}
+
+/// The min/max fit applied to a **nominal** interval `[lo, hi]`, which for `q4ag_encode` is the
+/// block's real span and for [`q4ag_encode_clip`] is a narrower one (that is what clipping means:
+/// every value outside it lands on the end code). Splitting the fit out from the span measurement is
+/// the whole difference between step E0 and step E1 of `Docs/custom-quant-plan.md` §2.
+///
+/// Returns `(largest |error| , sum of squared errors)` - the second is the quantity E1 minimises,
+/// and it is reported for the same reason G0 exists: the encoder's own numbers bound the noise it
+/// adds, they do not say what the model thinks of it.
+fn q4ag_encode_span(src: &[f32], dst: &mut [u8], lo: f32, hi: f32) -> (f32, f64) {
+    assert!(dst.len() >= Q4AG_BYTES);
     let mut scale = f16_round((hi - lo) / 15.0);
     // The levels this format can express are `{(q - zp) * scale}` with a 4-bit code and an *unsigned
     // integer* zero point, so the run of 16 levels is anchored on the lattice of multiples of
@@ -250,7 +261,8 @@ pub fn q4ag_encode(src: &[f32], dst: &mut [u8]) -> f32 {
         // A constant block encodes as all-zero codes with zp 0, so it dequantises to exactly 0. The
         // only constant blocks in this checkpoint are zero rows of the draft block's norms.
         dst[Q4AG_ZP] = 0;
-        return src.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let e = src.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        return (e, f64::from(e) * f64::from(e) * src.len() as f64);
     }
     // The grid this format can represent is `{ (q - zp) * s }` with an *integer* zp: a code and the
     // zero point are the only facts the decoder has. Deriving the code from an unrounded `zpf` while
@@ -266,6 +278,7 @@ pub fn q4ag_encode(src: &[f32], dst: &mut [u8]) -> f32 {
     let zp = (lo / -scale).round().clamp(0.0, 255.0) as u8;
     debug_assert!(zp == 0 || (lo / -scale - zp as f32).abs() <= 0.5);
     let mut worst = 0f32;
+    let mut sse = 0f64;
     for (i, &v) in src.iter().enumerate() {
         let q = ((v / scale).round() + zp as f32).round().clamp(0.0, 15.0) as u8;
         if i & 1 == 0 {
@@ -278,9 +291,62 @@ pub fn q4ag_encode(src: &[f32], dst: &mut [u8]) -> f32 {
         if e > worst {
             worst = e;
         }
+        sse += f64::from(e) * f64::from(e);
     }
     dst[Q4AG_ZP] = zp;
-    worst
+    (worst, sse)
+}
+
+/// Step **E1** of `Docs/custom-quant-plan.md` §2: the MSE-optimal clip search. E0 spends its 16 levels
+/// on the block's extreme values, which is why one outlier sets the step for the other 127 elements;
+/// here the run of levels is allowed to stop short of the span, the outliers land on the end code, and
+/// the step gets finer. The search is a grid over how far short of each end it stops, and the
+/// unclipped corner `(0, 0)` is E0 itself, so the chosen candidate can never have a larger sum of
+/// squared errors than E0 - the claim is “E1 is better by construction on this objective”, and the
+/// only question the gate asks is whether that objective is the one the model cares about.
+///
+/// `steps` is the grid per axis (so `steps * steps` candidates); 0 means [`CLIP_STEPS`]. Cost is
+/// quadratic in `steps` and linear in the block, which is what the plan's “~10x encode time, still
+/// minutes” pays for. Returns the worst absolute error of the block, exactly like [`q4ag_encode`], so
+/// G0's bound check is the same check for both encoders.
+pub const CLIP_STEPS: usize = 6;
+/// How far either end may be clipped, as a fraction of the block's span. The search deliberately does
+/// not go further: a block that would want more than this is one where a uniform 4-bit lattice is the
+/// wrong format, and saying so is the point of a bounded search.
+pub const CLIP_MAX: f32 = 0.30;
+
+pub fn q4ag_encode_clip(src: &[f32], dst: &mut [u8], steps: usize) -> f32 {
+    assert_eq!(src.len(), Q4AG_BLOCK, "q4ag_encode_clip takes exactly one block");
+    assert!(dst.len() >= Q4AG_BYTES);
+    let steps = (if steps == 0 { CLIP_STEPS } else { steps }).clamp(1, 32);
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for &v in src {
+        if v < lo {
+            lo = v;
+        }
+        if v > hi {
+            hi = v;
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+        return q4ag_encode(src, dst);
+    }
+    let span = hi - lo;
+    let mut best = [0u8; Q4AG_BYTES];
+    let (mut best_worst, mut best_sse) = (0f32, f64::INFINITY);
+    let mut cand = [0u8; Q4AG_BYTES];
+    for ci in 0..steps {
+        let cl = (ci as f32 * CLIP_MAX) / steps as f32;
+        for cj in 0..steps {
+            let ch = (cj as f32 * CLIP_MAX) / steps as f32;
+            let (worst, sse) = q4ag_encode_span(src, &mut cand, lo + cl * span, hi - ch * span);
+            if sse < best_sse {
+                (best_sse, best_worst, best) = (sse, worst, cand);
+            }
+        }
+    }
+    dst[..Q4AG_BYTES].copy_from_slice(&best);
+    best_worst
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1196,7 +1262,7 @@ mod roundtrip_tests {
             }
             let mut dst = [0u8; Q4AG_BYTES];
             q4ag_encode(&blk, &mut dst);
-            let (s, zp) = q4ag_scale_zp(&dst);
+            let (s, _zp) = q4ag_scale_zp(&dst);
             assert!(s > 0.0 || blk.iter().all(|v| *v == blk[0]), "zero scale on a varied block");
             if s <= 0.0 {
                 continue;
@@ -1215,5 +1281,122 @@ mod roundtrip_tests {
         eprintln!("blocks 2000, elements {total}, over half a step: {over} ({:.3} %), worst {worst:.4} steps",
                   100.0 * over as f64 / total as f64);
         assert!(over == 0, "{over} of {total} elements sit more than half a step from the lattice");
+    }
+
+    /// Step E1's contract, in the one form that is checkable without a model:
+    ///
+    /// * it never loses on the objective it searches - the unclipped corner of the grid *is* E0, so
+    ///   the chosen candidate's squared error is at most E0's, block by block, for every input;
+    /// * it genuinely wins where E0 loses most - one outlier setting the step for 127 inliers;
+    /// * it stays inside the arithmetic: no element moves further than its clip plus half a step,
+    ///   which is [`Encoder::g0_bound_steps`]’s claim restated here at the block level;
+    /// * and the error it reports is the error it made (G0 reads that number).
+    #[test]
+    fn q4ag_encode_clip_never_loses_on_squared_error_and_wins_on_outliers() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed as f64 / u64::MAX as f64) * 2.0 - 1.0
+        };
+        let sse = |src: &[f32], blk: &[u8]| -> f64 {
+            let mut out = [0f32; Q4AG_BLOCK];
+            q4ag_dequant(blk, &mut out);
+            src.iter().zip(&out).map(|(v, q)| (f64::from(*v - *q)).powi(2)).sum()
+        };
+        let max_abs = |src: &[f32], blk: &[u8]| -> f32 {
+            let mut out = [0f32; Q4AG_BLOCK];
+            q4ag_dequant(blk, &mut out);
+            src.iter().zip(&out).map(|(v, q)| (v - q).abs()).fold(0.0f32, f32::max)
+        };
+        let steps_of = |src: &[f32], blk: &[u8]| -> f32 {
+            let (s, _) = q4ag_scale_zp(blk);
+            if s <= 0.0 {
+                return 0.0;
+            }
+            max_abs(src, blk) / s
+        };
+        let (mut worse, mut total, mut gain_sum, mut worst_steps) = (0usize, 0usize, 0.0f64, 0.0f32);
+        for t in 0..600u32 {
+            let mut blk = [0f32; Q4AG_BLOCK];
+            for (i, v) in blk.iter_mut().enumerate() {
+                // The distributions a real weight matrix shows, plus the outlier case E1 exists for.
+                *v = match t % 5 {
+                    0 => (i as f64 * 0.11).sin() as f32 * rnd() as f32,
+                    1 => rnd() as f32 * 0.02,
+                    2 => (rnd() as f32 - 0.5) * 1e-4,
+                    3 => if i % 31 == 0 { rnd() as f32 * 8.0 } else { rnd() as f32 * 0.02 },
+                    _ => (i as f32 - 64.0) * 0.001,
+                };
+            }
+            let mut a = [0u8; Q4AG_BYTES];
+            let mut b = [0u8; Q4AG_BYTES];
+            let e0 = q4ag_encode(&blk, &mut a);
+            let e1 = q4ag_encode_clip(&blk, &mut b, 0);
+            let (s0, s1) = (sse(&blk, &a), sse(&blk, &b));
+            total += 1;
+            if s1 > s0 * (1.0 + 1e-9) {
+                worse += 1;
+            }
+            // The reported error is the error made, for both encoders (G0 reads that number).
+            for (e, blk_out) in [(e0, &a), (e1, &b)] {
+                let got = max_abs(&blk, blk_out);
+                assert!(
+                    (e - got).abs() <= got * 1e-6 + 1e-9,
+                    "an encoder reported {e} where the round trip gives {got}"
+                );
+            }
+            let ws = steps_of(&blk, &b);
+            worst_steps = worst_steps.max(ws);
+            if s0 > 0.0 {
+                gain_sum += (s0 - s1) / s0.max(1e-30);
+            }
+        }
+        assert_eq!(worse, 0, "{worse} of {total} blocks came out worse than min-max");
+        // E1 must actually pay on outlier blocks: a mean fractional SSE gain over this mixture has to
+        // be clearly positive, or the search is decoration.
+        let gain = gain_sum / total as f64;
+        eprintln!("{total} blocks: clip never loses; mean squared-error gain {gain:.4}");
+        assert!(gain > 0.02, "the clip search gains nothing: {gain}");
+        assert!(
+            worst_steps <= 0.5 + 15.0 * CLIP_MAX + 1e-3,
+            "a clipped element moved {worst_steps} steps, past the analytic bound"
+        );
+
+        // The named case, and the one that is **not**: a block whose 126 inliers are identical and
+        // whose two outliers define the range is already near-optimal under min-max (the outliers land
+        // on the end codes for free), so clipping cannot win there - I first wrote this test the other
+        // way round, on that assumption. The case clipping is for is the one `Tools/clip-probe.py`
+        // measures on real weights: a near-Gaussian block, where the extremes are only *slightly*
+        // further out than the body and trimming them buys every element a finer step.
+        let mut flat = [0.01f32; Q4AG_BLOCK];
+        flat[7] = 6.0;
+        flat[91] = -5.5;
+        let mut a = [0u8; Q4AG_BYTES];
+        let mut b = [0u8; Q4AG_BYTES];
+        q4ag_encode(&flat, &mut a);
+        q4ag_encode_clip(&flat, &mut b, 0);
+        let (s0, s1) = (sse(&flat, &a), sse(&flat, &b));
+        eprintln!("two-outlier block: min-max SSE {s0:.6}, clipped SSE {s1:.6}");
+        assert!(s1 <= s0 * (1.0 + 1e-9), "clipping lost on the objective it searches: {s0} -> {s1}");
+
+        let gauss = |i: usize| -> f32 {
+            let u = |m: usize| (((i * 2654435761 + m * 40503) % 1009) as f32) / 1009.0 - 0.5;
+            (u(1) + u(2) + u(3) + u(4)) * 0.6
+        };
+        let mut g = [0f32; Q4AG_BLOCK];
+        for (i, v) in g.iter_mut().enumerate() {
+            *v = gauss(i);
+        }
+        q4ag_encode(&g, &mut a);
+        q4ag_encode_clip(&g, &mut b, 0);
+        let (s0, s1) = (sse(&g, &a), sse(&g, &b));
+        eprintln!("gaussian block: min-max SSE {s0:.6}, clipped SSE {s1:.6} ({} % off)",
+                  100.0 * (1.0 - s1 / s0));
+        assert!(s1 < s0 * 0.95, "clipping did not help the shape it is for: {s0} -> {s1}");
+        // and it is the same block-level fact `Tools/clip-probe.py` reports per role: a wider run of
+        // levels is a larger worst error, so the worst error must grow while the total shrinks.
+        assert!(steps_of(&g, &b) > steps_of(&g, &a));
     }
 }
