@@ -128,13 +128,10 @@ pub enum Job {
     Copy { src: String, dtype: String },
     /// Widen bf16/f16/i32 to f32 element by element.
     Widen { parts: Vec<String>, dtype: String },
-    /// Widen, then add 1. Every norm weight of this architecture: the checkpoint stores the
-    /// un-shifted delta and the reference file (and therefore `forward.rs`'s rmsnorm) stores
-    /// `1 + delta`. See [`Namer::norm`].
+    /// Widen, then add 1. Every norm weight of this architecture except `ssm_norm`: the checkpoint
+    /// stores the un-shifted delta and the reference file (and therefore `forward.rs`'s rmsnorm)
+    /// stores `1 + delta`. See [`Namer::norm`] and [`norm_job`].
     WidenAdd1 { src: String, dtype: String },
-    /// Widen, then negate. The `post_attention_norm` family: measured against the reference file,
-    /// `image = -checkpoint` (not `+1`) — `Docs/awq-plan.md` §12F.
-    WidenNegate { src: String, dtype: String },
     /// Widen, then reorder fixed-size rows of each source (and concatenate the parts). The GDN conv
     /// taps and the beta/alpha rows, which the reference file keeps in tiled V-head order.
     WidenRows { parts: Vec<String>, dtype: String, row_elems: usize, perms: Vec<Vec<u32>> },
@@ -359,10 +356,11 @@ impl<'a> Namer<'a> {
     /// The checkpoint stores the *delta* around 1 and the GGUF stores `1 + delta`: the fork's
     /// converter writes `data_torch + 1` for every `*norm.weight` except
     /// `linear_attn.norm.weight` (`conversion/qwen.py`, in `modify_tensors`, just above the GDN
-    /// reorders). Measured on the two files: `blk.3.attn_q_norm.weight` is exactly `hf + 1`, and
-    /// `blk.1.ssm_norm.weight` — the one the rule excludes — is exactly `hf`. Getting this wrong is
-    /// not a rounding difference: every rmsnorm in the model is off by one, and the model emits
-    /// uniform garbage (`Docs/awq-plan.md` §12E).
+    /// reorders). Measured against the bf16 source over all 33 blocks, that rule is exact to zero
+    /// (`max |image - (hf + 1)| = 0` for `attn_norm`, `post_attention_norm`, `attn_q_norm`,
+    /// `attn_k_norm`, `output_norm`; `max |image - hf| = 0` for `ssm_norm`) - see
+    /// `Docs/awq-plan.md` §13. Getting this wrong is not a rounding difference: every rmsnorm in the
+    /// model is off by one, and the model emits uniform garbage (`Docs/awq-plan.md` §12E).
     fn norm(&self, ck: &Checkpoint, base: String, role: &str, out_name: String) -> Result<Option<Spec>> {
         // A base name, not a source name: like `weight`, this reads `<base>.weight`.
         let hf = format!("{base}.weight");
@@ -949,34 +947,37 @@ fn repack_widen(dtype: &str, parts: &[&[u8]], dst: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-/// Widen, then add 1: the norm convention of this architecture. `repack_widen` has already written
-/// f32, so this is an in-place pass over the destination.
-/// The norm convention, by role. Two families, both measured against the reference file rather than
-/// assumed (`Docs/awq-plan.md` §12F): the trunk/head norm weights are stored shifted (`image =
-/// checkpoint + 1`, exact for `attn_q_norm`, exact-ish for `attn_norm`/`output_norm` where the AWQ
-/// export has not folded a factor into them), and `post_attention_norm` is stored **negated**
-/// (`image = -checkpoint`, exact to 0.4 % at two layers). A checkpoint whose branch weights carry AWQ
-/// scale factors is self-consistent only if the matching norm is read the same way, so this table is
-/// part of the numeric contract, not a detail.
+/// The norm convention, by role.
+///
+/// Measured against the bf16 source checkpoint (`Tools/orig-audit.py --mode norms`, recorded in
+/// `Docs/awq-plan.md` §13): the reference file is `checkpoint + 1` with a **zero** residual for all
+/// 33 blocks of `attn_norm`, `post_attention_norm`, `attn_q_norm`, `attn_k_norm` and `output_norm`,
+/// and `ssm_norm` is stored unchanged. There is no negated family - an earlier revision of this
+/// table negated `post_attention_norm` on the strength of a comparison against the AWQ *release*
+/// rather than against the checkpoint the release claims to derive from, and that comparison is
+/// void: the AWQ tensors turn out not to be a quantisation of this checkpoint at all (§13).
+///
+/// Default: **verbatim**. A checkpoint-native bridge follows the conventions of the runtime that
+/// ships with the checkpoint, and LightLLM's `sensenova_loop` (the reference runtime for that AWQ
+/// release) loads norm weights with a bare `copy_` and multiplies by them in `mhc/pre_norm.py` - no
+/// shift, no sign flip. `SN_NORM_RULE=gguf` selects the reference converter's `+1` rule instead,
+/// which is what an image built from a real HF checkpoint wants in order to compare byte-for-byte
+/// with a reference GGUF.
 fn norm_job(src: &str, dtype: &str, role: &str) -> Job {
-    // Default: **verbatim**. A checkpoint-native bridge follows the conventions of the runtime that
-    // ships with the checkpoint, and LightLLM's `sensenova_loop` (the reference runtime for this AWQ
-    // release) loads norm weights with a bare `copy_` and multiplies by them in `mhc/pre_norm.py` —
-    // no shift, no sign flip. `SN_NORM_RULE=gguf` selects the llama.cpp converter's per-family
-    // conventions instead (`+1`, and negate for `post_attention_norm`), which is what an image built
-    // to *compare against* a reference GGUF wants; measured, both are catastrophic against that file
-    // (2.41e6 vs 7.04e5 perplexity — verbatim is the less wrong), see Docs/awq-plan.md §12F.
-    match std::env::var("SN_NORM_RULE").as_deref() {
-        Ok("gguf") | Ok("plus1") => {}
-        _ => return Job::Widen { parts: vec![src.to_string()], dtype: dtype.to_string() },
+    if std::env::var("SN_NORM_RULE").as_deref() != Ok("gguf")
+        && std::env::var("SN_NORM_RULE").as_deref() != Ok("plus1")
+    {
+        return Job::Widen { parts: vec![src.to_string()], dtype: dtype.to_string() };
     }
-    if role.contains("post_attention") {
-        Job::WidenNegate { src: src.to_string(), dtype: dtype.to_string() }
+    if role.contains("ssm_norm") {
+        Job::Widen { parts: vec![src.to_string()], dtype: dtype.to_string() }
     } else {
         Job::WidenAdd1 { src: src.to_string(), dtype: dtype.to_string() }
     }
 }
 
+/// Widen to f32, then add 1 in place. `repack_widen` has already written the destination, so the
+/// shift is a pass over it. Selected by [`norm_job`].
 fn repack_widen_add1(dtype: &str, parts: &[&[u8]], dst: &mut [u8]) -> Result<()> {
     repack_widen(dtype, parts, dst)?;
     for w in dst.chunks_exact_mut(4) {
@@ -1443,7 +1444,7 @@ pub fn convert(
                     used.insert(p);
                 }
             }
-            Job::WidenAdd1 { src, .. } | Job::WidenNegate { src, .. } => {
+            Job::WidenAdd1 { src, .. } => {
                 used.insert(src);
             }
         }
@@ -1673,17 +1674,6 @@ fn do_spec(
             let n = crate::qtypes::n_elements(&spec.ne) as usize;
             let mut dst = vec![0u8; n * 4];
             repack_widen_add1(dtype, &[b.as_slice()], &mut dst)?;
-            Ok((dst, 0.0))
-        }
-        Job::WidenNegate { src, dtype } => {
-            let b = ck(src)?.read(src)?;
-            let n = crate::qtypes::n_elements(&spec.ne) as usize;
-            let mut dst = vec![0u8; n * 4];
-            repack_widen(dtype, &[b.as_slice()], &mut dst)?;
-            for w in dst.chunks_exact_mut(4) {
-                let v = f32::from_le_bytes([w[0], w[1], w[2], w[3]]);
-                w.copy_from_slice(&(-v).to_le_bytes());
-            }
             Ok((dst, 0.0))
         }
         Job::WidenRows { parts, dtype, row_elems, perms } => {

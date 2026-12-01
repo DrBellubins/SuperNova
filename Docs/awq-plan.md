@@ -534,7 +534,7 @@ The draft block ships as a **separate checkpoint** (`mtp/`) with its own `config
 
 | # | risk | how it gets closed |
 |---|---|---|
-| 1 | Is the AWQ checkpoint the *same* base model as the GGUF? | Compare the two engines' logits on a shared prompt after dequantising to f16 (loose bound); or compare norm statistics per tensor. If not, the "quality" table in §2.2 needs a real measurement, not a guess. |
+| 1 | ~~Is the AWQ checkpoint the *same* base model as the GGUF?~~ **Closed by measurement, §12G: no.** | Measured against the bf16 source (`Tools/orig-audit.py`): the Q4_K_M release sits on the 4-bit floor of the checkpoint (99.5 – 99.7 % within half a lattice step), the AWQ release does not (13 – 18 %, corr 0.24, and no k/nibble layout explains it). Not recoverable by any convention or bridge change. |
 | 2 | `context_length` 524 288 vs `max_position_embeddings` 262 144 (yarn 2.0) | Pick one rule, assert it in `check_dims`; the two paths must not disagree about RoPE. |
 | 3 | bf16 → f32 for conv/norms/`beta_alpha` changes values the golden corpus was built on | Expected and fine; re-freeze AWQ golden data (§8). |
 | 4 | `ssm_beta_alpha` at f32 costs +44 MB/token | Measure; if it matters, self-quantize it (it is 4096×64). |
@@ -1078,6 +1078,78 @@ encoding useful to an operator rather than a build step. Scope, gates and the ho
   pipe busy); no reading `model.visual.*`; no bf16 compute; no download/stream-from-Hub; no GGUF
   re-reading of the image (it stays a debug artifact — and `sn convert` stays, because F.1's image is
   what `--ref-tokens`/golden gates in this plan compare against).
+
+**G. Ground truth: the bf16 source checkpoint (ran 2026-12-01).** §11 risk 1 and §12E/F could only
+compare artifacts to each other, which cannot separate "the AWQ release is not this model" from "our
+bridge reads this model the wrong way". The bf16 checkpoint the releases claim to derive from is now
+on disk (`/home/justin/Documents/AI/Models/SenseLoop/orig`, 872 tensors, 18 GiB, all BF16) and it
+answers the question outright. It is never run and never fully resident: `Tools/orig-audit.py` walks
+one module's *output rows* at a time (default 512 rows = 25 MB per side, read straight out of the
+shards), so the audit peaks at ~1 GB RSS on this 15 GiB box with an 8 GiB GPU — the constraint that
+made the download look unusable for 3 days was only a constraint on *running* it.
+
+* **The statistic: lattice fit.** Every 4-bit format in play is a 16-code affine lattice inside a
+  group — AWQ group 128 with a zero point, GGML Q4_K 16 codes per 32 elements, Q6_K 64 codes per 16 —
+  so the grid's own step is known exactly (AWQ: the stored `scales`; Q4_K/Q6_K: `d * scale_j`) and a
+  faithful encoding must sit within **half a step** of it. A different checkpoint has no reason to lie
+  on the grid, so `frac ≤ 0.5 step` needs no tolerance and no scale choice. Because a diagonal rescale
+  is exactly what an AWQ fold is, the verdict is taken *after* the optimal diagonal: the post-fit
+  correlation is reported in closed form on both axes (`Σ⟨o,a⟩²/⟨a,a⟩ ÷ ⟨o,o⟩`), which is what a fold
+  — per input channel or per output channel — cannot beat.
+* **Measured** (`--mode weights`, layers 0 and 20, `mlp.gate_proj` / `mlp.down_proj`; the `floor`
+  column is a min-max 4-bit quantisation of the truth on the same grid, i.e. what "faithful" scores):
+
+  | artifact vs bf16 truth | corr | post-fit corr (col / row) | ≤ 0.5 step | ≤ 1 step | floor ≤ 0.5 |
+  |---|---|---|---|---|---|
+  | `SenseNova-Loop-9B-Q4_K_M.gguf` | 0.9974 – 0.9998 | 0.9974 / 0.9974 | **99.5 – 99.7 %** | 100 % | 99.9 % |
+  | `SenseNova-Loop-9B-AWQ` | 0.235 – 0.243 | 0.243 / 0.495 | **13 – 18 %** | 29 – 34 % | 99.9 % |
+
+  Against each other the two artifacts also correlate at 0.24, so the 0.98 – 0.995 same-role figure
+  quoted in §12E does not reproduce at whole-tensor scale (it was sampled rows). The GGUF path's
+  quality is now measured against the *checkpoint*, not against a reference file: the Q4_K_M release
+  sits on the 4-bit floor.
+* **It is not our decode.** The packing is the only reading of these tensors that carries any signal:
+  a sweep of alternative k-axis layouts scores +0.2518 for the layout we use against ≤ 0.005 for
+  intra-group transposes, reversals, global strides and the random control, the nibble→output-channel
+  map is diagonal (cross terms 0.000), and the group axis is forced by the tensor shapes
+  (`scales [k/128, n]`, `qweight [k, n/8]`). `sn deq` and `Tools/awq_ref.py` agreeing bit-for-bit —
+  the §12B gate — only ever proved the two decoders agree with each other; this is the first
+  comparison against the source, and it is the one that can find a shared wrong assumption. Two tool
+  bugs surfaced on the way and are fixed in the audit: `np.memmap(dtype=…, offset=bytes)` **truncates
+  the offset to a multiple of the item size**, and a safetensors header is `8 + len(json)` bytes — not
+  a multiple of 4 — so every tensor after the first in a shard decoded from the wrong bytes; and a
+  `if slots.get(layer)` test that was falsy for `blk.0`.
+* **Where the AWQ release *does* come from this checkpoint.** Census over every tensor the two
+  releases share unquantised: **byte-identical** to the source — `linear_attn.A_log`, `dt_bias`,
+  `conv1d.weight`, `linear_attn.norm`, `mhc_attn.{weight,bias}`, `mhc_ffn.{weight,bias}`,
+  `self_attn.q_norm`, `self_attn.k_norm`, `loop_gate.logits`, and the whole `model.visual.*` tower.
+  Different, by systematic scalar factors: `in_proj_a`/`in_proj_b` ×0.5135 (corr 0.985),
+  `input_layernorm` ×7.67 (corr 0.78), `post_attention_layernorm` ×5.73 (corr 0.94),
+  `model.language_model.norm` ×1.11 (corr 0.99). Frozen side parameters survived and everything a
+  quantiser touches or an α-fold rewrites did not — the shape of an export that quantised the wrong
+  weights, not of a re-parameterised model.
+* **Consequences.**
+  1. §11 risk 1 is closed with a measurement, not an inference: the AWQ tensors are not a quantisation
+     of this checkpoint (residual 2.4 lattice steps after the most generous diagonal fit, where the
+     bound for a faithful encoding is 0.5). No convention, permutation or bridge change recovers them.
+     `q4_ag128` stays a supported encoding; this release stays an unusable model.
+  2. **The norm conventions are corrected, and a real bug went with them.** Over all 33 blocks,
+     `image = checkpoint + 1` with **zero** residual for `attn_norm`, `post_attention_norm`,
+     `attn_q_norm`, `attn_k_norm` and `output_norm`, and `image = checkpoint` exactly for `ssm_norm`.
+     §12F's `post_attention_norm = −checkpoint` was an artifact of measuring against the AWQ file —
+     which is not the source. `hf::norm_job` no longer emits `WidenNegate`; `SN_NORM_RULE=gguf` now
+     means exactly "`+1` on every norm except `ssm_norm`", matching the fork's `conversion/qwen.py`.
+     The AWQ-release-native default stays verbatim (its own runtime does a bare `copy_`), which is
+     still the right default for a file whose norms cannot be traced to any source.
+  3. Two reference-GGUF layout facts, now measured rather than assumed: `ssm_a` is `exp(A_log)`
+     (`hf.rs` already writes that), and `ssm_dt.bias` is head-interleaved — the gguf's first four
+     values are the checkpoint's indices 0, 2, 4, 6. `ssm_out` is the one role whose rows do *not*
+     compare to the source (corr 0.06) because its k axis is tiled-V-head reordered (§4.2); that role
+     stays gated through `awq_ref`'s V-region rows.
+  4. **The cheap path to a usable quantisation is ours to build:** convert the bf16 source with our
+     own encoder and gate it tensor-by-tensor against the source (F.0's `--dequant-f32` plus
+     `orig-audit`), instead of waiting for a corrected AWQ. `orig-audit --mode weights` is now the
+     quantisation gate that needs no reference file, no corpus and no GPU.
 
 
 ---
