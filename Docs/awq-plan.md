@@ -976,6 +976,22 @@ checkpoint's weights?** It is the checkpoint's weights. Measured, with the contr
   is byte-for-byte the `loop_settings` block of `config.json`. **Nothing in any config describes a
   norm-sign or fold convention**, and no per-layer α vector is stored in the checkpoint — so if the
   AWQ export smoothed, its factors are only recoverable by solving for them.
+* **The fold hypothesis is dead — measured, not assumed.** Per-tensor factors (`sn deq`, two rows per
+  tensor, the ratio is consistent within a tensor): `ffn_down` **0.67×**, `ffn_gate` **8.0×**,
+  `ffn_up` **11–13×**, all at correlation 0.99. For a norm↔branch fold the paired norm would have to
+  carry the reciprocal — `post_attention_norm` carries **−1.0** (reference = −checkpoint, measured to
+  0.4 %). A branch scaled 8–13× against a norm of unchanged magnitude is not a self-consistent
+  re-parameterisation of the GGUF; it is a differently scaled weight set. §11 risk 1 is therefore
+  **closed as "different artifacts"**: the operator's judgement (same author, separate Hugging Face
+  repos) and the measurements agree. The bridge keeps the checkpoint-native norm rule (verbatim, as
+  LightLLM does); the reference-conversion conventions stay available behind `SN_NORM_RULE=gguf`.
+* **What that changes about the gates.** "Quality comparison vs the GGUF path" is **withdrawn as an
+  equivalence gate** — comparing two different checkpoints position by position is not a test of the
+  engine. It is replaced by a self-contained one: an AWQ image must be coherent on its own terms
+  (greedy output well formed, perplexity in a sane band) before an AWQ golden corpus can be frozen
+  from it. That gate **does not pass** for this release, and no engine change is expected to make it
+  pass; `q4_ag128` stays a supported, bit-faithful, 35 %-faster encoding for a future AWQ release of a
+  model we can actually run.
 * **Where that leaves the phase.** AWQ as an encoding is done and fast (+35 %, §12E); *this* checkpoint
   is a different parameterisation of the architecture and cannot be adopted by mixing files. The
   cheapest remaining hypothesis, and the next experiment: solve the per-tensor factors —

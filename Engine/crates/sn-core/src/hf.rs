@@ -959,13 +959,16 @@ fn repack_widen(dtype: &str, parts: &[&[u8]], dst: &mut [u8]) -> Result<()> {
 /// scale factors is self-consistent only if the matching norm is read the same way, so this table is
 /// part of the numeric contract, not a detail.
 fn norm_job(src: &str, dtype: &str, role: &str) -> Job {
-    // Experiment switch for the AWQ bridge (`SN_NORM_RULE=verbatim|negate`): the reference runtime
-    // for this checkpoint (LightLLM `sensenova_loop`) loads norm weights verbatim and multiplies by
-    // them, so `verbatim` is the third candidate convention alongside the reference file's two.
+    // Default: **verbatim**. A checkpoint-native bridge follows the conventions of the runtime that
+    // ships with the checkpoint, and LightLLM's `sensenova_loop` (the reference runtime for this AWQ
+    // release) loads norm weights with a bare `copy_` and multiplies by them in `mhc/pre_norm.py` —
+    // no shift, no sign flip. `SN_NORM_RULE=gguf` selects the llama.cpp converter's per-family
+    // conventions instead (`+1`, and negate for `post_attention_norm`), which is what an image built
+    // to *compare against* a reference GGUF wants; measured, both are catastrophic against that file
+    // (2.41e6 vs 7.04e5 perplexity — verbatim is the less wrong), see Docs/awq-plan.md §12F.
     match std::env::var("SN_NORM_RULE").as_deref() {
-        Ok("verbatim") => return Job::Widen { parts: vec![src.to_string()], dtype: dtype.to_string() },
-        Ok("negate") => return Job::WidenNegate { src: src.to_string(), dtype: dtype.to_string() },
-        _ => {}
+        Ok("gguf") | Ok("plus1") => {}
+        _ => return Job::Widen { parts: vec![src.to_string()], dtype: dtype.to_string() },
     }
     if role.contains("post_attention") {
         Job::WidenNegate { src: src.to_string(), dtype: dtype.to_string() }
