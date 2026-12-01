@@ -958,14 +958,17 @@ checkpoint's weights?** It is the checkpoint's weights. Measured, with the contr
   and `mhc/pre_norm.py` multiplies by it directly, no shift, no sign flip) **7.04·10⁵** — measurably
   the least wrong of the three, still catastrophic. One family of the pairing is now read the
   reference's way; the rest of the discrepancy is not norms.
-* **Pairs are the unit, and that is the one useful sign.** Taking the AWQ FFN *alone* is 34 232;
+* **Pairs are the unit — a real effect, later re-read (see the next two bullets).** Taking the AWQ FFN
+  *alone* is 34 232;
   taking the AWQ FFN **with** its `post_attention_norm` is **16.7** (65.5 % top-1). The checkpoint's
   branch weights and its branch norm are self-consistent; it is the mixing with the reference file's
   half of the pair that breaks. The GDN triple (`attn_qkv_gate` + `attn_output` + `attn_norm`) is
-  still 988 402, which is expected — the GDN branch's other inputs (`ssm_norm`, `attn_q_norm`,
+  still 988 402, which was read as expected — the GDN branch's other inputs (`ssm_norm`, `attn_q_norm`,
   `attn_k_norm`, conv, `in_proj_a/b`) were left from the other file, and those last three are
   **byte-identical between the two files**, which is itself evidence the AWQ export did not fold a
-  factor into the GDN branch input the way it did into the FFN branch.
+  factor into the GDN branch input the way it did into the FFN branch. (Re-read below: the FFN
+  numbers are a 8–13× branch scale, so 16.7 was a partial cancellation, not evidence of a fold that a
+  runtime could undo.)
 * **The configs, read in full** (`config.json`, `loop_config.json`, `generation_config.json`,
   `mtp/config.json`). They *confirm* the encoding contract — `quantization_config`: `awq`, 4 bits,
   `group_size 128`, `zero_point true`, `version gemm`, `lm_head: true`, and an `embedding` block
