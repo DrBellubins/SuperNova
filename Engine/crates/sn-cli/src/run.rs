@@ -7,7 +7,6 @@
 //! over the same prompt and reports the logits NMSE — the two halves of the Phase 6 gate.
 
 use sn_core::error::{Error, Result};
-use sn_core::gguf::Gguf;
 use sn_core::plan::{Hyperparams, Plan};
 use sn_hip::cache::KvKind;
 use sn_hip::driver::{Engine, EngineCfg};
@@ -82,11 +81,12 @@ pub fn cmd_run(positional: &[String], opt_val: &dyn Fn(&str) -> Option<String>) 
     // `--golden p1-capital` puts the golden id in `positional` too, so a positional model path is
     // only accepted if it is not that id.
     let golden = opt_val("--golden").or_else(|| opt_val("--expect"));
-    let model = opt_val("--model")
-        .or_else(|| opt_val("-m"))
-        .or_else(|| positional.get(1).cloned().filter(|p| Some(p.as_str()) != golden.as_deref()))
-        .ok_or_else(|| Error::msg("sn run --model <gguf> (-t ids | --golden id) [-n N]"))?;
-    let g = Gguf::open(&model)?;
+    let model = crate::model::choose(
+        opt_val,
+        positional.get(1).cloned().filter(|p| Some(p.as_str()) != golden.as_deref()),
+        "sn run --model <gguf> (-t ids | --golden id) [-n N]",
+    )?;
+    let g = model.open()?;
     let plan = Plan::build(Hyperparams::from_gguf(&g)?)?;
 
     // ---- the prompt ---------------------------------------------------------------------
@@ -183,7 +183,8 @@ pub fn cmd_run(positional: &[String], opt_val: &dyn Fn(&str) -> Option<String>) 
 
     let mut out = String::new();
     out += &format!("{}\n", eng.substrate().dev.info);
-    out += &format!("model: {model}  plan: {} executions, {} physical blocks\n", plan.n_exec(), plan.n_physical);
+    out += &format!("{}\n", model.banner(&g));
+    out += &format!("plan: {} executions, {} physical blocks\n", plan.n_exec(), plan.n_physical);
     if let Some(il) = plan.execs.iter().position(|e| e.mtp != 0) {
         out += &format!(
             "MTP block: execution {il} (tensor block {}, {} nextn layer(s)){}\n",
@@ -566,10 +567,12 @@ pub fn cmd_run(positional: &[String], opt_val: &dyn Fn(&str) -> Option<String>) 
 /// against. `--tg N` appends the decode number for the same engine.
 pub fn cmd_bench_pp(positional: &[String], opt_val: &dyn Fn(&str) -> Option<String>) -> Result<String> {
     let _ = positional;
-    let model = opt_val("--model")
-        .or_else(|| opt_val("-m"))
-        .ok_or_else(|| Error::msg("sn bench pp --model <gguf> (--ids file | --golden id) [--len N] [--chunks a,b,c]"))?;
-    let g = Gguf::open(&model)?;
+    let model = crate::model::choose(
+        opt_val,
+        None,
+        "sn bench pp --model <gguf> (--ids file | --golden id) [--len N] [--chunks a,b,c]",
+    )?;
+    let g = model.open()?;
     let plan = Plan::build(Hyperparams::from_gguf(&g)?)?;
     let base = if let Some(id) = opt_val("--golden") {
         read_expected(&expected_path(opt_val("--expected")), &id)?.prompt.clone()

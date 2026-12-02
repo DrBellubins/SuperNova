@@ -35,6 +35,15 @@ single objective of this project; everything else in the plan serves it.
 `general.architecture = sensenova_loop`, GGUF v3, **490 tensors**, 56 KV pairs, 5,818,631,072 bytes,
 `general.file_type = 15 (Q4_K_M)`, tags `looped-transformer, mhc, hybrid, custom_code`.
 
+**Which file that means today.** No command has a model path compiled into it: `sn-core::paths`
+resolves `--model <path|name>` → `$SN_MODEL` → `$SN_HOME/models/default` (`$SN_HOME` defaults to
+`~/.local/share/sensenova`), and `models/default` is a symlink, so there is no registry and a rollback
+is one `ln -sfn`. `Tools/install-models.sh` registers the images this project knows by name
+(`q4_k_m`, `q4ag-src`, `q4ag-double`); the default is `q4_k_m`, because it is the image whose quality
+gates are green (`Docs/bench.md` §13). Every banner prints the resolved path, where it came from, and
+the element-type census (`177 × q4_k, 33 × q6_k, 280 × f32`), which is what makes a changed default
+visible instead of silent; `sn info` and `sn model` answer the same question in one line.
+
 ```
 embedding_length 4096   feed_forward_length 12288   block_count 57   context_length 524288
 attention.head_count 16 head_count_kv 4 key_length 256 value_length 256  (head_dim = 256, n_embd = 16*256)

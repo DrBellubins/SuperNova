@@ -17,7 +17,7 @@
 #   "model has unused tensor blk.N.nextn.*" -> the MTP head was NOT loaded (spec not wired for the arch)
 set -u
 F=${LLAMA_FORK:-$HOME/Documents/Github/llama.cpp-opensensenova}
-M=${SN_MODEL:-$HOME/Documents/AI/Models/SenseLoop/SenseNova-Loop-9B-Q4_K_M.gguf}
+M=${SN_MODEL:-$("$(dirname "${BASH_SOURCE[0]}")/model-path.sh")}
 PORT=$1; shift
 LONG=$(python3 - <<'PY'
 para = ("The measurement notes describe a speculative decode cycle in which one multi-token prediction "

@@ -26,10 +26,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORPUS = os.path.join(ROOT, "Docs", "golden", "chat")
 SN = os.path.join(ROOT, "Engine", "target", "release", "sn")
 CHAT_REF = os.path.join(ROOT, "Tools", "chat-ref")
-MODEL = os.environ.get(
-    "SN_MODEL",
-    os.path.expanduser("~/Documents/AI/Models/SenseLoop/SenseNova-Loop-9B-Q4_K_M.gguf"),
-)
+import model_path  # $SN_MODEL, else the image `sn` would load
+MODEL = model_path.model()
 
 
 def esc(b: bytes) -> str:

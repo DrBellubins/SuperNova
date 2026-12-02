@@ -1995,3 +1995,53 @@ What would make the change worth taking, in order of cost:
 Not recommended: shipping the all-`q4_ag128` image while keeping the Q4_K_M golden corpus. It would
 pass the CE gate and fail the stability gate, and a suite that is red on the default path is worth more
 than 38 %.
+
+---
+
+## 13. Which image `sn` loads by default — decision memo (2026‑12‑02)
+
+§12 left three images on disk and one undecided question: which of them `sn` runs when nobody names
+one. The measurement that decides it is `Docs/custom-quant-plan.md` §10 (the source-native
+`q4_ag128` image, its gate ladder, and the per-family ablation), so this section records the decision
+and the mechanism, not the tables again. The §12 numbers are re-run there on the source image:
+
+| image | stored | decode vs the release | CE (nats/token) | ppl | verdict |
+|---|---|---|---|---|---|
+| `SenseNova-Loop-9B-Q4_K_M.gguf` (the release) | 5.819 GB | — | 2.2795 | 9.771 | the reference every gate is measured against |
+| `q4ag` — min‑max re-encode of the release (double quantisation, §12) | 4.841 GB | **+37.79 %** t/s | 2.3646 | 10.640 | fast, pays 0.869 ppl |
+| `q4ag-src` — min‑max encode of the **bf16 source** (no double loss) | 4.841 GB | **+33.83 %** t/s, 5/5 rounds | 2.3850 | **10.859** | G3's kill switch (≤ 10.44) is red |
+| E1, the same with MSE‑clip search | 4.841 GB | +33.8 % | 2.3946 | 10.964 | dropped by its own gate: weight error −, model error + |
+
+**Decision: the default stays the Q4_K_M release.** Not because the encoding lost — it is
+**+33.83 % t/s** and a bit-faithful 4‑bit encoding of the checkpoint (G1: 100 % of elements within
+half a lattice step, 0.500 steps worst) — but because at 4.19 bpw its lattice is 1.47× coarser than
+Q4_K's, so it costs 0.11 nats/token and 1.09 ppl (`Docs/custom-quant-plan.md` §10.3). §12's
+"not recommended: ship all-`q4_ag128` while keeping the Q4_K_M golden corpus" still holds, and D2's
+condition (the corpus is re-frozen only after the quality gate is green, §5.1) keeps it honest:
+`Docs/golden/` is untouched, because the image the default loads is the image that corpus was frozen
+from. The G4 table (§10.7) prices the way out: FFN + attention q/k/v carry ~64 % of the damage, so
+keeping `q4_k` there and taking `q4_ag128` elsewhere is predicted at ≈ +0.035 nats (ppl ≈ 10.14) —
+worth building only once the byte side is priced per family.
+
+**The mechanism is new, and it is what makes that decision reversible without a rebuild.** There is no
+model path compiled into anything: `sn-core::paths::resolve_model` resolves
+`--model <path|name>` → `$SN_MODEL` → `$SN_HOME/models/default` (default `$SN_HOME` is
+`~/.local/share/sensenova`), and `models/default` is a **symlink** — there is no registry.
+`Tools/install-models.sh` registers the three images above under their names (`q4_k_m`, `q4ag-src`,
+`q4ag-double`) and points `default` at one of them. Rollback and A/B are one command:
+
+```sh
+Tools/install-models.sh --default q4ag-src     # or: SN_MODEL=q4ag-src sn run --golden p1-capital
+```
+
+Every banner now prints the resolved path, where it came from, and the element-type census, because a
+default changing underneath someone is exactly the silent failure to make loud (`sn info` answers
+"which default am I on?" in one line; `sn model` prints the path for scripts, and `Tools/model-path.sh`
+and `Tools/model_path.py` are the two thin wrappers the checker scripts use instead of hard-coded
+paths — every checker still honours `--model`, and an explicit positional path still beats the
+environment, so no existing invocation changed model):
+
+```
+model: /home/justin/.../SenseNova-Loop-9B-Q4_K_M.gguf  [from $SN_HOME/models/default]
+       weights: 177 × q4_k (3.562 GiB), 33 × q6_k (1.831 GiB), 280 × f32 (16.130 MiB)
+```

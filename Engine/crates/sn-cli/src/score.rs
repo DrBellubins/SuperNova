@@ -12,7 +12,6 @@
 //! re-run months later against a frozen reference file.
 
 use sn_core::error::{Error, Result};
-use sn_core::gguf::Gguf;
 use sn_core::plan::{Hyperparams, Plan};
 use sn_core::score::{self, PromptScore, Scored};
 use sn_hip::cache::KvKind;
@@ -31,11 +30,16 @@ pub fn cmd_score(argv: &[String], opt_val: &dyn Fn(&str) -> Option<String>) -> R
         .filter(|(i, _)| !argv[*i].starts_with('-')) // preceded by a flag: that is its value
         .map(|(_, a)| a.clone())
         .collect();
-    let model = opt_val("--model")
-        .or_else(|| opt_val("-m"))
-        .or_else(|| paths.first().cloned())
-        .ok_or_else(|| Error::msg("sn score --model <gguf> [--top K] (--golden id | -p text | ids-file...)"))?;
-    let g = Gguf::open(&model)?;
+    // The first positional argument is the model exactly as it always was; only when nothing is
+    // named at all does the default resolution apply (`Docs/custom-quant-plan.md` 5.1), so the
+    // `sn score <ids> <ids>` form keeps scoring with the model it names.
+    let chosen = crate::model::choose(
+        opt_val,
+        paths.first().cloned(),
+        "sn score --model <gguf> [--top K] (--golden id | -p text | ids-file...)",
+    )?;
+    let g = chosen.open()?;
+    let model = chosen.path;
     let plan = Plan::build(Hyperparams::from_gguf(&g)?)?;
 
     // ---- prompts ---------------------------------------------------------------------------

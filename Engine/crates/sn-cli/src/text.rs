@@ -95,9 +95,8 @@ pub fn cmd_tokens(positional: &[String], opt_val: impl Fn(&str) -> Option<String
 
 fn model(positional: &[String], opt_val: &impl Fn(&str) -> Option<String>) -> Result<String> {
     // positional[0] is the subcommand; the model may follow it positionally, as `sn run` allows.
-    opt_val("--model")
-        .or_else(|| positional.get(1).cloned())
-        .ok_or_else(|| Error::msg("tokenize/detokenize need --model <gguf>"))
+    crate::model::choose(&|n| opt_val(n), positional.get(1).cloned(), "sn tokenize/detokenize/tokens --model <gguf>")
+        .map(|c| c.path)
 }
 
 fn read_inputs(files: &[String]) -> Result<Vec<Vec<u8>>> {

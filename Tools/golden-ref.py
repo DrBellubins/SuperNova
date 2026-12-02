@@ -21,7 +21,10 @@ Keep the corpus frozen once captured: every later phase is measured against thes
 """
 import argparse, gzip, json, os, signal, subprocess, sys, time, urllib.request
 
-DEF_MODEL = "/home/justin/Documents/AI/Models/SenseLoop/SenseNova-Loop-9B-Q4_K_M.gguf"
+import model_path  # the model default lives in one place, see Tools/model_path.py
+# The image the gates run against is whatever `sn` would load: $SN_MODEL first, then the
+# configured default ($SN_HOME/models/default), then the Q4_K_M release.
+DEF_MODEL = model_path.model()
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOK = os.path.join(HERE, "tok")
 DEF_SERVER = "/home/justin/Documents/Github/llama.cpp-opensensenova/build/bin/llama-server"

@@ -2,7 +2,8 @@
 """Probe the reference server's /tokenize request and response shape (one model load)."""
 import json, os, signal, subprocess, sys, time, urllib.request
 
-MODEL = "/home/justin/Documents/AI/Models/SenseLoop/SenseNova-Loop-9B-Q4_K_M.gguf"
+import model_path  # the model default lives in one place, see Tools/model_path.py
+MODEL = model_path.model()
 SERVER = "/home/justin/Documents/Github/llama.cpp-opensensenova/build/bin/llama-server"
 PORT = 8124
 

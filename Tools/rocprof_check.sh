@@ -9,7 +9,7 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 FORK=${FORK:-/home/justin/Documents/Github/llama.cpp-opensensenova}
 SERVER=${SERVER:-$FORK/build/bin/llama-server}
-MODEL=${MODEL:-/home/justin/Documents/AI/Models/SenseLoop/SenseNova-Loop-9B-Q4_K_M.gguf}
+MODEL=${MODEL:-$("$(dirname "${BASH_SOURCE[0]}")/model-path.sh")}
 OUT=${OUT:-/tmp/rp2}
 PORT=${PORT:-8123}
 CTXS=${CTXS:-4096}

@@ -21,7 +21,8 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MODEL = os.environ.get("SN_MODEL", "/home/justin/Documents/AI/Models/SenseLoop/SenseNova-Loop-9B-Q4_K_M.gguf")
+import model_path  # $SN_MODEL, else the image `sn` would load
+MODEL = model_path.model()
 
 
 def run(cmd, **kw):

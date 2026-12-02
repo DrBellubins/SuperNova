@@ -348,12 +348,8 @@ fn request_on(stream: &mut std::net::TcpStream) -> Result<Option<Request>> {
 }
 
 pub fn cmd_serve(positional: &[String], opt_val: impl Fn(&str) -> Option<String>) -> Result<String> {
-    let path = positional
-        .get(1)
-        .cloned()
-        .or_else(|| opt_val("--model"))
-        .or_else(|| opt_val("-m"))
-        .ok_or_else(|| Error::msg("usage: sn serve <model.gguf> [--host H] [--port P] [--ctx N] [--parallel N]"))?;
+    let chosen = crate::model::choose(&opt_val, positional.get(1).cloned(), "sn serve <model.gguf> [--host H] [--port P] [--ctx N] [--parallel N]")?;
+    let path = chosen.path;
     let host = opt_val("--host").unwrap_or_else(|| "127.0.0.1".into());
     let port: u16 = opt_val("--port").unwrap_or_else(|| "8080".into()).parse().map_err(|_| Error::msg("--port is not a number"))?;
     let ctx: usize = opt_val("--ctx").and_then(|v| v.parse().ok()).unwrap_or(4096);

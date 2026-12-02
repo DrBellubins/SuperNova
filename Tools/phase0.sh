@@ -15,7 +15,9 @@
 # Usage: Tools/phase0.sh [output-dir]        env: CTXS PASS NGL DECODE_TOKENS PROMPT_FILE PORT0
 set -u
 
-MODEL=${MODEL:-/home/justin/Documents/AI/Models/SenseLoop/SenseNova-Loop-9B-Q4_K_M.gguf}
+# $MODEL wins, then $SN_MODEL, then whatever `sn` would load (Tools/model-path.sh is that order,
+# in one place).
+MODEL=${MODEL:-$("$(dirname "${BASH_SOURCE[0]}")/model-path.sh")}
 FORK=${FORK:-/home/justin/Documents/Github/llama.cpp-opensensenova}
 SERVER=${SERVER:-$FORK/build/bin/llama-server}
 OUT=${1:-/tmp/phase0}

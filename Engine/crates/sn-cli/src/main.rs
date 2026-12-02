@@ -17,6 +17,7 @@ use sn_core::plan::{Hyperparams, Plan};
 
 mod chat;
 mod convert;
+mod model;
 mod score;
 mod serve;
 mod text;
@@ -25,9 +26,11 @@ const USAGE: &str = "\
 sn — SuperNova inference engine
 
 usage:
-  sn dump --plan <model.gguf> [--json]     execution plan + per-token weight budget
-  sn dump --tensors <model.gguf> [--json]  per-tensor table (name, dims, type, bytes)
-  sn dump --meta <model.gguf>              GGUF metadata
+  sn model [--json]                      the image `sn` would load with no --model, and its type census
+                                         (--model M → $SN_MODEL → $SN_HOME/models/default)
+  sn dump --plan [<model.gguf>] [--json]     execution plan + per-token weight budget
+  sn dump --tensors [<model.gguf>] [--json]  per-tensor table (name, dims, type, bytes)
+  sn dump --meta [<model.gguf>]              GGUF metadata
   sn ref --model <model.gguf> (--tokens <id,id,...> | --tokens-file <f>)
          [--dump <dir>] [--dump-only p1,p2] [--iters N] [--limit-exec N] [--threads N] [--top N] [--json]
          [--logits-out <f>] [--f16-weights] [--f16-acts] [--kv-f16] [--attn-f16] [--rope-adjacent]
@@ -44,7 +47,7 @@ usage:
   sn gpu phase6 --model M                  every cache/recurrence kernel against its scalar oracle
   sn gpu stages --model M --golden ID      replay the decode program one execution at a time and
                                          name the first one that leaves the Phase 2 stage dumps
-  sn run --model M --golden ID [-n N] [--ctx C] [--kv f16|q8_0|q4_0]
+  sn run [--model M] --golden ID [-n N] [--ctx C] [--kv f16|q8_0|q4_0]
          [--ref-tokens K] [--bench N] [--drop cls,..] [--drop-match label-substring]
          [--draft K] [--accept greedy|typical[:tau]] [--sp-check]
          [--raw|--fused]                   prefill + decode on the GPU; the Phase 6/7 gates
@@ -58,13 +61,16 @@ usage:
   sn convert hf --in <checkpoint-dir> --out <image.gguf> [--mtp quantize|f32] [--jobs N]
   sn convert splice --base <a.gguf> --other <b.gguf> --roles '<glob>,<glob>' --out <o.gguf>
                                          AWQ safetensors -> engine-native q4_ag128 image (AWQ phase B)
-  sn score --model M [--top K] [--against prev.json] [--out out.json]
+  sn score [--model M] [--top K] [--against prev.json] [--out out.json]
          (--golden id | -p TEXT | ids-file...)  cross-entropy/perplexity of a text under this model,
                                          and a quality diff against another model's saved rows (awq E)
   sn tokenize --model M [--no-parse-special] [--join] [--stats] [file...]
                                          text -> token ids (Phase 10.1); stdin when no file
   sn detokenize --model M [ids-file]      token ids -> bytes (Phase 10.1)
   sn tokens --model M [--sample TEXT]     vocabulary facts: specials, kinds, counts
+
+With no `--model` (and no positional path) every command loads the image `sn model` prints:
+$SN_MODEL, else $SN_HOME/models/default. `Tools/install-models.sh` registers and chooses it.
 
 Text is tokenised by SuperNova's own GGUF BPE; `Tools/tok` and `Tools/detok` are the oracles it is
 measured against, not the implementation (Docs/design-plan.md §7 Phase 10.1).
@@ -98,11 +104,10 @@ fn run(argv: &[String]) -> sn_core::Result<String> {
     match argv.first().map(|s| s.as_str()) {
         None | Some("-h") | Some("--help") | Some("help") => Ok(USAGE.to_string()),
         Some("info") => Ok(info()),
+        Some("model") => model::cmd_model(&opt_val),
         Some("dump") => {
-            let path = positional
-                .get(1)
-                .ok_or_else(|| sn_core::Error::msg("dump needs a model path"))?;
-            let g = Gguf::open(path)?;
+            let m = model::choose(&opt_val, positional.get(1).cloned(), "sn dump (--plan|--tensors|--meta) <model.gguf>")?;
+            let g = m.open()?;
             if flag("--meta") {
                 dump_meta(&g)
             } else if flag("--tensors") {
@@ -136,9 +141,8 @@ fn run(argv: &[String]) -> sn_core::Result<String> {
 /// compare against a transliteration of GGML's own dequantiser.
 fn cmd_deq(positional: &[String], opt_val: impl Fn(&str) -> Option<String>) -> sn_core::Result<String> {
     use std::io::Write as _;
-    let path = opt_val("--model")
-        .or_else(|| positional.get(1).cloned())
-        .ok_or_else(|| sn_core::Error::msg("deq needs --model <gguf>"))?;
+    let m = model::choose(&opt_val, positional.get(1).cloned(), "sn deq --model <gguf> --tensor <name> --row N --out <f>")?;
+    let path = m.path;
     let name = opt_val("--tensor").ok_or_else(|| sn_core::Error::msg("deq needs --tensor <name>"))?;
     let row = opt_val("--row")
         .map(|v| v.parse::<usize>())
@@ -175,13 +179,8 @@ fn cmd_ref(
     flag: impl Fn(&str) -> bool,
 ) -> sn_core::Result<String> {
     let _ = argv;
-    let path = match opt_val("--model") {
-        Some(p) => p,
-        None => positional
-            .get(1)
-            .cloned()
-            .ok_or_else(|| sn_core::Error::msg("ref needs a model path"))?,
-    };
+    let m = model::choose(&opt_val, positional.get(1).cloned(), "sn ref --model <model.gguf> (--tokens <id,..> | --tokens-file <f>)")?;
+    let path = m.path;
     let tokens = match (opt_val("--tokens"), opt_val("--tokens-file"), opt_val("--prompt-file")) {
         (Some(s), _, _) => parse_ids(&s)?,
         (_, Some(f), _) => parse_ids(&std::fs::read_to_string(&f)?)
@@ -349,6 +348,8 @@ fn parse_ids(s: &str) -> sn_core::Result<Vec<u32>> {
     Ok(out)
 }
 
+/// `sn info`: the build, and the image it would load — the one-line way to ask "which default am I
+/// on?" (`Docs/custom-quant-plan.md` §5.1).
 fn info() -> String {
     let mut s = String::new();
     writeln!(s, "SuperNova {}", env!("CARGO_PKG_VERSION")).unwrap();
@@ -359,18 +360,51 @@ fn info() -> String {
     )
     .unwrap();
     writeln!(s, "  plan          : Docs/design-plan.md (Phase 0 baseline: Docs/baseline.md)").unwrap();
+    s += &model_report();
+    s
+}
+
+/// The default-model block, shared by `sn info` and `sn model --json` readers.
+fn model_report() -> String {
+    use sn_core::paths;
+    let mut s = String::new();
+    writeln!(s).unwrap();
+    writeln!(s, "model resolution: --model M → ${} → ${}/models/default", paths::MODEL_ENV, paths::HOME_ENV).unwrap();
+    match paths::resolve_model(None) {
+        Ok(r) => {
+            writeln!(s, "  default         : {}  [{}]", r.path.display(), r.source.label()).unwrap();
+            match Gguf::open(&r.path) {
+                Ok(g) => writeln!(s, "  weights         : {}", sn_core::gguf::census_line(&g.census())).unwrap(),
+                Err(e) => writeln!(s, "  weights         : {e}").unwrap(),
+            }
+        }
+        Err(e) => {
+            // The resolver's own text already lists every candidate, every known image and the
+            // `ln -sfn` that would configure one; printing the table again would only double it.
+            s.push_str(&e.to_string());
+            s.push('\n');
+            return s;
+        }
+    }
+    writeln!(s, "  known images   :").unwrap();
+    for (k, hit) in paths::known_models() {
+        match hit {
+            Some(p) => writeln!(s, "    {:<13} {}  [{}]", k.alias, k.what, p.display()).unwrap(),
+            None => writeln!(s, "    {:<13} {}  [not found]", k.alias, k.what).unwrap(),
+        }
+    }
     s
 }
 
 /// Minimal JSON emitter: no dependency, and it keeps brace escaping out of format strings.
-struct Json {
+pub(crate) struct Json {
     s: String,
     indent: usize,
     first: bool,
 }
 
 impl Json {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Json { s: String::new(), indent: 0, first: true }
     }
     fn nl(&mut self) {
@@ -386,7 +420,7 @@ impl Json {
         self.first = false;
         self.nl();
     }
-    fn begin(&mut self, key: Option<&str>, open: &str) {
+    pub(crate) fn begin(&mut self, key: Option<&str>, open: &str) {
         self.sep();
         if let Some(k) = key {
             write!(self.s, "{}: ", json_str(k)).unwrap();
@@ -395,7 +429,7 @@ impl Json {
         self.indent += 1;
         self.first = true;
     }
-    fn end(&mut self, close: &str) {
+    pub(crate) fn end(&mut self, close: &str) {
         self.indent -= 1;
         if !self.first {
             self.nl();
@@ -404,14 +438,14 @@ impl Json {
         self.first = false;
     }
     /// `"key": <raw value text>`
-    fn field(&mut self, key: &str, value: String) {
+    pub(crate) fn field(&mut self, key: &str, value: String) {
         self.sep();
         write!(self.s, "{}: {value}", json_str(key)).unwrap();
     }
-    fn field_num(&mut self, key: &str, v: impl std::fmt::Display) {
+    pub(crate) fn field_num(&mut self, key: &str, v: impl std::fmt::Display) {
         self.field(key, v.to_string());
     }
-    fn finish(self) -> String {
+    pub(crate) fn finish(self) -> String {
         let mut s = self.s;
         s.push('\n');
         s
@@ -632,6 +666,7 @@ fn dump_plan(g: &Gguf, as_json: bool) -> sn_core::Result<String> {
         plan.n_mhc_executions(),
         plan.n_mhc_executions() * 2
     )?;
+    writeln!(s, "types            : {}", sn_core::gguf::census_line(&g.census()))?;
     writeln!(
         s,
         "weights          : {:.3} GB stored -> {:.3} GB streamed per token   (x{:.2} loop re-read)",
@@ -715,7 +750,7 @@ fn dump_plan(g: &Gguf, as_json: bool) -> sn_core::Result<String> {
     Ok(s)
 }
 
-fn json_str(s: &str) -> String {
+pub(crate) fn json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {

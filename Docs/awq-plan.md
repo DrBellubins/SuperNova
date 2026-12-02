@@ -1149,7 +1149,11 @@ made the download look unusable for 3 days was only a constraint on *running* it
   4. **The cheap path to a usable quantisation is ours to build:** convert the bf16 source with our
      own encoder and gate it tensor-by-tensor against the source (F.0's `--dequant-f32` plus
      `orig-audit`), instead of waiting for a corrected AWQ. `orig-audit --mode weights` is now the
-     quantisation gate that needs no reference file, no corpus and no GPU.
+     quantisation gate that needs no reference file, no corpus and no GPU. **This is what happened**,
+     and it is written up in `Docs/custom-quant-plan.md`: the source-native `q4_ag128` image builds,
+     scores 100 % within half a lattice step there, and is +33.83 % t/s — but costs 1.09 ppl at
+     4.19 bpw, so it did not become the default (`Docs/bench.md` §13). The `q4_ag128` encoding stays,
+     the AWQ bridge does not ship.
 
 
 ---

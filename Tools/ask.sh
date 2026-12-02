@@ -14,13 +14,13 @@
 # The engine's own report (device, program size, t/s, cache state) goes to stderr, so stdout is
 # only the continuation: `Tools/ask.sh ... 2>/dev/null`, or --quiet, to drop it.
 #
-# Model defaults to $SN_MODEL, then the SenseNova-Loop-9B-Q4_K_M.gguf path in Docs/bench.md.
+# Model defaults to $SN_MODEL, then to whatever `sn` itself would load (Tools/model-path.sh).
 # Needs the same prerequisites as any Phase 6 run: `cargo build --release` (in Engine/),
 # Tools/{tok,detok}, and `./Tools/build-kernels.sh` (the kernel images in Engine/target/hip/).
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-MODEL=${SN_MODEL:-/home/justin/Documents/AI/Models/SenseLoop/SenseNova-Loop-9B-Q4_K_M.gguf}
+MODEL=${SN_MODEL:-$("$(dirname "${BASH_SOURCE[0]}")/model-path.sh")}
 SN=$ROOT/Engine/target/release/sn
 QUIET=0
 PROMPT=""

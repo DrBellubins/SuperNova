@@ -507,6 +507,70 @@ impl Gguf {
     pub fn n_tensors(&self) -> usize {
         self.tensors.len()
     }
+
+    /// An element-type census: how many tensors use each type and how many bytes they occupy.
+    ///
+    /// This is the one-line answer to "which image am I looking at" (`Docs/custom-quant-plan.md`
+    /// §5.1): the reference reads `177 × q4_k, 33 × q6_k, 280 × f32`, a source-native image reads
+    /// `210 × q4_ag128, 280 × f32`, and a mixed build reads both. Printed in every banner and in
+    /// `sn info`, because a default that changed underneath someone has to be visible in the output.
+    pub fn census(&self) -> Vec<TypeCensus> {
+        let mut rows: Vec<TypeCensus> = Vec::new();
+        for t in &self.tensors {
+            let name = qtypes::name(t.ty);
+            match rows.iter_mut().find(|r| r.type_name == name) {
+                Some(r) => {
+                    r.n_tensors += 1;
+                    r.elements += t.n_elts();
+                    r.bytes += t.size;
+                }
+                None => rows.push(TypeCensus {
+                    type_name: name,
+                    type_id: t.ty,
+                    n_tensors: 1,
+                    elements: t.n_elts(),
+                    bytes: t.size,
+                }),
+            }
+        }
+        // Most bytes first: the census is read top-down, and the row that decides an image's
+        // character (q4_k vs q4_ag128 vs f32) is the heaviest one.
+        rows.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(b.n_tensors.cmp(&a.n_tensors)));
+        rows
+    }
+}
+
+/// One element type's share of an image. See [`Gguf::census`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeCensus {
+    pub type_name: String,
+    pub type_id: u32,
+    pub n_tensors: usize,
+    pub elements: u64,
+    pub bytes: u64,
+}
+
+/// `210 × q4_ag128 (4.52 GiB), 280 × f32 (953.6 MiB)` — one line, so a banner cannot bury it.
+pub fn census_line(rows: &[TypeCensus]) -> String {
+    rows.iter()
+        .map(|r| format!("{} × {} ({})", r.n_tensors, r.type_name, human_bytes(r.bytes)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A byte count in binary units, the way `sn-hip`'s report prints sizes (`4.519 GiB`).
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut v = n as f64;
+    let mut u = 0usize;
+    while v >= 1024.0 && u + 1 < UNITS.len() {
+        v /= 1024.0;
+        u += 1;
+    }
+    format!("{v:.3} {}", UNITS[u])
 }
 
 struct ParsedHeader {
@@ -1044,6 +1108,40 @@ mod tests {
         m.dequant_row(0, &mut row);
         assert!(row.iter().all(|v| *v == 0.0)); // scale bytes are zero, so every value is 0 * zp
         assert_eq!(std::fs::metadata(&path).unwrap().len(), total);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_census_counts_tensors_and_bytes_per_element_type() {
+        // A three-type image, because the census exists to tell `177 x q4_k, 33 x q6_k, 280 x f32`
+        // apart from `210 x q4_ag128, 280 x f32`: counts, bytes, and the heaviest type first.
+        let dir = std::env::temp_dir().join(format!("sn-gguf-census-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("census.gguf");
+        let mut w = Writer::create(&path, 32).unwrap();
+        w.kv("general.architecture", Value::Str("sensenova_loop".into()));
+        let n_q4ag = w.reserve("blk.0.ffn_gate.weight", &[256, 1, 1, 1], 2, qtypes::ty::Q4_AG128).unwrap();
+        let n_q4k = w.reserve("blk.0.attn_q.weight", &[256, 1, 1, 1], 2, qtypes::ty::Q4_K).unwrap();
+        let n_f32 = w.reserve("blk.0.ssm_norm.weight", &[4, 1, 1, 1], 1, ty::F32).unwrap();
+        w.finish_header().unwrap();
+        w.write_at(n_q4ag, &vec![0u8; 134]).unwrap(); // two 67-byte blocks
+        w.write_at(n_q4k, &vec![0u8; 144]).unwrap(); // one 144-byte super-block
+        w.write_at(n_f32, &vec![0u8; 16]).unwrap();
+        w.finish().unwrap();
+        drop(w);
+
+        let g = Gguf::open(&path).unwrap();
+        let rows = g.census();
+        assert_eq!(
+            rows.iter().map(|r| (r.type_name.as_str(), r.n_tensors, r.bytes)).collect::<Vec<_>>(),
+            // heaviest first: 144 > 134 > 16
+            vec![("q4_k", 1, 144), ("q4_ag128", 1, 134), ("f32", 1, 16)]
+        );
+        let line = census_line(&rows);
+        assert!(line.starts_with("1 × q4_k (144 B), 1 × q4_ag128 (134 B), 1 × f32 (16 B)"), "{line}");
+        // The census adds up to the same bytes the reader reports for the whole image.
+        assert_eq!(rows.iter().map(|r| r.bytes).sum::<u64>(), g.stored_weight_bytes());
+        assert_eq!(human_bytes(2048), "2.000 KiB");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

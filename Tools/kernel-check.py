@@ -27,7 +27,10 @@ import subprocess
 import sys
 import time
 
-DEF_MODEL = "/home/justin/Documents/AI/Models/SenseLoop/SenseNova-Loop-9B-Q4_K_M.gguf"
+import model_path  # the model default lives in one place, see Tools/model_path.py
+# The image the gates run against is whatever `sn` would load: $SN_MODEL first, then the
+# configured default ($SN_HOME/models/default), then the Q4_K_M release.
+DEF_MODEL = model_path.model()
 DUMP_ONLY = "mhc.,l.,l_out.,gdn.,ffn.,attn."
 
 

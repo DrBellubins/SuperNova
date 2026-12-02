@@ -55,9 +55,8 @@ pub fn cmd_kernels(opt_val: &dyn Fn(&str) -> Option<String>) -> Result<String> {
 
 /// `sn gpu route`: the fused route and merge replayed on the reference's own stage dumps.
 pub fn cmd_route(positional: &[String], opt_val: &dyn Fn(&str) -> Option<String>) -> Result<String> {
-    let model = opt_val("--model")
-        .or_else(|| positional.get(2).cloned())
-        .ok_or_else(|| sn_core::Error::msg("sn gpu route --model <gguf> --dump <dir> [--execs 4-11]"))?;
+    let chosen = crate::model::choose(opt_val, positional.get(2).cloned(), "sn gpu route --model <gguf> --dump <dir> [--execs 4-11]")?;
+    let model = chosen.path.clone();
     let dump = opt_val("--dump").ok_or_else(|| sn_core::Error::msg("sn gpu route needs --dump <stage-dump-dir>"))?;
     let g = Gguf::open(&model)?;
     let plan = Plan::build(Hyperparams::from_gguf(&g)?)?;
@@ -135,9 +134,8 @@ pub fn cmd_stages(positional: &[String], opt_val: &dyn Fn(&str) -> Option<String
     use sn_hip::decode::Fusion as Fus;
     use sn_hip::driver::{Engine, EngineCfg};
 
-    let model = opt_val("--model")
-        .or_else(|| positional.get(2).cloned())
-        .ok_or_else(|| sn_core::Error::msg("sn gpu stages --model <gguf> --golden <id> [--step 1]"))?;
+    let chosen = crate::model::choose(opt_val, positional.get(2).cloned(), "sn gpu stages --model <gguf> --golden <id> [--step 1]")?;
+    let model = chosen.path.clone();
     let gid = opt_val("--golden").ok_or_else(|| sn_core::Error::msg("stages needs --golden <id> (a tokenised golden prompt)"))?;
     let step = opt_val("--step").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).max(1);
     // `--deep N`: stop after execution N and compare every internal buffer that execution writes.
@@ -188,7 +186,7 @@ pub fn cmd_stages(positional: &[String], opt_val: &dyn Fn(&str) -> Option<String
     let n = plan.hp.n_embd;
     eng.stage(0, prompt[0], 0)?;
 
-    let mut out = format!("{}\nmodel: {model}\ngolden {gid}: comparing {} engine execution(s) against the Phase 2 reference at token {ntok}\n", sub_info(&eng), nops);
+    let mut out = format!("{}\n{}\ngolden {gid}: comparing {} engine execution(s) against the Phase 2 reference at token {ntok}\n", sub_info(&eng), chosen.banner(&g), nops);
     out += &format!("reference stage dumps: {}\n\n", dir.display());
     out += &format!("program: {} scheduled nodes = {} launches; spec: {} ops + {} pinned copies; last execution ends at spec op {}\n", nops, eng.ops_for(0), nsched, ibase, ends.last().map(|e| e.1).unwrap_or(0));
     out += "  il blk kind  hidden a/b or cur         ffn branch            last op\n";
@@ -350,7 +348,8 @@ pub fn cmd_gemm(
             Some(v) => v.parse::<usize>().map_err(|e| sn_core::Error::msg(format!("{name}: {e}"))),
         }
     };
-    let path = opt_val("--model").ok_or_else(|| sn_core::Error::msg("gemm needs --model <gguf>"))?;
+    let chosen = crate::model::choose(opt_val, None, "sn gpu gemm --model <gguf>")?;
+    let path = chosen.path.clone();
     let g = Gguf::open(&path)?;
     let plan = Plan::build(Hyperparams::from_gguf(&g)?)?;
     let sub = Substrate::open()?;
@@ -364,9 +363,9 @@ pub fn cmd_gemm(
     let shapes = sn_hip::gemm::model_shapes(&g, &plan)?;
     let roles = shapes.iter().filter(|s| !s.variant).count();
     let mut out = format!(
-        "{}\nmodel: {}\nplan: {} blocks, n_embd = {}\n{} Phase 5 kernels registered\n{} GEMM roles in the model ({} entries: a role that uses two quant classes is gated in both)\n",
+        "{}\n{}\nplan: {} blocks, n_embd = {}\n{} Phase 5 kernels registered\n{} GEMM roles in the model ({} entries: a role that uses two quant classes is gated in both)\n",
         sub.dev.info,
-        path,
+        chosen.banner(&g),
         plan.n_layer,
         plan.hp.n_embd,
         n5,
@@ -511,7 +510,8 @@ pub fn cmd_gemm(
 /// it read, which is what `Tools/awq-kernel-check.py` feeds to `Tools/awq_ref.py` so the two halves
 /// of the gate cover the same tensors.
 pub fn cmd_dq(opt_val: &dyn Fn(&str) -> Option<String>) -> Result<String> {
-    let path = opt_val("--model").ok_or_else(|| sn_core::Error::msg("dq needs --model <image>"))?;
+    let chosen = crate::model::choose(opt_val, None, "sn gpu dq --model <gguf> [--rows N]")?;
+    let path = chosen.path.clone();
     let rows = match opt_val("--rows") {
         None => sn_hip::gemm::DQ_ROWS_DEFAULT,
         Some(v) => v.parse::<usize>().map_err(|e| sn_core::Error::msg(format!("--rows: {e}")))?,
@@ -529,9 +529,9 @@ pub fn cmd_dq(opt_val: &dyn Fn(&str) -> Option<String>) -> Result<String> {
     let prim = shapes.iter().filter(|s| !s.variant).count();
     let weight_bytes: usize = shapes.iter().map(|s| s.bytes).sum();
     let mut out = format!(
-        "{}\nmodel: {}\n{} shape entries ({prim} primaries), {weight_bytes} B of representative weights\n",
+        "{}\n{}\n{} shape entries ({prim} primaries), {weight_bytes} B of representative weights\n",
         sub.dev.info,
-        path,
+        chosen.banner(&g),
         shapes.len()
     );
     let t = sn_hip::program::Timer::new(&sub.dev)?;
@@ -603,7 +603,7 @@ pub fn cmd_fusion(opt_val: &dyn Fn(&str) -> Option<String>) -> Result<String> {
         }
     };
     let reps = num("--reps", 50)?;
-    let default_sweeps = plan_sweeps(opt_val("--model").as_deref())?;
+    let default_sweeps = plan_sweeps(opt_val("--model").or_else(crate::model::implicit).as_deref())?;
     let sweeps = num("--sweeps", default_sweeps)?;
     let trials = num("--trials", 5)?;
     let mut sub = Substrate::open()?;
@@ -637,9 +637,8 @@ pub fn cmd_ops(
     opt_val: &dyn Fn(&str) -> Option<String>,
     flag: &dyn Fn(&str) -> bool,
 ) -> Result<String> {
-    let model = opt_val("--model")
-        .or_else(|| positional.get(2).cloned())
-        .ok_or_else(|| sn_core::Error::msg("sn hip ops --model <gguf> [--fused] [--ladder]"))?;
+    let chosen = crate::model::choose(opt_val, positional.get(2).cloned(), "sn hip ops --model <gguf> [--fused] [--ladder]")?;
+    let model = chosen.path.clone();
     let g = Gguf::open(&model)?;
     let plan = Plan::build(Hyperparams::from_gguf(&g)?)?;
     let n_ctx = opt_val("--ctx").and_then(|v| v.parse::<usize>().ok()).unwrap_or(8192);
@@ -702,7 +701,8 @@ fn trunk(plan: &Plan) -> usize {
 
 /// `sn gpu phase6`: every Phase 6 kernel against its scalar oracle, on the checkpoint's geometry.
 pub fn cmd_phase6(opt_val: &dyn Fn(&str) -> Option<String>) -> Result<String> {
-    let path = opt_val("--model").ok_or_else(|| sn_core::Error::msg("phase6 needs --model <gguf>"))?;
+    let chosen = crate::model::choose(opt_val, None, "sn gpu phase6 --model <gguf>")?;
+    let path = chosen.path.clone();
     let g = Gguf::open(&path)?;
     let plan = Plan::build(Hyperparams::from_gguf(&g)?)?;
     let mut sub = Substrate::open()?;
@@ -718,7 +718,7 @@ pub fn cmd_phase6(opt_val: &dyn Fn(&str) -> Option<String>) -> Result<String> {
     let checks = sn_hip::phase6::phase6_checks(&p6, &mut h, &plan.hp.dims, plan.hp.d_conv, plan.hp.rms_eps)?;
     let failing: Vec<&Check> = checks.iter().filter(|c| !c.ok()).collect();
     let mut out = format!("{}\n", sub.dev.info);
-    out += &format!("model: {path}\n{} Phase 4 + {} Phase 5 + {} Phase 6 kernels registered\n", n4, n5, n6);
+    out += &format!("{}\n{} Phase 4 + {} Phase 5 + {} Phase 6 kernels registered\n", chosen.banner(&g), n4, n5, n6);
     out += "Phase 6 kernels vs sn_core::oracle (deterministic inputs, real geometry)\n";
     out += &check::report(&checks);
     out += &format!("\nGATE: {} ({} checks, {} failing)\n", if failing.is_empty() { "PASS" } else { "FAIL" }, checks.len(), failing.len());
@@ -734,7 +734,8 @@ pub fn cmd_phase6(opt_val: &dyn Fn(&str) -> Option<String>) -> Result<String> {
 /// ~1e3-magnitude random vectors a softmax is peaked enough that an oracle comparison in f32 is
 /// ill-conditioned, and "bit-identical to the kernel Phase 6 proves" is the stronger statement.
 pub fn cmd_prefill(opt_val: &dyn Fn(&str) -> Option<String>) -> Result<String> {
-    let path = opt_val("--model").ok_or_else(|| sn_core::Error::msg("prefill needs --model <gguf>"))?;
+    let chosen = crate::model::choose(opt_val, None, "sn gpu prefill --model <gguf>")?;
+    let path = chosen.path.clone();
     let g = Gguf::open(&path)?;
     let plan = Plan::build(Hyperparams::from_gguf(&g)?)?;
     let mut sub = Substrate::open()?;
@@ -759,7 +760,7 @@ pub fn cmd_prefill(opt_val: &dyn Fn(&str) -> Option<String>) -> Result<String> {
     )?;
     let failing: Vec<&Check> = checks.iter().filter(|c| !c.ok()).collect();
     let mut out = format!("{}\n", sub.dev.info);
-    out += &format!("model: {path}\n{} Phase 8 kernels resolved\n", sn_hip::prefill::PHASE8_SPECS.len());
+    out += &format!("{}\n{} Phase 8 kernels resolved\n", chosen.banner(&g), sn_hip::prefill::PHASE8_SPECS.len());
     out += "Phase 8 chunk kernels vs sn_core::oracle and vs the decode kernels they replace\n";
     out += &check::report(&checks);
     out += &format!("\nGATE: {} ({} checks, {} failing)\n", if failing.is_empty() { "PASS" } else { "FAIL" }, checks.len(), failing.len());
@@ -778,7 +779,8 @@ pub fn cmd_prefill(opt_val: &dyn Fn(&str) -> Option<String>) -> Result<String> {
 pub fn cmd_pfstages(positional: &[String], opt_val: &dyn Fn(&str) -> Option<String>) -> Result<String> {
     let _ = positional;
     let dump_at = opt_val("--dump-at").and_then(|v| v.parse::<usize>().ok());
-    let path = opt_val("--model").ok_or_else(|| sn_core::Error::msg("pfstages needs --model <gguf>"))?;
+    let chosen = crate::model::choose(opt_val, None, "sn gpu pfstages --model <gguf> --ids <file>")?;
+    let path = chosen.path.clone();
     let g = Gguf::open(&path)?;
     let plan = Plan::build(Hyperparams::from_gguf(&g)?)?;
     let prompt = sn_hip::driver::read_ids(&opt_val("--ids").ok_or_else(|| sn_core::Error::msg("pfstages needs --ids <file>"))?)?;

@@ -62,7 +62,10 @@ pub fn cmd_chat(argv: &[String], opt_val: impl Fn(&str) -> Option<String>) -> Re
         Some("chatml") => template = Template::Chatml,
         Some("native") => template = Template::Native,
         Some("auto") | None => {
-            if let Some(m) = opt_val("--model") {
+            // With no `--model`, the configured default decides the template too; with neither, the
+            // existing ChatML fallback is what runs (a default that does not exist is not an error
+            // here, because the template can be named explicitly).
+            if let Some(m) = opt_val("--model").or_else(crate::model::implicit) {
                 let gg = Gguf::open(&m).map_err(|e| Error::msg(format!("{m}: {e}")))?;
                 let t = gg.opt_str("tokenizer.chat_template").unwrap_or("").to_string();
                 if !t.contains("im_start") {

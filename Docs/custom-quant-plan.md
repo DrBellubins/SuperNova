@@ -12,8 +12,15 @@ sections and reuses their measurements rather than repeating them.
 > negative — but **G3 fails: ppl 10.859**, worse than the double-quant image it was meant to replace.
 > At 4.19 bpw the `q4_ag128` lattice is 1.47× coarser than Q4_K's, so removing the double quantisation
 > *added* error. E1 (MSE clip) reduces weight error and makes the model worse (10.964), so it is
-> dropped. Phase 3 (default flip, corpus re-freeze) does not happen; the mixed-build option stays, and
-> G4 (§10.7) says the damage is additive and 64 % of it lives in FFN + attention q/k/v.
+> dropped. The mixed-build option stays, and G4 (§10.7) says the damage is additive and 64 % of it
+> lives in FFN + attention q/k/v.
+>
+> **Phase 3 (2026-12-02, §11).** The default machinery is built — `paths::resolve_model`
+> (`--model` → `$SN_MODEL` → `$SN_HOME/models/default`, images addressable by name), the element-type
+> census in every banner, `sn info`/`sn model`, and the checkers off hard-coded paths — but the default
+> is registered as **`q4_k_m`, by name**: G3 is red, so the image that ships is the one that passes its
+> quality gates. Flipping it is `Tools/install-models.sh --default <alias>`. The corpus re-freeze (§5.2)
+> stays gated by D2 and did not happen: `Docs/golden/` is untouched.
 
 ---
 
@@ -272,8 +279,8 @@ AWQ-format compatibility layer, no removal of `q4_k`/`q6_k`, no GGUF re-read of 
 | 4 | E0 image through **G0 – G3, G7** | G1 ≥ 99 %, G3 ppl ≤ 10.44, G7 ≥ +30 % | 0.5 session |
 | 5 | G4 bidirectional family ablation (the "who pays" table) | every family explained | 0.5 session |
 | 6 | E1 clip search, kept only if it clears its margin | G3 + 0.05 | 0.5 – 1 session |
-| 7 | D1/D2 ratified → corpus re-freeze + `paths::resolve_model` + banner census | `sn run` with no `--model` loads the new image; `SN_MODEL=` override proven | 1 session |
-| 8 | tools/docs flip + `bench.md` §13 memo | every checker green on the new default | 0.5 session |
+| 7 | D1/D2 ratified → corpus re-freeze + `paths::resolve_model` + banner census | **done 2026-12-02 (§11)**, except the re-freeze: resolution, `sn info`/`sn model` and the banner census are in, and both halves of the gate are proven (`sn run` with no `--model` loads `q4_k_m`; `SN_MODEL=q4ag-src` loads the other). The re-freeze waits for G3 (D2). | 1 session |
+| 8 | tools/docs flip + `bench.md` §13 memo | **done 2026-12-02 (§11)**: the checkers resolve the model instead of naming one, and `bench.md` §13 records the decision and why the default did not move. "every checker green on the new default" = green on `q4_k_m`, which is what they ran against before. | 0.5 session |
 | 9 | *(optional)* E2 imatrix + G8 | D4 answered first | 1 – 2 sessions |
 
 Ship after 8. Item 9 is a quality project that rides along once the default is right, and it is the
@@ -475,3 +482,58 @@ not as "better"). Keeping `q4_k` for FFN + attention and taking `q4_ag128` every
 about **+0.035 nats** (ppl ≈ 10.14, inside the ≤ 10.44 margin) — but the byte side of that choice has
 to be priced per family (`sn dump --tensors` on both images, or `Tools/roofline.py`) before it is worth
 building, since `embed`/`head` are where most of the 1.34 GB/token difference sits.
+
+---
+
+## 11. Phase 3 result (2026‑12‑02): the mechanism shipped, the default did not move
+
+Sequence row 7 was run with its precondition unchanged and still unsatisfied — G3 is red — so Phase 3
+is implemented as **the mechanism plus an explicit decision**, not as a flip:
+
+| §5 item | state |
+|---|---|
+| 5.1 `paths::resolve_model` — `--model <path\|name>` → `$SN_MODEL` → `$SN_HOME/models/default` → error | **done.** `sn-core::paths` (`choose_model` is pure: the filesystem and the name table are injected, so the precedence is tested without touching a real `$SN_HOME` — 6 new tests). Used by `run`, `serve`, `chat`, `score`, `gpu *`, `bench *`, `hip ops`, `ref`, `deq`, `dump`, `tokenize/detokenize/tokens`, `model`, `info`. |
+| 5.1 the error names every candidate and the known images | **done**, and it resolves names: `SN_MODEL=q4ag-src` works. A set-but-unmatched `$SN_MODEL` is an *error*, not a quiet fall-through to the default — an override that does nothing is the worst kind of silent change. |
+| 5.1 `$SN_HOME` + `models/default` as a symlink, no registry | **done.** `Tools/install-models.sh` registers `q4_k_m` / `q4ag-src` / `q4ag-double` as symlinks and points `default` at one (`--default <alias>`). |
+| 5.1 banner prints the resolved path, where it came from, and the type census | **done** — `sn-cli::model::Chosen::banner` + `Gguf::census` (`177 × q4_k, 33 × q6_k, 280 × f32` vs `210 × q4_ag128, 280 × f32`), in `sn run`, `sn gpu gemm/dq/phase6/prefill/route`, `sn dump --plan`, `sn info`, `sn model --json`. An explicitly named `--model` prints its path without the `[from …]` suffix; anything inherited says so. |
+| 5.1 `sn info` answers "which default am I on?" | **done.** `sn model` (path only, for scripts) and `sn model --json` (path + source + census) come with it. |
+| 5.2 re-freeze the corpus | **not done, correctly.** D2's precondition is G7 **and** G3 green; G3 is red, so `Docs/golden/` is byte-for-byte untouched and still belongs to the image the default loads. If the default ever moves, 5.2 runs as written. |
+| 5.3 tools take `$SN_MODEL` / the default instead of hard-coded paths | **done** for the checkers and benches: `Tools/model_path.py` (python) and `Tools/model-path.sh` (shell) implement `$SN_MODEL` → `sn model` → the Q4_K_M fallback, and `golden-check/-ref/-embd`, `text-check`, `chat-check`, `openai-check`, `position-check`, `prefix-check`, `kernel-check`, `probe-tokenize`, `phase0.sh`, `probe-branch.sh`, `rocprof_check.sh`, `ask.sh`, `mtp-reference.sh` now use them. `--model` still wins; a **positional** path still beats the environment, so no existing invocation changed model. `quant-ab.py` stays positional (it exists to compare two images); `orig-audit.py`'s default stays the reference file (it is the truth side of G1, not a model to run). |
+| 5.3 `bench.md` §13 memo, `design-plan.md`, `awq-plan` forward reference | **done.** |
+
+**The default is `q4_k_m`, by name.** That is the image that passes its quality gates, and §10.3 is why
+the fast one is not: a bit-faithful 4-bit encoding at 4.19 bpw is a 1.47× coarser lattice, so
+`q4ag-src` is 0.11 nats/token and 1.09 ppl worse than the reference at +33.83 % t/s. Nothing here
+argues for the flip; it builds the road the flip travels on:
+
+```sh
+Tools/install-models.sh --default q4ag-src                      # machine-wide
+SN_MODEL=q4ag-src sn run --golden p1-capital -n 8               # one invocation
+sn run --model Engine/target/q4ag-src/…gguf                     # spelled out, unchanged behaviour
+```
+
+Gate evidence for row 7 (`sn run` with no `--model` loads the default; `SN_MODEL=` overrides it):
+
+```
+model: …/SenseNova-Loop-9B-Q4_K_M.gguf  [from $SN_HOME/models/default]  weights: 177 × q4_k (3.562 GiB), 33 × q6_k (1.831 GiB), 280 × f32 (16.130 MiB)
+model: …/SenseNova-Loop-9B-q4ag-src.gguf  [from $SN_MODEL (by name)]      weights: 210 × q4_ag128 (4.483 GiB), 280 × f32 (16.130 MiB)
+```
+
+Both banners are the same command line (`sn run --golden p1-capital`) apart from the environment, which
+is the point: the census is what makes the difference visible without reading the path twice.
+
+`cargo test -p sn-core --lib` 128 pass; clippy `-D warnings` clean on `sn-core`/`sn-cli`. Two defects
+were caught while wiring this: `Gguf::census` ordering had to be by bytes (a count ordering hides the
+`q4_k` vs `q4_ag128` distinction behind 280 f32 tensors), and the first version of the resolver's
+error text listed the known images twice (once via the resolver, once via `sn info`'s own table) —
+the message is now built by one function, `paths::model_not_found_message`, and tested directly rather
+than through the real environment, so it no longer changes with what happens to be registered on the
+machine running the tests.
+
+**Open follow-ups this phase left, deliberately:**
+1. A **mixed build** (`requant --roles '<glob>' --keep '<glob>'`, encoder E0, `q4_k` kept for FFN +
+   attention q/k/v) is the only route through G3 that §10 leaves open; §10.7 prices its quality cost
+   at ≈ +0.035 nats. Its byte cost must be priced per family first, and if it clears G3 the default
+   becomes that image — through this same mechanism, with 5.2 run for real.
+2. `sn gpu phase6`'s MTP gap from §10.2 (`gemv_q4_ag128_rows` has no launch in the speculative verify
+   program) is unrelated to the default and still open.

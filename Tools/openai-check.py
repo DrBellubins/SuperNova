@@ -22,6 +22,8 @@ import json
 import os
 import socket
 import sys
+
+import model_path  # the model default lives in one place, see Tools/model_path.py
 import urllib.error
 import urllib.request
 
@@ -151,7 +153,9 @@ def err_type(resp):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="http://127.0.0.1:8080")
-    ap.add_argument("--model", default="SenseNova-Loop-9B-Q4_K_M.gguf")
+    # the served alias is the basename of whatever image `sn serve` loads, so the default
+    # follows the default image instead of naming one file
+    ap.add_argument("--model", default=os.path.basename(model_path.model()))
     ap.add_argument("--api-key", default=os.environ.get("SN_API_KEY"))
     ap.add_argument("--require-sdk", action="store_true")
     ap.add_argument("--session", default="openai-check")

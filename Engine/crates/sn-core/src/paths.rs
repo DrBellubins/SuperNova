@@ -13,7 +13,7 @@
 //! each ancestor of the working directory, then against each ancestor of the running executable's
 //! directory. The first candidate that exists wins. A path handed in by the caller is used verbatim.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Directories to try, in order: the working directory and its ancestors, then the directory of the
 /// running executable and its ancestors. Deduplicated by string, deepest first, so the closest hit
@@ -68,6 +68,285 @@ pub fn resolve_dir(rel: &str) -> Option<PathBuf> {
     resolve(rel, true)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Which model an invocation loads when it does not name one (`Docs/custom-quant-plan.md` §5.1).
+//
+// `sn` had no default: every command required `--model`, and there was nothing to change when a new
+// image became the one to ship. "The default" is therefore a *resolution order*, and the middle of
+// it is a symlink (`$SN_HOME/models/default`), which keeps the engine free of a registry and makes
+// rollback one `ln -sfn`. An explicit path is still never rewritten — but a name (`q4_k_m`) is
+// accepted too, so `SN_MODEL=q4_k_m` is a shorter rollback than typing a path.
+// ---------------------------------------------------------------------------------------------
+
+/// Overrides the resolved model, exactly as `--model` does.
+pub const MODEL_ENV: &str = "SN_MODEL";
+/// Where `models/default` lives. Defaults to `~/.local/share/sensenova`.
+pub const HOME_ENV: &str = "SN_HOME";
+/// A directory to look for the images named in [`KNOWN_MODELS`] when they are not registered under
+/// `$SN_HOME/models`. One line in a shell profile points it at a checkout of the model files.
+pub const MODEL_DIR_ENV: &str = "SN_MODEL_DIR";
+
+/// An image this project can name. `file` is the basename it is recognised by; `hints` are
+/// repository-relative directories it is built into, searched through [`roots`] like every other
+/// default asset, so a fresh checkout can say where each image is (or is not) without a registry.
+pub struct KnownModel {
+    pub alias: &'static str,
+    pub what: &'static str,
+    pub file: &'static str,
+    pub hints: &'static [&'static str],
+}
+
+pub const KNOWN_MODELS: &[KnownModel] = &[
+    KnownModel {
+        alias: "q4_k_m",
+        what: "the Q4_K_M release — the reference every gate is measured against",
+        file: "SenseNova-Loop-9B-Q4_K_M.gguf",
+        hints: &[],
+    },
+    KnownModel {
+        alias: "q4ag-src",
+        what: "source-native q4_ag128 (fastest; quality gate G3 is red — custom-quant-plan §10)",
+        file: "SenseNova-Loop-9B-q4ag-src.gguf",
+        hints: &["Engine/target/q4ag-src", "Engine/target"],
+    },
+    KnownModel {
+        alias: "q4ag-double",
+        what: "q4_ag128 requant of the release (a double quantisation, kept for comparison)",
+        file: "SenseNova-Loop-9B-q4ag.gguf",
+        hints: &["Engine/target/q4ag", "Engine/target"],
+    },
+];
+
+/// Where a model path came from. Printed in every banner: a default that changes underneath someone
+/// is the failure mode to make visible (§5.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelSource {
+    Cli,
+    /// `--model q4_k_m`: a name from [`KNOWN_MODELS`], not a path.
+    CliName,
+    Env,
+    EnvName,
+    /// `$SN_HOME/models/default`.
+    DefaultLink,
+}
+
+impl ModelSource {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ModelSource::Cli => "--model",
+            ModelSource::CliName => "--model (by name)",
+            ModelSource::Env => "$SN_MODEL",
+            ModelSource::EnvName => "$SN_MODEL (by name)",
+            ModelSource::DefaultLink => "$SN_HOME/models/default",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedModel {
+    pub path: PathBuf,
+    pub source: ModelSource,
+}
+
+/// `$SN_HOME`, or `~/.local/share/sensenova` when it is not set.
+pub fn sn_home() -> PathBuf {
+    if let Some(h) = std::env::var_os(HOME_ENV) {
+        let h = h.to_string_lossy();
+        if !h.trim().is_empty() {
+            return expand_tilde(&h);
+        }
+    }
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join(".local/share/sensenova")
+}
+
+/// The directory images are registered in (`models/default` is a symlink into it).
+pub fn model_dir() -> PathBuf {
+    sn_home().join("models")
+}
+
+/// The default link itself. It is allowed not to exist — that is what "no default" means.
+pub fn default_model_link() -> PathBuf {
+    model_dir().join("default")
+}
+
+fn expand_tilde(s: &str) -> PathBuf {
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(s)
+}
+
+fn non_empty(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()).filter(|v| !v.trim().is_empty())
+}
+
+/// Directories an image named in [`KNOWN_MODELS`] may live in: the registration directory, then
+/// `$SN_MODEL_DIR`, then the build directories under each ancestor of the cwd or the executable.
+fn name_search_dirs() -> Vec<PathBuf> {
+    let mut out = vec![model_dir()];
+    if let Some(d) = non_empty(MODEL_DIR_ENV) {
+        out.push(expand_tilde(&d));
+    }
+    for root in roots() {
+        for k in KNOWN_MODELS {
+            for h in k.hints {
+                out.push(root.join(h));
+            }
+        }
+    }
+    out.iter().enumerate().map(|(i, p)| (i, p.clone())).filter(|(i, p)| !out[..*i].iter().any(|q| q == p)).map(|(_, p)| p).collect()
+}
+
+/// The names an alias may be registered under inside `$SN_HOME/models`: `Tools/install-models.sh`
+/// links the bare alias, and a hand-made link may be spelled `<alias>.gguf`.
+fn registered_names(alias: &str) -> [String; 2] {
+    [alias.to_string(), format!("{alias}.gguf")]
+}
+
+/// Resolve one of [`KNOWN_MODELS`]' names to a file, or `None`: first what is registered under
+/// `$SN_HOME/models`, then the release's own basename anywhere in [`name_search_dirs`].
+pub fn find_model_name(name: &str) -> Option<PathBuf> {
+    let k = KNOWN_MODELS.iter().find(|k| k.alias == name)?;
+    let dirs = name_search_dirs();
+    for n in registered_names(k.alias).iter() {
+        for dir in &dirs {
+            let p = dir.join(n);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    for dir in dirs {
+        let p = dir.join(k.file);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Every named image with where it was found (`None` = not found), for the error text and `sn info`.
+pub fn known_models() -> Vec<(&'static KnownModel, Option<PathBuf>)> {
+    let dirs = name_search_dirs();
+    KNOWN_MODELS
+        .iter()
+        .map(|k| {
+            let hit = registered_names(k.alias)
+                .iter()
+                .flat_map(|n| dirs.iter().map(move |d| d.join(n)))
+                .chain(dirs.iter().map(|d| d.join(k.file)))
+                .find(|p| p.is_file());
+            (k, hit)
+        })
+        .collect()
+}
+
+/// A `~`-relative or absolute spec that is a file, if it is one.
+fn spec_as_file(spec: &str, exists: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    let p = expand_tilde(spec.trim());
+    if exists(&p) {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// The order itself, with the filesystem and the name table injected so the precedence is testable:
+/// explicit (`--model`) → `$SN_MODEL` → `$SN_HOME/models/default`. Each spec is tried as a path and
+/// then as a name. A `$SN_MODEL` that is set but does not exist is an error rather than a quiet
+/// fall-through to the default — an override that does nothing is the worst kind of silent change.
+///
+/// Returns the chosen path and source, or the list of candidates that were tried.
+pub fn choose_model(
+    cli: Option<&str>,
+    env_model: Option<&str>,
+    default_link: &Path,
+    by_name: &dyn Fn(&str) -> Option<PathBuf>,
+    exists: &dyn Fn(&Path) -> bool,
+) -> std::result::Result<ResolvedModel, Vec<String>> {
+    let mut tried: Vec<String> = Vec::new();
+    for (spec, path_src, name_src) in [
+        (cli, ModelSource::Cli, ModelSource::CliName),
+        (env_model, ModelSource::Env, ModelSource::EnvName),
+    ] {
+        let Some(spec) = spec.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+            if spec.is_some() {
+                tried.push(format!("{} = set but empty", path_src.label()));
+            } else {
+                tried.push(format!("{} not given", path_src.label()));
+            }
+            continue;
+        };
+        if let Some(p) = spec_as_file(spec, exists) {
+            return Ok(ResolvedModel { path: p, source: path_src });
+        }
+        if let Some(p) = by_name(spec) {
+            return Ok(ResolvedModel { path: p, source: name_src });
+        }
+        tried.push(format!("{} = {spec} (no such file, and not a known image name)", path_src.label()));
+    }
+    if cli.map(|s| !s.trim().is_empty()).unwrap_or(false) || env_model.map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        // An override was named and nothing matched it: say so instead of loading a different model.
+        tried.push(format!("{} = {} (not consulted: an override was named)", ModelSource::DefaultLink.label(), default_link.display()));
+        return Err(tried);
+    }
+    tried.push(format!("{} = {} ({})", ModelSource::DefaultLink.label(), default_link.display(), if exists(default_link) { "exists" } else { "does not exist" }));
+    if exists(default_link) {
+        return Ok(ResolvedModel { path: default_link.to_path_buf(), source: ModelSource::DefaultLink });
+    }
+    Err(tried)
+}
+
+/// The error every command shows when nothing resolves: each candidate searched, every image this
+/// project knows and where it is, and the one `ln -sfn` that would configure a default. A fresh
+/// checkout should be able to read this and know what to do, which is why it is built from the
+/// search state rather than from a generic "model not found".
+pub fn model_not_found_message(cli: Option<&str>, tried: &[String]) -> String {
+    let head = match cli.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(spec) => format!("nothing matches the model {spec:?} (it is not a readable file and not a name below).\n"),
+        None => String::from("no model was named, and no default is configured.\n"),
+    };
+    let mut s = head;
+    for t in tried {
+        s.push_str("  tried: ");
+        s.push_str(t);
+        s.push('\n');
+    }
+    s.push_str("  images this project knows by name:\n");
+    for (k, hit) in known_models() {
+        match hit {
+            Some(p) => s.push_str(&format!("    {:<13} {}  [{}]\n", k.alias, k.what, p.display())),
+            None => s.push_str(&format!("    {:<13} {}  [not found]\n", k.alias, k.what)),
+        }
+    }
+    s.push_str(&format!(
+        "  to set a default: mkdir -p {} && ln -sfn <image.gguf> {}",
+        model_dir().display(),
+        default_model_link().display()
+    ));
+    s
+}
+
+/// Resolve the model to load: `--model <path|name>` → `$SN_MODEL` → `$SN_HOME/models/default`.
+/// The error names every candidate searched and every image this project knows about (§5.1: a fresh
+/// checkout must be self-explaining).
+pub fn resolve_model(cli: Option<&str>) -> crate::Result<ResolvedModel> {
+    match choose_model(cli, non_empty(MODEL_ENV).as_deref(), &default_model_link(), &find_model_name, &|p: &Path| p.exists()) {
+        // Report the file, not the symlink: `$SN_HOME/models/default` is how the choice was made
+        // (and is printed as its source), but the banner should name the bytes that were opened.
+        Ok(r) => Ok(ResolvedModel {
+            path: std::fs::canonicalize(&r.path).unwrap_or(r.path),
+            ..r
+        }),
+        Err(tried) => Err(crate::Error::msg(model_not_found_message(cli, &tried))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,6 +370,84 @@ mod tests {
         assert!(resolve_file("Docs/golden/definitely-not-a-corpus.tsv").is_none());
         assert!(resolve_dir("no/such/directory").is_none());
         assert!(resolve_file("   ").is_none());
+    }
+
+    // ---- the default model (`Docs/custom-quant-plan.md` §5.1) -------------------------------
+
+    /// A filesystem that is a set of paths, and a name table that is a map. `choose_model` takes
+    /// them as arguments so the precedence is testable without touching the real `$SN_MODEL`.
+    struct Fx { files: Vec<&'static str>, names: Vec<(&'static str, &'static str)> }
+    impl Fx {
+        fn exists(&self) -> impl Fn(&Path) -> bool + '_ {
+            move |p: &Path| self.files.iter().any(|f| Path::new(f) == p)
+        }
+        fn by_name(&self) -> impl Fn(&str) -> Option<PathBuf> + '_ {
+            move |n: &str| self.names.iter().find(|(a, _)| *a == n).map(|(_, p)| PathBuf::from(p))
+        }
+    }
+    const DEFAULT: &str = "/home/sn/.local/share/sensenova/models/default";
+
+    #[test]
+    fn an_explicit_path_beats_the_env_and_the_default() {
+        let fx = Fx { files: vec!["/a/explicit.gguf", "/env/model.gguf", DEFAULT], names: vec![] };
+        let r = choose_model(Some("/a/explicit.gguf"), Some("/env/model.gguf"), Path::new(DEFAULT), &fx.by_name(), &fx.exists()).unwrap();
+        assert_eq!((r.path.to_str().unwrap(), r.source), ("/a/explicit.gguf", ModelSource::Cli));
+    }
+
+    #[test]
+    fn without_an_explicit_path_the_env_comes_before_the_default_link() {
+        let fx = Fx { files: vec!["/env/model.gguf", DEFAULT], names: vec![] };
+        let r = choose_model(None, Some("/env/model.gguf"), Path::new(DEFAULT), &fx.by_name(), &fx.exists()).unwrap();
+        assert_eq!(r.source, ModelSource::Env);
+        let r = choose_model(None, None, Path::new(DEFAULT), &fx.by_name(), &fx.exists()).unwrap();
+        assert_eq!((r.path.to_str().unwrap(), r.source), (DEFAULT, ModelSource::DefaultLink));
+    }
+
+    #[test]
+    fn an_image_name_is_accepted_where_a_path_is_expected() {
+        let fx = Fx {
+            files: vec!["/x/SenseNova-Loop-9B-Q4_K_M.gguf"],
+            names: vec![("q4_k_m", "/x/SenseNova-Loop-9B-Q4_K_M.gguf")],
+        };
+        let r = choose_model(Some("q4_k_m"), None, Path::new(DEFAULT), &fx.by_name(), &fx.exists()).unwrap();
+        assert_eq!((r.path.to_str().unwrap(), r.source), ("/x/SenseNova-Loop-9B-Q4_K_M.gguf", ModelSource::CliName));
+        // A path is tried before a name, so a real file called `q4_k_m` is not shadowed by the table.
+        let fx2 = Fx { files: vec!["q4_k_m"], names: fx.names.clone() };
+        assert_eq!(choose_model(Some("q4_k_m"), None, Path::new(DEFAULT), &fx2.by_name(), &fx2.exists()).unwrap().source, ModelSource::Cli);
+    }
+
+    #[test]
+    fn an_override_that_matches_nothing_does_not_silently_load_the_default() {
+        let fx = Fx { files: vec![DEFAULT], names: vec![] };
+        let e = choose_model(None, Some("/env/typo.gguf"), Path::new(DEFAULT), &fx.by_name(), &fx.exists()).unwrap_err();
+        assert!(e.iter().any(|t| t.contains("$SN_MODEL") && t.contains("no such file")), "{e:?}");
+        assert!(e.iter().any(|t| t.contains("not consulted")), "{e:?}");
+    }
+
+    #[test]
+    fn with_nothing_configured_the_error_lists_every_candidate_and_every_known_image() {
+        // Through the pure resolver and the message builder, so the assertions do not depend on what
+        // happens to be registered in `$SN_HOME` on the machine running the test.
+        let fx = Fx { files: vec![], names: vec![] };
+        let tried = choose_model(None, None, Path::new(DEFAULT), &fx.by_name(), &fx.exists()).unwrap_err();
+        let e = model_not_found_message(None, &tried);
+        for want in ["SN_MODEL", "models/default", "q4_k_m", "q4ag-src", "q4ag-double", "ln -sfn"] {
+            assert!(e.contains(want), "the error text is missing {want}:\n{e}");
+        }
+    }
+
+    #[test]
+    fn the_known_image_names_are_unique_and_each_names_one_gguf() {
+        let mut seen: Vec<&str> = Vec::new();
+        for k in KNOWN_MODELS {
+            assert!(!seen.contains(&k.alias), "duplicate alias {}", k.alias);
+            seen.push(k.alias);
+            assert!(k.file.ends_with(".gguf") && !k.file.contains('/'), "{}", k.file);
+            assert!(!k.what.is_empty());
+        }
+        // A name that is not in the table resolves to nothing, so a typo is reported, not guessed.
+        assert!(find_model_name("q4_k").is_none());
+        assert!(find_model_name("no-such-image").is_none());
     }
 
     #[test]
