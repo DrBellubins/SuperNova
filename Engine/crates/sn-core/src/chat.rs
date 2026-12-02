@@ -878,7 +878,11 @@ fn reply_markers() -> Vec<String> {
 ///   an answer;
 /// * a call block, open or closed, is a call: a name is enough to report one, and a client that gets
 ///   `finish_reason: "tool_calls"` must find the call there;
-/// * everything else is content, with the block spans cut out of it.
+/// * an **orphan closing** think tag opens a block too. This checkpoint carries `<think>` and its close
+///   as control tokens (248068 / 248069 — `sn tokens`), and a model that opens its thinking with the
+///   *token* leaves nothing behind for a detokeniser that drops specials: the body arrives with no
+///   opener and a bare close at the end of it. The close means what the opener would have.
+/// * everything else is content, with the block spans and any leftover framing tag cut out of it.
 pub fn parse_reply(text: &str) -> Reply {
     let mut r = Reply::default();
     let open = think();
@@ -897,46 +901,128 @@ pub fn parse_reply(text: &str) -> Reply {
             }
         }
     }
+    // The orphan close, measured only when no opener answered.
+    if r.reasoning.is_none() {
+        if let Some(e) = rest.find(&close) {
+            r.reasoning = Some(rest[..e].trim_matches('\n').to_string());
+            rest = rest[e + close.len()..].to_string();
+        }
+    }
     // The calls, in order. Each block is `<call-tag>\n<function=NAME>\n(<parameter=k>\nv\n</parameter>\n)*\n</function>\n<end-call-tag>`,
     // and the parser accepts it truncated anywhere after the name.
-    let (c, ec) = (call(), end_call());
     let mut prose = String::new();
+    let blocks = call_blocks(&rest);
     let mut at = 0usize;
-    while let Some(rel) = rest[at..].find(&c) {
-        let start = at + rel;
-        prose.push_str(&rest[at..start]);
-        let body_start = start + c.len();
-        let end = rest[body_start..]
-            .find(&ec)
-            .map(|e| body_start + e + ec.len());
-        let body_end = end.unwrap_or(rest.len());
-        r.calls.push(parse_call(&rest[body_start..body_end]));
-        at = body_end;
+    for b in &blocks {
+        prose.push_str(&rest[at..b.start]);
+        r.calls.push(parse_call(&rest[b.body_start..b.end]));
+        at = b.end;
     }
     prose.push_str(&rest[at..]);
+    strip_framing(&mut prose);
     r.content = prose.trim_matches('\n').to_string();
     r
 }
 
-/// One rendered call block, possibly truncated. The name comes from `<function=NAME>`; each
-/// `<parameter=k>` span becomes an argument, converted from the Python the renderer wrote.
+/// One call block inside a completion, as byte ranges of the text it was found in.
+struct CallBlock {
+    /// Where the `<call>` marker starts.
+    start: usize,
+    /// Where the block's body starts (after the marker) and where it ends (after the closing marker,
+    /// or at the end of the text when the completion has not written one yet).
+    body_start: usize,
+    end: usize,
+    /// Whether the completion closed this block. A streamed call whose block is still open cannot be
+    /// projected to a finished JSON object — see `arguments_prefix`.
+    closed: bool,
+}
+
+/// Every call block in `text`, in order. One scanner for both readers: `parse_reply` (the
+/// authoritative parse) and `ReplyStream` (which needs the raw block to project it).
+fn call_blocks(text: &str) -> Vec<CallBlock> {
+    let (c, ec) = (call(), end_call());
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while let Some(rel) = text[at..].find(&c) {
+        let start = at + rel;
+        let body_start = start + c.len();
+        let (end, closed) = match text[body_start..].find(&ec) {
+            Some(e) => (body_start + e + ec.len(), true),
+            None => (text.len(), false),
+        };
+        out.push(CallBlock { start, body_start, end, closed });
+        at = end;
+    }
+    out
+}
+
+/// Remove framing tags that survived the split. A model that writes half a block (`</function>` with
+/// no call, a stray close) otherwise puts a control token into the answer a user reads, and a client
+/// that renders `content` verbatim has to show it.
+fn strip_framing(text: &mut String) {
+    for t in [
+        think(),
+        end_think(),
+        call(),
+        end_call(),
+        tag("function"),
+        tag_end("function"),
+        tag("parameter"),
+        tag_end("parameter"),
+    ] {
+        while let Some(p) = text.find(&t) {
+            text.replace_range(p..p + t.len(), "");
+        }
+    }
+}
+
+/// One call block read far enough to be rendered two ways: the name, the arguments the completion has
+/// finished writing, and the parameter it is still in the middle of.
+type CallParts = (String, Vec<(String, Json)>, Option<(String, String)>);
+
+/// A call block, truncated or not, as the one `ToolCall` it describes: the authoritative reading,
+/// which folds an unfinished parameter into the values rather than holding it back.
 fn parse_call(block: &str) -> ToolCall {
-    let mut out = ToolCall::default();
+    let (name, mut args, tail) = call_parts(block);
+    if let Some((k, v)) = tail {
+        // A parameter the completion never closed: take what is there rather than dropping it.
+        args.push((k, py_to_json(&v)));
+    }
+    ToolCall { name, arguments: Json::Obj(args).dump() }
+}
+
+/// The name of a call, but only once its tag has been terminated (`>` or a newline). `call_parts`
+/// answers with the longest name visible so far, which is what a final parse needs and what an
+/// incremental announcement must not send.
+fn complete_name(block: &str) -> Option<String> {
+    let f = "<function=";
+    let a = block.find(f)? + f.len();
+    let rest = &block[a..];
+    let end = rest.find(['>', '\n'])?;
+    Some(rest[..end].trim().to_string())
+}
+
+/// The pieces of a call block, truncated or not: the name, the arguments the completion has finished
+/// writing, and the parameter it is still in the middle of (its key and raw text).
+///
+/// The unfinished parameter is kept separate on purpose. Folding it into the values — which is what
+/// `parse_call` does, because a truncated call still has to be reported — produces a JSON object that
+/// is *not* a prefix of the object the finished call will have, and a stream cannot take a byte back.
+/// `arguments_prefix` is the other reading of the same parts.
+fn call_parts(block: &str) -> CallParts {
     let f_open = "<function=".to_string();
-    let Some(a) = block.find(&f_open) else {
-        return out;
+    let name = match block.find(&f_open) {
+        Some(a) => {
+            let after = &block[a + f_open.len()..];
+            after.split(['>', '\n']).next().unwrap_or("").trim().to_string()
+        }
+        None => String::new(),
     };
-    let after = &block[a + f_open.len()..];
-    out.name = after
-        .split(['>', '\n'])
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string();
     // The renderer writes the attribute form (`<parameter=key>`), so that is what is searched for.
     let (p_open, p_close) = ("<parameter=".to_string(), tag_end("parameter"));
     let mut at = 0usize;
     let mut args: Vec<(String, Json)> = Vec::new();
+    let mut tail = None;
     while let Some(rel) = block[at..].find(&p_open) {
         let start = at + rel;
         let head = &block[start + p_open.len()..];
@@ -944,16 +1030,128 @@ fn parse_call(block: &str) -> ToolCall {
         let key = head[..gt].trim().to_string();
         let body = &head[gt + 1..];
         let Some(rel_end) = body.find(&p_close) else {
-            // A parameter the completion never closed: take what is there rather than dropping it.
             if !body.trim().is_empty() {
-                args.push((key, py_to_json(body.trim())));
+                tail = Some((key, body.trim().to_string()));
             }
             break;
         };
         args.push((key, py_to_json(body[..rel_end].trim())));
         at = start + p_open.len() + gt + 1 + rel_end + p_close.len();
     }
-    out.arguments = Json::Obj(args).dump();
+    (name, args, tail)
+}
+
+/// The arguments of a possibly-unfinished call, spelled as a **prefix** of the JSON the finished call
+/// will have. Not the same as `parse_call`'s answer, and the difference is the whole point:
+///
+/// * `{"a":"1"}` is not a prefix of `{"a":"1","b":"2"}` — the closing brace moves. So the brace is
+///   only written once the block is closed, and everything before it streams.
+/// * a value that has begun with a quote is committed to being a string, so its text written so far —
+///   with the closing quote left off — *is* a prefix: `"Osl` is a prefix of `"Oslo"`. This is what
+///   makes a long argument (a query, a patch, a URL) arrive while it is written instead of in one
+///   block at the end.
+/// * a value that has not begun with a quote is not committed to anything — `4` may still become `42`,
+///   `4.5` or the string `"4 files"` — so it is held until its tag closes.
+fn arguments_prefix(parts: &[(String, Json)], tail: Option<(&str, &str)>, closed: bool) -> String {
+    let mut out = String::from("{");
+    let mut first = true;
+    let comma = |out: &mut String, first: &mut bool| {
+        if !*first {
+            out.push(',');
+        }
+        *first = false;
+    };
+    for (k, v) in parts {
+        comma(&mut out, &mut first);
+        out.push_str(&Json::Str(k.clone()).dump());
+        out.push(':');
+        out.push_str(&v.dump());
+    }
+    if let Some((k, raw)) = tail {
+        // A key whose value has not committed to a form is not a prefix either: the pair may yet
+        // disappear entirely (an empty value is dropped by the parse).
+        if let Some(text) = projected_value(raw) {
+            comma(&mut out, &mut first);
+            out.push_str(&Json::Str(k.to_string()).dump());
+            out.push(':');
+            out.push_str(&text);
+        }
+    } else if closed {
+        out.push('}');
+    }
+    out
+}
+
+/// The prefix of the JSON a value that is still being written will have, or `None` while it has not
+/// committed to a form. A value commits as soon as it cannot become anything but a string:
+///
+/// * it opened with a quote — then the text written so far, with the closing quote left off, is the
+///   prefix (`"Osl` of `"Oslo"`);
+/// * or it spells something no literal can start with (`Osl`, `4 files`, `/tmp/x`) — then the parse
+///   will produce that text as a string, so `"Osl` is the prefix and it streams;
+/// * otherwise it is held: `4` may become `42`, `Tru` may become `True`, `{'a': 1}` may become a
+///   container, and all three are spelled differently from a string.
+fn projected_value(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let q = t.chars().next()?;
+    if q == '\'' || q == '"' {
+        let esc = Json::Str(unescape_py(&t[q.len_utf8()..])).dump();
+        // `"…"` minus the closing quote: the longest prefix that is still valid by construction.
+        return Some(esc[..esc.len() - 1].to_string());
+    }
+    if still_ambiguous_literal(t) {
+        return None;
+    }
+    // Exactly what the parse will do to this text — `Json::Str(text)` — minus the closing quote.
+    let esc = Json::Str(t.to_string()).dump();
+    Some(esc[..esc.len() - 1].to_string())
+}
+
+/// Whether text written so far could still turn into something other than a string. Every answer here
+/// only decides how much is *held*, never what is claimed, so erring towards `true` is safe.
+fn still_ambiguous_literal(t: &str) -> bool {
+    if t.is_empty() {
+        return true;
+    }
+    let b0 = t.chars().next().expect("non-empty");
+    if b0 == '{' || b0 == '[' {
+        // A container, or a string that happens to start with a brace.
+        return true;
+    }
+    // The keywords `py_to_json` swaps and the ones its JSON fallback parses.
+    if ["True", "False", "None", "null", "true", "false", "null"]
+        .iter()
+        .any(|k| k.starts_with(t))
+    {
+        return true;
+    }
+    // A number, or the beginning of one.
+    t.chars().all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'))
+}
+
+/// The inverse of `render_value`'s string escaping: the few escapes Python and JSON agree on.
+pub(crate) fn unescape_py(inner: &str) -> String {
+    let mut out = String::new();
+    let mut it = inner.chars();
+    while let Some(ch) = it.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match it.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\'') => out.push('\''),
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
     out
 }
 
@@ -974,29 +1172,7 @@ pub fn py_to_json(s: &str) -> Json {
     match (b[0], b[b.len() - 1]) {
         (b'\'' | b'"', q) if q == b[0] && t.len() >= 2 => {
             // A quoted string: unescape the few escapes Python and JSON agree on.
-            let inner = &t[1..t.len() - 1];
-            let mut out = String::new();
-            let mut it = inner.chars();
-            while let Some(ch) = it.next() {
-                if ch != '\\' {
-                    out.push(ch);
-                    continue;
-                }
-                match it.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('r') => out.push('\r'),
-                    Some('\'') => out.push('\''),
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                    None => out.push('\\'),
-                }
-            }
-            return Json::Str(out);
+            return Json::Str(unescape_py(&t[1..t.len() - 1]));
         }
         (b'{', b'}') | (b'[', b']') => {
             // A dict or list. The JSON parser handles a Python-literal body *except* for the
@@ -1085,22 +1261,93 @@ fn py_container(t: &str) -> Json {
 
 /// The streaming half: the same split, applied to a completion as it grows.
 ///
-/// It re-parses the text it has seen on every push and emits only what it has not emitted before —
-/// the same "diff against what has already been decoded" rule `drive()` uses for stop sequences, and
-/// for the same reason: an incremental tag matcher is where a half-seen tag leaks into the answer.
-/// The tail that could still turn into a marker is held back, so a client never sees `<thi`.
+/// It re-reads the text it has seen on every push and emits only what it has not emitted before — the
+/// same "diff against what has already been decoded" rule `drive()` uses for stop sequences, and for
+/// the same reason: an incremental tag matcher is where a half-seen tag leaks into the answer. The tail
+/// that could still turn into a marker is held back, so a client never sees `<thi`.
+///
+/// It has three channels, because a streamed turn has three things in it: reasoning, content, and
+/// calls. Calls matter most and were the last ones left: a call used to exist only in `finish`, so a
+/// client saw *nothing* for as long as the model wrote one and then the whole thing at once — which is
+/// what an agent's every turn looked like: one block. `CallDelta` is the shape a streaming client
+/// concatenates: the chunk that first names a call carries its `id` and `name`, the ones after it carry
+/// more `arguments` bytes and nothing else.
+///
+/// **Where it differs from `parse_reply`, and why that is not an accident:** text is attributed *once*,
+/// in the order it arrives, to whichever channel is current when it arrives. `parse_reply` may look back
+/// and re-read a span once the whole completion is known; a stream cannot take bytes back. So a thinking
+/// block whose opening tag never arrived (this checkpoint writes the body of its thinking and closes it:
+/// the opener is the `<think>` *control token*, which the detokeniser drops) is streamed as content,
+/// while the same text parsed at the end is reasoning. That is the honest answer — nothing was known
+/// when it was sent — and the alternative is the one this file exists to prevent: holding the whole turn
+/// back until its shape is provable, which is exactly "text arrives in blocks".
 #[derive(Clone, Debug, Default)]
 pub struct ReplyStream {
     seen: String,
-    sent_content: usize,
-    sent_reasoning: usize,
     markers: Vec<String>,
+    /// Which channel text after `pos` belongs to. A think tag opens it; only its close ends it.
+    mode: Mode,
+    /// How many bytes of `seen` have been attributed. This is the whole difference from `parse_reply`.
+    pos: usize,
+    /// Inside a call block: its text is arguments, never prose.
+    inside_call: bool,
+    /// A region that has not emitted anything yet starts after a tag or at the start of the turn, and
+    /// the newlines framing it are not part of it (`parse_reply` trims the same ones).
+    fresh_region: bool,
+    /// Per call index: the name already announced (empty = none) and the argument bytes already sent.
+    sent_calls: Vec<SentCall>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Mode {
+    #[default]
+    Content,
+    Reasoning,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tag {
+    ThinkOpen,
+    ThinkClose,
+    CallOpen,
+    CallClose,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SentCall {
+    name: String,
+    args: String,
+}
+
+/// What one push made attributable.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReplyDelta {
+    pub reasoning: String,
+    pub content: String,
+    pub calls: Vec<CallDelta>,
+}
+
+impl ReplyDelta {
+    pub fn is_empty(&self) -> bool {
+        self.reasoning.is_empty() && self.content.is_empty() && self.calls.is_empty()
+    }
+}
+
+/// One increment of one call. `id`/`name` are set on the header chunk only; `arguments` is the new
+/// tail of the JSON text, empty when there is nothing new to say.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CallDelta {
+    pub index: usize,
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
 }
 
 impl ReplyStream {
     pub fn new() -> ReplyStream {
         ReplyStream {
             markers: reply_markers(),
+            fresh_region: true,
             ..Default::default()
         }
     }
@@ -1122,35 +1369,176 @@ impl ReplyStream {
         best
     }
 
-    /// Feed the whole completion decoded so far; get the new reasoning and content bytes.
-    pub fn push(&mut self, text: &str) -> (String, String) {
+    /// Feed the whole completion decoded so far; get whatever part of it is now attributable.
+    pub fn push(&mut self, text: &str) -> ReplyDelta {
         self.seen = text.to_string();
         let cut = self.seen.len() - self.held(&self.seen);
-        let r = parse_reply(&self.seen[..cut]);
-        let reasoning = r.reasoning.unwrap_or_default();
-        let (d_re, d_ct) = (
-            reasoning[self.sent_reasoning..].to_string(),
-            r.content[self.sent_content..].to_string(),
-        );
-        self.sent_reasoning = reasoning.len();
-        self.sent_content = r.content.len();
-        (d_re, d_ct)
+        self.attribute(cut, false)
     }
 
-    /// Flush the held-back tail: what `finish` returns is the difference between the final parse and
-    /// what has been sent, and it is always safe to send once the text is complete.
-    pub fn finish(&mut self, text: &str) -> (String, String) {
+    /// Flush the held-back tail: what `finish` returns is the difference between the final text and
+    /// what has been sent, and it is always safe to attribute it once the text will not grow again.
+    pub fn finish(&mut self, text: &str) -> ReplyDelta {
         self.seen = text.to_string();
-        let r = parse_reply(text);
-        let reasoning = r.reasoning.unwrap_or_default();
-        let out = (
-            reasoning[self.sent_reasoning..].to_string(),
-            r.content[self.sent_content..].to_string(),
-        );
-        self.sent_reasoning = reasoning.len();
-        self.sent_content = r.content.len();
+        self.attribute(self.seen.len(), true)
+    }
+
+    /// Attribute `seen[..upto]`. Tags are seen whole or not at all — `held` keeps a marker-prefix tail
+    /// back — so the region between two tags is decided once and never revisited.
+    fn attribute(&mut self, upto: usize, final_: bool) -> ReplyDelta {
+        // Everything below reads the *attributable* prefix, never `seen`: the raw span can end in a
+        // half-written tag (`</` + `parameter` + `>` is three tokens for this checkpoint), and a call
+        // projected from that would put `</parameter` inside an argument value.
+        let head = self.seen[..upto].to_string();
+        let (open, close) = (think(), end_think());
+        // (position, tag, bytes the tag itself occupies) — a region *between* two tags is the text
+        // after the first one's bytes and before the next position, so the lengths are part of it.
+        let mut ev: Vec<(usize, Tag, usize)> = Vec::new();
+        for b in call_blocks(&head) {
+            ev.push((b.start, Tag::CallOpen, call().len()));
+            ev.push((b.end, Tag::CallClose, 0));
+        }
+        let mut at = 0usize;
+        while let Some(r) = head[at..].find(&open) {
+            ev.push((at + r, Tag::ThinkOpen, open.len()));
+            at += r + open.len();
+        }
+        let mut at = 0usize;
+        while let Some(r) = head[at..].find(&close) {
+            ev.push((at + r, Tag::ThinkClose, close.len()));
+            at += r + close.len();
+        }
+        ev.sort_by_key(|(p, _, _)| *p);
+        let mut out = ReplyDelta::default();
+        let mut cur = self.pos;
+        for (p, t, len) in ev {
+            if p < cur {
+                continue;
+            }
+            if p > cur {
+                self.flush(&head[cur..p], &mut out);
+            }
+            match t {
+                Tag::ThinkOpen => {
+                    self.mode = Mode::Reasoning;
+                    self.fresh_region = true;
+                }
+                Tag::ThinkClose => {
+                    self.mode = Mode::Content;
+                    self.fresh_region = true;
+                }
+                Tag::CallOpen => self.inside_call = true,
+                Tag::CallClose => self.inside_call = false,
+            }
+            cur = p + len;
+        }
+        if upto > cur {
+            self.flush(&head[cur..upto], &mut out);
+        }
+        self.pos = upto;
+        // The same prefix, for the same reason.
+        out.calls = self.call_deltas(&head, final_);
         out
     }
+
+    fn flush(&mut self, s: &str, out: &mut ReplyDelta) {
+        if self.inside_call || s.is_empty() {
+            return;
+        }
+        let mut s = s;
+        if self.fresh_region {
+            s = s.trim_start_matches('\n');
+            self.fresh_region = false;
+        }
+        if s.is_empty() {
+            return;
+        }
+        match self.mode {
+            Mode::Reasoning => out.reasoning.push_str(s),
+            Mode::Content => out.content.push_str(s),
+        }
+    }
+
+    /// The calls, as fragments. Each one is announced the moment it has a name, and then its arguments
+    /// are streamed as the *projection* of the unfinished block (`arguments_prefix`) — the only text
+    /// that is certain to be a prefix of the JSON the finished call will have.
+    fn call_deltas(&mut self, text: &str, final_: bool) -> Vec<CallDelta> {
+        let blocks = call_blocks(text);
+        let mut out = Vec::new();
+        self.sent_calls.resize_with(blocks.len(), SentCall::default);
+        for (i, b) in blocks.iter().enumerate() {
+            let s = &mut self.sent_calls[i];
+            let block = &text[b.body_start..b.end];
+            let (mut name, args, tail) = call_parts(block);
+            // A name is announced once, so it is announced *complete*. While the tag is still being
+            // written, `call_parts` reports the longest name it can see (`get` on the way to
+            // `get_weather`), and a client that was told "get" cannot be told again: the reference
+            // re-sends growing names, which is a thing a client has to special-case. Waiting for the
+            // tag's terminator costs one token and removes the case.
+            if !final_ && complete_name(block).is_none() {
+                name.clear();
+            }
+            if final_ && name.is_empty() {
+                name = complete_name(block).unwrap_or_default();
+            }
+            let target = if final_ {
+                let mut full = args.clone();
+                if let Some((k, v)) = &tail {
+                    full.push((k.clone(), py_to_json(v)));
+                }
+                Json::Obj(full).dump()
+            } else {
+                arguments_prefix(&args, tail.as_ref().map(|(k, v)| (k.as_str(), v.as_str())), b.closed)
+            };
+            let target = target.as_str();
+            let mut d = CallDelta { index: i, ..Default::default() };
+            // Announce a call the first time there is a name to announce. A client renders `[tool]
+            // get_weather` from this chunk and starts its own spinner; waiting for the arguments to
+            // close would hide that for the whole call.
+            let announcing = s.name.is_empty() && !name.is_empty();
+            if announcing {
+                s.name = name.clone();
+                d.id = format!("call_{i}");
+                d.name = name.clone();
+            }
+            // Nothing else about a call is worth sending before it has a name: an argument fragment for
+            // an unnamed index is a chunk a client cannot show anyone.
+            if s.name.is_empty() {
+                continue;
+            }
+            // Two things must not be sent, and both are tempting:
+            //
+            // * a lone `{` … no: the projection is always a prefix. What must not be sent is anything
+            //   after a *rewrite*, because a stream cannot take bytes back. The projection exists so
+            //   that no real completion takes this branch; if one does, the most that can still be
+            //   said is everything after the point where the two texts agree, and
+            //   `a_rewritten_argument_value_is_reported_once` measures what a client ends up holding.
+            if target.starts_with(&s.args) {
+                d.arguments = target[s.args.len()..].to_string();
+            } else if final_ {
+                let common = common_prefix(&s.args, target);
+                let mut cut = common;
+                while cut > 0 && !target.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                d.arguments = target[cut..].to_string();
+            }
+            s.args = target.to_string();
+            if d.id.is_empty() && d.name.is_empty() && d.arguments.is_empty() {
+                continue;
+            }
+            out.push(d);
+        }
+        out
+    }
+}
+
+/// The longest common prefix of two byte strings, in bytes.
+fn common_prefix(a: &str, b: &str) -> usize {
+    a.bytes()
+        .zip(b.bytes())
+        .take_while(|(x, y)| x == y)
+        .count()
 }
 
 #[cfg(test)]
@@ -1241,19 +1629,125 @@ mod reply_tests {
         assert!(r.calls[0].arguments.contains("Berlin"));
     }
 
+    /// A delta with no calls, spelled shortly, so each assertion stays about the channel it names.
+    fn d(reasoning: &str, content: &str) -> ReplyDelta {
+        ReplyDelta {
+            reasoning: reasoning.to_string(),
+            content: content.to_string(),
+            calls: Vec::new(),
+        }
+    }
+
     #[test]
     fn the_stream_holds_back_a_half_seen_marker() {
         let mut s = ReplyStream::new();
         // `\n<thi` could still become the think tag, so it is not content yet: holding it back is
         // what stops a client from rendering "<thi" as the start of an answer.
-        assert_eq!(s.push("Hello <thi"), (String::new(), "Hello ".to_string()));
+        assert_eq!(s.push("Hello <thi"), d("", "Hello "));
         // Once the tag is real the text belongs to the reasoning channel, and the content already
         // sent is not sent twice.
-        assert_eq!(s.push("Hello <think>\nbecause"), ("because".to_string(), String::new()));
+        assert_eq!(s.push("Hello <think>\nbecause"), d("because", ""));
         // And the answer arrives only after the block closes.
         let full = "Hello <think>\nbecause</think>\n\nIt is 4.";
-        // The prose in between is content, newlines included — it is the model's answer, not padding.
-        assert_eq!(s.push(full), (String::new(), "\n\nIt is 4.".to_string()));
-        assert_eq!(s.finish(full), (String::new(), String::new()));
+        // The prose after the block is the answer. The newlines that frame a block body are framing,
+        // not content: dropping them here is what makes the concatenation of a stream equal the
+        // non-streaming answer for the same text (`parse_reply` trims the same ones).
+        assert_eq!(s.push(full), d("", "It is 4."));
+        assert_eq!(s.finish(full), d("", ""));
+    }
+
+    #[test]
+    fn a_thinking_block_opened_by_a_control_token_is_still_reasoning() {
+        // The measured shape of this checkpoint: the first generated token of a thinking turn is
+        // `" user"`, not the `<think>` special (probed through `/v1/chat/completions` with
+        // `top_logprobs`), and the block ends with the closing tag written out as text. Without this
+        // rule the whole of the model's reasoning is served as the answer, tag included.
+        let text = format!("The user is asking for the weather.{}\n\nThe answer is 4.", end_think());
+        let r = parse_reply(&text);
+        assert_eq!(r.reasoning.as_deref(), Some("The user is asking for the weather."));
+        assert_eq!(r.content, "The answer is 4.");
+    }
+
+    #[test]
+    fn content_never_carries_a_raw_framing_tag() {
+        // A half-written block is the model's business; `</function>` reaching a user is ours.
+        let text = "Sure.</function> Here you go.";
+        let r = parse_reply(text);
+        assert_eq!(r.content, "Sure. Here you go.");
+        assert!(!r.content.contains(tag_end("function").as_str()));
+    }
+
+    #[test]
+    fn a_streamed_call_is_announced_and_then_carries_only_its_arguments() {
+        // What a client does with a streamed call: it concatenates. So the test does the same, and the
+        // assertion that matters is at the end — the concatenation equals the non-streaming answer byte
+        // for byte, while every token in between got a chunk.
+        let open = format!("{}\n{}", call(), tag_attr("function", "get_weather"));
+        let mut s = ReplyStream::new();
+        // The name and the opening brace are certain the moment the call starts, and saying them then
+        // is what lets a client (and the server's own terminal) show the call while the model is still
+        // writing it.
+        let first = s.push(&open);
+        assert_eq!(first.content, "", "a call is never content");
+        assert_eq!(
+            first.calls,
+            vec![CallDelta {
+                index: 0,
+                id: "call_0".into(),
+                name: "get_weather".into(),
+                arguments: "{".into(),
+            }],
+            "announced once, with the only argument bytes that are certain yet"
+        );
+        let mut client = "{".to_string();
+        let mut feed = |s: &mut ReplyStream, text: &str| -> Vec<CallDelta> {
+            let got = s.push(text);
+            for c in &got.calls {
+                assert!(c.id.is_empty() && c.name.is_empty(), "a call is announced once: {c:?}");
+                client.push_str(&c.arguments);
+            }
+            got.calls
+        };
+        let with_name = format!("{open}>");
+        assert!(feed(&mut s, &with_name).is_empty(), "closing the name tag adds nothing");
+        let args = format!("{with_name}\n{}\nOs", tag_attr("parameter", "city"));
+        assert_eq!(
+            feed(&mut s, &args).iter().map(|c| c.arguments.clone()).collect::<String>(),
+            "\"city\":\"Os",
+            "a value that cannot be anything but a string streams as it is written"
+        );
+        let closed = format!("{args}lo\n{}", tag_end("parameter"));
+        assert_eq!(
+            feed(&mut s, &closed).iter().map(|c| c.arguments.clone()).collect::<String>(),
+            "lo\"",
+            "the fragment after a value closes is only more argument bytes"
+        );
+        // The block was never closed by the model, so the object's own `}` is not certain until the
+        // text is final — and `finish` is exactly where it is owed.
+        let tail: String = s.finish(&closed).calls.iter().map(|c| c.arguments.clone()).collect();
+        assert_eq!(tail, "}", "the last byte comes from the authoritative parse");
+        client.push_str(&tail);
+        assert_eq!(client, parse_reply(&closed).calls[0].arguments);
+    }
+
+    #[test]
+    fn a_rewritten_argument_value_is_reported_once() {
+        // A value that only becomes a number when its closing tag arrives rewrites text the client
+        // already has. A stream cannot take it back; what it can do is say the rest once, and never
+        // twice.
+        let head = format!("{}\n{}\n{}4", call(), tag_attr("function", "add"), tag_attr("parameter", "n"));
+        let mut s = ReplyStream::new();
+        let first = s.push(&head).calls;
+        assert_eq!(first.len(), 1);
+        let sent = first[0].arguments.clone();
+        let closed = format!("{head}\n{}", tag_end("parameter"));
+        let rest: String = s
+            .finish(&closed)
+            .calls
+            .into_iter()
+            .map(|c| c.arguments)
+            .collect();
+        assert_eq!(sent.len() + rest.len(), parse_reply(&closed).calls[0].arguments.len(), "no bytes twice: {sent:?} + {rest:?}");
+        assert_eq!(s.finish(&closed).calls, Vec::new(), "and nothing after the text is final");
     }
 }

@@ -28,7 +28,7 @@ use sn_core::{Error, Result};
 use sn_hip::cache::KvKind;
 use sn_hip::driver::{Engine, EngineCfg};
 use sn_hip::generate::{Constraint, OnText};
-use sn_serve::gen::{self, Finish, GenError, GenReport, GenRequest};
+use sn_serve::gen::{self, Finish, GenError, GenReport, GenRequest, Phase, Status};
 use sn_serve::{parse, Info, Request};
 
 const MAX_BODY: usize = 32 << 20;
@@ -40,6 +40,161 @@ const GRAMMAR_MASK_BUDGET_MS: f64 = 250.0;
 /// The streaming sink of [`sn_hip::generate::Engine::generate_cached_stream`], boxed so it can live
 /// beside the request it feeds.
 type Sink<'a> = Box<dyn FnMut(&[u8]) + 'a>;
+
+/// What the current request is doing, written where the operator can see it.
+///
+/// Before this, `sn serve` printed one line per request *after* it finished. So a 2 000-token prompt
+/// looked like a hung server for the second and a half it was prefilling, a tool call looked like a
+/// hang for as long as the model wrote one, and the only way to ask "how fast is it going" was to read
+/// the `timings` object out of the response body. The phases come from [`Phase`]: the engine reports
+/// prefill and decode, `sn_serve::gen` reports reasoning and calls.
+///
+/// On a terminal the line is rewritten in place, at a bounded rate — the point is a moving indicator,
+/// not a log. Everywhere else (a file, CI, `journalctl`) each phase change gets one prefixed line,
+/// because that is what makes it greppable, and per-token lines would bury everything else.
+struct Progress {
+    /// Whether to redraw in place (`\r`) or write one line per change.
+    live: bool,
+    t0: Instant,
+    prompt: usize,
+    cached: usize,
+    prefill_ms: f64,
+    decode_ms: f64,
+    decoded: usize,
+    of: usize,
+    tools: Vec<String>,
+    think: usize,
+    last_draw: Instant,
+    /// Whether anything has been drawn for this request yet.
+    drawn: bool,
+}
+
+const DRAW_EVERY_MS: u64 = 200;
+
+impl Progress {
+    fn new(live: bool) -> Progress {
+        Progress {
+            live,
+            t0: Instant::now(),
+            prompt: 0,
+            cached: 0,
+            prefill_ms: 0.0,
+            decode_ms: 0.0,
+            decoded: 0,
+            of: 0,
+            tools: Vec::new(),
+            think: 0,
+            last_draw: Instant::now(),
+            drawn: false,
+        }
+    }
+
+    /// A request is starting: forget the last one.
+    fn begin(&mut self) {
+        self.t0 = Instant::now();
+        self.prompt = 0;
+        self.cached = 0;
+        self.prefill_ms = 0.0;
+        self.decode_ms = 0.0;
+        self.decoded = 0;
+        self.of = 0;
+        self.tools.clear();
+        self.think = 0;
+        self.drawn = false;
+    }
+
+    fn on(&mut self, p: Phase) {
+        match p {
+            Phase::Prefill { tokens } => {
+                self.prompt = tokens;
+                // Only on a terminal, where it is the difference between "working" and "hung". A log
+                // gets the settled line below, which is the one worth keeping.
+                if self.live {
+                    self.line(&format!("[prefill] {tokens} tokens"));
+                }
+            }
+            Phase::Prefilled { tokens, cached, ms } => {
+                self.prompt = tokens;
+                self.cached = cached;
+                self.prefill_ms = ms;
+                let rate = if ms > 0.0 { 1000.0 * tokens.saturating_sub(cached) as f64 / ms } else { 0.0 };
+                self.settle(&format!(
+                    "[prefill] {tokens} tokens ({cached} cached) in {:.2} s = {rate:.1} tok/s",
+                    ms / 1e3
+                ));
+            }
+            Phase::Decoding { n, of } => {
+                self.of = of;
+                self.decoded = n;
+                self.decode_ms = (Instant::now() - self.t0).as_secs_f64() * 1e3 - self.prefill_ms;
+                if self.live && (n <= 1 || self.last_draw.elapsed().as_millis() as u64 >= DRAW_EVERY_MS) {
+                    // Only redraw on a beat: 27 t/s is 27 reports a second, and a terminal that
+                    // repaints every one of them spends its time on the indicator instead of the decode.
+                    self.last_draw = Instant::now();
+                    self.line(&self.decode_line());
+                }
+            }
+            Phase::Thinking { chars } => self.think += chars,
+            // The answer's character count adds nothing a token count does not already say.
+            Phase::Content { .. } => {}
+            Phase::Call { index: _, name } => {
+                let name = if name.is_empty() { "(unnamed)".to_string() } else { name };
+                if !self.tools.contains(&name) {
+                    self.tools.push(name.clone());
+                    // Worth its own line in either mode: a tool call is the moment an agent turn
+                    // changes shape, and `grep '\[tool\]'` is how it is found afterwards.
+                    self.settle(&format!("[tool] {name}"));
+                }
+            }
+        }
+    }
+
+    /// The moving line: how far the decode has got, how fast, and what the turn has become.
+    fn decode_line(&self) -> String {
+        let rate = if self.decode_ms > 0.0 { 1000.0 * self.decoded as f64 / self.decode_ms } else { 0.0 };
+        let mut s = format!(
+            "[decode] {}/{} tok {:.2} s {rate:.1} tok/s",
+            self.decoded, self.of, self.decode_ms / 1e3
+        );
+        if self.think > 0 {
+            s.push_str(&format!(" · [think] {} ch", self.think));
+        }
+        for t in &self.tools {
+            s.push_str(&format!(" · [tool] {t}"));
+        }
+        s
+    }
+
+    /// The line for a phase that has finished: it ends with a newline, so what stays in the log is the
+    /// answer to "what did that cost".
+    fn settle(&mut self, s: &str) {
+        if self.live {
+            eprint!("\r\x1b[2K{s}\n");
+        } else {
+            eprintln!("sn serve: {s}");
+        }
+        self.drawn = true;
+    }
+
+    /// A line that the next one of the same kind replaces.
+    fn line(&mut self, s: &str) {
+        if self.live {
+            eprint!("\r\x1b[2K{s}");
+            self.drawn = true;
+        }
+    }
+
+    /// The request is over. The decode line is settled here rather than per token: in a log, one line
+    /// that says how many tokens and how fast is worth more than a hundred that say it badly.
+    fn end(&mut self) {
+        if self.decoded > 0 {
+            self.settle(&self.decode_line());
+        } else if self.live && self.drawn {
+            eprintln!();
+        }
+        self.drawn = false;
+    }
+}
 
 /// What one sequence slot holds besides the cache: the ids it is known to contain, which is what a
 /// prefix comparison runs against, and whether a request is standing on it.
@@ -128,8 +283,10 @@ impl gen::Engine for Server<'_> {
     fn run(
         &mut self,
         req: &GenRequest,
-        mut on_text: Option<&mut dyn FnMut(&str)>,
+        feed: &mut gen::Feed,
     ) -> std::result::Result<GenReport, GenError> {
+        let mut on_text = feed.text.take();
+        let status = feed.status.clone();
         let (seq, named) = self.pick(req);
         self.slots[seq].busy = true;
         let outcome = (|| -> std::result::Result<GenReport, GenError> {
@@ -142,6 +299,7 @@ impl gen::Engine for Server<'_> {
                 self.eng.enable_sampler().map_err(|e| GenError::new(500, "server_error", e.to_string()))?;
             }
             let t0 = Instant::now();
+            status.phase(Phase::Prefill { tokens: req.ids.len() });
             let cached = match req.conversation_len {
                 Some(b) => self.eng.reuse_prefix_conversation(
                     seq,
@@ -168,6 +326,7 @@ impl gen::Engine for Server<'_> {
                 }
             }
             let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
+            status.phase(Phase::Prefilled { tokens: req.ids.len(), cached, ms: prompt_ms });
             let stop = Stop::new(req.eos.clone(), &req.stop);
             let t1 = Instant::now();
             // A grammar is parsed once per request; the Constraint borrows it, so both live here.
@@ -208,7 +367,16 @@ impl gen::Engine for Server<'_> {
             let mut sink: Option<Sink<'_>> = on_text.take().map(|cb| {
                 Box::new(move |b: &[u8]| cb(&Server::safe_str(b))) as Box<dyn FnMut(&[u8])>
             });
-            let mut decode = |gen: &[u32]| -> Vec<u8> { self.tok.decode(gen) };
+            // The engine calls this once per decoded token, with the ids of the whole span: which is
+            // exactly the count the terminal indicator needs, taken from the source that cannot be
+            // wrong about it.
+            let decode_status = status.clone();
+            let max_tokens = req.max_tokens;
+            let tok = self.tok;
+            let mut decode = move |gen: &[u32]| -> Vec<u8> {
+                decode_status.phase(Phase::Decoding { n: gen.len(), of: max_tokens });
+                tok.decode(gen)
+            };
             // Both arms differ only in whether a grammar sits in front of the sampler; the sink is the
             // same, and casting the boxed closure once here is what keeps the call sites readable.
             let mut sink_ref = sink.as_deref_mut();
@@ -451,6 +619,14 @@ pub fn cmd_serve(positional: &[String], opt_val: impl Fn(&str) -> Option<String>
     eprintln!(
         "sn serve: {alias} ({n_vocab} tokens, ctx {ctx}, {parallel} session(s)) on http://{addr} — open in {open_secs:.1} s, Ctrl-C to stop"
     );
+    // One progress line for the whole server: the accept loop is sequential, so at most one request is
+    // ever in flight, and the indicator can be a single reused line rather than a log.
+    use std::io::IsTerminal as _;
+    let prog = std::rc::Rc::new(std::cell::RefCell::new(Progress::new(std::io::stderr().is_terminal())));
+    let status = {
+        let prog = prog.clone();
+        Status::new(move |p| prog.borrow_mut().on(p))
+    };
     for stream in listener.incoming() {
         let mut stream = match stream {
             Ok(s) => s,
@@ -460,19 +636,22 @@ pub fn cmd_serve(positional: &[String], opt_val: impl Fn(&str) -> Option<String>
             }
         };
         let started = Instant::now();
+        prog.borrow_mut().begin();
         match request_on(&mut stream) {
             Ok(Some(req)) => {
                 let method = req.method.clone();
                 let p = req.path.clone();
                 let body_len = req.body.len();
+                prog.borrow_mut().begin();
                 let write = &mut |bytes: &[u8]| stream.write_all(bytes);
-                let keep = match sn_serve::gen::dispatch(&info, &tok, &req, &mut server, write) {
+                let keep = match sn_serve::gen::dispatch(&info, &tok, &req, &mut server, &status, write) {
                     Ok(k) => k,
                     Err(e) => {
                         eprintln!("sn serve: write: {e}");
                         false
                     }
                 };
+                prog.borrow_mut().end();
                 eprintln!(
                     "sn serve: {method} {p} body={body_len} in {:.1} ms{}",
                     started.elapsed().as_secs_f64() * 1e3,
@@ -482,8 +661,9 @@ pub fn cmd_serve(positional: &[String], opt_val: impl Fn(&str) -> Option<String>
                     let _ = stream.shutdown(std::net::Shutdown::Write);
                 }
             }
-            Ok(None) => {}
+            Ok(None) => { prog.borrow_mut().end(); }
             Err(e) => {
+                prog.borrow_mut().end();
                 let r = sn_serve::Response::error(400, "invalid_request_error", e.to_string());
                 let _ = stream.write_all(r.header().as_bytes());
                 let _ = stream.write_all(&r.body);

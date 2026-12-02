@@ -443,7 +443,10 @@ def main():
             "messages": [{"role": "user", "content": "What is the weather in Paris? Use the tool."}],
             "tools": tools,
             "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
-            "max_tokens": 64,
+            # Budget for the whole turn, not for the call: this checkpoint writes a thinking preamble
+            # first, and a row that runs out of budget answers `length` correctly. Measured: the turn
+            # this prompt asks for is 72 tokens.
+            "max_tokens": 192,
             "temperature": 0,
             "user": a.session,
         },

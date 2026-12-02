@@ -79,13 +79,64 @@ window) or `tool_calls`; never `content_filter`, never `function_call`. A turn t
 reports `content: null` and `tool_calls: [{id, type:"function", function:{name, arguments}}]` with
 `arguments` as JSON text — converted back from the Python the template renders.
 
-Streaming is SSE with `Transfer-Encoding: chunked`: role chunk → `reasoning_content` deltas (while
-inside the thinking block) → `content` deltas → one `tool_calls` delta per call → a chunk with
-`delta: {}` and the `finish_reason` → a `choices: []` + `usage` chunk **only** when
-`stream_options.include_usage` → `data: [DONE]`. Every chunk carries the same `id`/`created`/`model`.
-Deltas are produced by re-parsing the completion so far and sending only what has not been sent, with
-a tail held back while it could still become a template marker — so a half-seen marker never renders
-as the start of an answer, and nothing is ever re-sent.
+Streaming is SSE with `Transfer-Encoding: chunked`, and all three generation routes do it: a request
+that says `"stream": true` never gets one body. `/v1/chat/completions` sends role chunk →
+`reasoning_content` deltas (while inside a thinking block) → `content` deltas → `tool_calls` deltas →
+a chunk with `delta: {}` and the `finish_reason` → a `choices: []` + `usage` chunk **only** when
+`stream_options.include_usage` → `data: [DONE]`. `/v1/completions` and `/completion` send one chunk per
+token under `choices[0].text` — there is no `delta` object on that route (`to_json_oaicompat` in the
+reference), and the clients that use that route read that key. Every chunk carries the same
+`id`/`created`/`model`.
+
+Deltas are produced by re-parsing the completion so far and sending only what has not been sent, with a
+tail held back while it could still become a template marker — so a half-seen marker never renders as
+the start of an answer, and nothing is ever re-sent. Two rules follow from that and are worth stating
+because they are what a client feels:
+
+* **A tool call streams.** The chunk that first names a call carries its `id`, `type` and
+  `function.name`; every later one carries `function.arguments` and is keyed by `index` — the reference's
+  shape, and what a client concatenates. The name is announced only once its tag is terminated, so no
+  client is ever told `get` and then `get_weather`. The argument text streamed is a *projection* of the
+  unfinished block (`chat::arguments_prefix`): the closing brace is left out while the block can still
+  grow, a value that has begun with a quote streams as it is written, and a value that could still
+  become a number or a container is held until its tag closes. The concatenation of the fragments is
+  byte-identical to the `arguments` the same text produces unstreamed — `a_tool_call_streams_and_concatenates…`
+  uses the token boundaries measured from the model (`</` + `parameter` + `>` is three tokens) to keep
+  that true.
+* **Text is attributed once, to whichever channel is current when it arrives.** `parse_reply` may look
+  back once the whole completion is known; a stream cannot take bytes back. So a thinking block whose
+  *opening* tag never arrived is streamed as `content` while the same text parsed at the end is
+  `reasoning`. That is this checkpoint's measured shape — it writes the body of its thinking and closes
+  it with `</think>`, because the opener is the `<think>` **control token** (248068) and the detokeniser
+  drops specials — and the honest answer is that nothing was known when those bytes were sent. The
+  alternative is holding the whole turn back until its shape is provable, which is what "the answer
+  arrives in blocks" means. Framing tags are never part of `content`.
+
+Measured on the device of record (q4ag-src, ctx 2048, greedy): 46 content deltas, gaps median 37 ms /
+max 111 ms = 26.4 chunks/s, first token 1.18 s after a 24-token prefill; a tool turn announced
+`get_weather` at 4.75 s of 5.53 s and then streamed 17 more argument fragments. `python3
+Tools/stream-check.py --base http://127.0.0.1:8080` re-measures all of it against a running server and
+exits non-zero if any row goes red — timing, the tool-call contract, and the two text routes' chunk
+shape. It reads the socket, not the SDK, because the SDK buffers and this is about the buffer.
+
+## What the server's terminal shows
+
+A served request has three phases a client cannot otherwise tell apart, and until now the server said
+nothing about any of them until the request was over. It reports them as they happen (`Phase` in
+`sn-serve::gen`: the engine reports prefill and decode, the framing layer reports reasoning and calls):
+
+```text
+[prefill] 283 tokens (0 cached) in 3.43 s = 82.4 tok/s
+[decode] 43/128 tok 1.60 s 26.9 tok/s · [think] 812 ch · [tool] get_weather
+[tool] get_weather
+```
+
+On a terminal the `[decode]` line is rewritten in place, on a 200 ms beat — 27 tokens a second is 27
+reports a second, and a terminal that repaints every one of them spends its time on the indicator
+instead of the decode. Anything else (a file, CI, a journal) gets one prefixed line per phase, because
+that is what makes it greppable, plus a final `[decode] N/M tok … tok/s` line with the totals. The
+per-request line (`sn serve: POST … in N ms`) is unchanged, so nothing that was readable before is
+harder to read now.
 
 Errors use `{"error":{"message","type","param","code"}}` with the reference's types:
 `invalid_request_error` 400, `exceed_context_size_error` 400, `authentication_error` 401,
@@ -150,6 +201,19 @@ size, tensor count, architecture, vocab and trained context.
   The fix is a mask that can be abandoned — a state-count or wall-clock bound inside
   `sn_core::grammar`'s derivative walk, so that a mask returns an error rather than never — not a
   bigger probe. Related: the ignored `a_schema_compiles_to_a_grammar_that_tracks_the_schema`.
+* **`logprobs: true` with no sampler asks for something the greedy path does not have.** Measured:
+  `{"temperature": 0, "logprobs": true}` returns `200` with `logprobs: {"content": []}`, because the
+  chosen token's log-probability is only written by the sampled program (it is free there — the sampler
+  puts it in pinned memory as it picks), and `Server::run` enables that program only for a request that
+  names sampling fields, `n_probs`, or a grammar. Adding `top_logprobs: 1` makes it answer. Either the
+  server should treat `logprobs` as a reason to enable the sampler, or the route should say so; today it
+  is silent.
+* **An unopened thinking block streams as `content`.** This checkpoint starts a thinking turn without
+  emitting the opening tag (it is a control token, and the detokeniser drops specials) and closes it in
+  text, so a stream cannot know what that prose was until the `</think>` arrives — and the same text,
+  parsed once the completion is complete, *is* classified as reasoning (`chat::parse_reply`'s orphan-close
+  rule). Deliberate: see "Streaming" above. What is never true either way is that a framing tag reaches
+  `content`, or that a streamed byte is sent twice.
 * **Sessions reuse at the conversation boundary, not the end of a turn.** A follow-up turn shares the
   conversation up to the previous prompt's last token *minus the generation opener*: the opener that
   invites this answer sits in the middle of the next turn's prompt, so a snapshot taken at the end of

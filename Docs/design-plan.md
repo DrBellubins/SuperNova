@@ -1370,6 +1370,21 @@ steps can catch it) — and because the accept loop is sequential, that request 
 is why the row reads as a timeout. Fixing it means a mask that can be abandoned (a state or wall-clock
 bound inside `sn_core::grammar`'s derivative walk), the same root as the ignored schema test.
 Not closed: that row, and CI for the gfx1102 gates.
+
+> **Status (2026-12-02, the streaming half).** An operator reported that `sn serve` fed text "in blocks,
+> not per token". Measured with `Tools/stream-check.py` (new: it times every SSE chunk from the socket,
+> because the SDK buffers): the chat route was already streaming per token (46 deltas, median gap 37 ms,
+> 26.4 chunks/s), and three real defects were behind the report — `/v1/completions` and `/completion`
+> ignored `stream: true` and answered one body; a tool call existed only in the final chunk, so an agent
+> turn streamed nothing for the whole time the model wrote a call and then one block at the end; and a
+> thinking turn leaked its raw `</think>` into `content`. All three are fixed, with the contract now
+> tested without a GPU in `sn-serve/tests/served_completion.rs` (6 rows: per-token cadence, the tool-call
+> concatenation against the measured token boundaries, the two text routes' chunk shape, stop-sequence
+> truncation, and the phase report). The server also says what it is doing while it does it — `[prefill]`,
+> `[decode] … tok/s`, `[tool] name` — on a terminal in place, one line per phase in a log (`Docs/serving.md`,
+> "What the server's terminal shows"). The one behaviour deliberately left asymmetric: text is attributed
+> to a channel once, where it is, so an unopened thinking block streams as `content` even though the
+> completed text parses as reasoning.
 Prefix reuse is what makes a served chat usable: a request's shared prefix is re-entered at a
 **snapshot boundary**, never at an arbitrary token (KV and GDN state move together, §4.3), the reuse is
 reported honestly as `usage.prompt_tokens_details.cached_tokens` and `timings.cache_n`, and a multi-turn

@@ -137,14 +137,64 @@ impl GenReport {
     }
 }
 
-/// The engine. `on_text` is called with the whole completion decoded so far, each time it grows; it
-/// is `None` for a non-streaming request, which lets an engine skip work it would throw away.
+/// What a request is doing, reported *while* it happens.
+///
+/// A served request has three phases a client can otherwise not tell apart: prefill (which on a long
+/// prompt is seconds of complete silence on the wire), decode, and a tool call — whose tokens are the
+/// most expensive to a client, because it is waiting for a tool, not for prose. `sn serve` renders
+/// these on the terminal (`[prefill]`, `[decode]`, `[tool]`, with t/s) because "is it working, and how
+/// fast" is otherwise answerable only from the response body, after the fact.
+///
+/// Two sources, one renderer: the engine reports the cache and token phases, this file reports the ones
+/// that only the framing parser can know (reasoning, calls).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Phase {
+    /// The prompt is about to be prefilled.
+    Prefill { tokens: usize },
+    /// …and it is done: `cached` of those tokens were already in the session's cache.
+    Prefilled { tokens: usize, cached: usize, ms: f64 },
+    /// A decode step completed: `n` tokens so far, `of` the request's budget.
+    Decoding { n: usize, of: usize },
+    /// The reasoning channel grew by these characters (a thinking model spends most of a turn here).
+    Thinking { chars: usize },
+    /// The answer channel grew by these characters.
+    Content { chars: usize },
+    /// The model started writing call `index` to `name`.
+    Call { index: usize, name: String },
+}
+
+/// A phase sink that two owners can hold at once (the engine and the SSE writer), which is why it is a
+/// handle and not a borrow.
+#[derive(Clone)]
+pub struct Status(std::rc::Rc<std::cell::RefCell<dyn FnMut(Phase)>>);
+
+impl Status {
+    pub fn new(f: impl FnMut(Phase) + 'static) -> Status {
+        Status(std::rc::Rc::new(std::cell::RefCell::new(f)))
+    }
+    /// Nothing to report: a server with no terminal attached.
+    pub fn quiet() -> Status {
+        Status::new(|_| {})
+    }
+    pub fn phase(&self, p: Phase) {
+        // Re-entrant on purpose: a renderer that reports a phase of its own must not deadlock.
+        if let Ok(mut f) = self.0.try_borrow_mut() {
+            (*f)(p);
+        }
+    }
+}
+
+/// What one generation may report to the outside: the decoded text as it grows, and the phases.
+pub struct Feed<'a> {
+    pub text: Option<&'a mut dyn FnMut(&str)>,
+    pub status: Status,
+}
+
+/// The engine. `feed.text` is called with the whole completion decoded so far, each time it grows; it
+/// is `None` for a non-streaming request, which lets an engine skip work it would throw away. The
+/// engine that owns a cache also owns the truth about prefill, so it reports those phases itself.
 pub trait Engine {
-    fn run(
-        &mut self,
-        req: &GenRequest,
-        on_text: Option<&mut dyn FnMut(&str)>,
-    ) -> Result<GenReport, GenError>;
+    fn run(&mut self, req: &GenRequest, feed: &mut Feed) -> Result<GenReport, GenError>;
 
     /// Phase 6's 32 k story, over HTTP: one file per session, KV and GDN together.
     fn save_state(&mut self, _session: &str, _path: &str) -> Result<Json, GenError> {
@@ -165,6 +215,7 @@ pub fn dispatch(
     tok: &Tokenizer,
     req: &Request,
     gen: &mut dyn Engine,
+    status: &Status,
     write: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
 ) -> std::io::Result<bool> {
     let keep_alive = req.header("connection").map(|v| !v.eq_ignore_ascii_case("close")).unwrap_or(true);
@@ -177,13 +228,13 @@ pub fn dispatch(
     }
     let mut r = match req.path.as_str() {
         "/v1/chat/completions" if req.method == "POST" => {
-            return chat_completion(info, tok, req, gen, write, keep_alive)
+            return chat_completion(info, tok, req, gen, status, write, keep_alive)
         }
         "/v1/completions" if req.method == "POST" => {
-            return text_completion(info, tok, req, gen, write, keep_alive, false)
+            return text_completion(info, tok, req, gen, status, write, keep_alive, false)
         }
         "/completion" | "/completions" if req.method == "POST" => {
-            return text_completion(info, tok, req, gen, write, keep_alive, true)
+            return text_completion(info, tok, req, gen, status, write, keep_alive, true)
         }
         "/state/save" | "/state/load" if req.method == "POST" => state(info, req, gen, keep_alive),
         _ => crate::handle(info, tok, req),
@@ -405,6 +456,7 @@ fn chat_completion(
     tok: &Tokenizer,
     req: &Request,
     gen: &mut dyn Engine,
+    status: &Status,
     write: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
     keep_alive: bool,
 ) -> std::io::Result<bool> {
@@ -437,18 +489,31 @@ fn chat_completion(
     };
     r.gen.conversation_len = conversation_len;
     if !r.stream {
-        let report = match gen.run(&r.gen, None) {
+        let mut feed = Feed { text: None, status: status.clone() };
+        let report = match gen.run(&r.gen, &mut feed) {
             Ok(g) => g,
             Err(e) => return send(write, &e.response(), keep_alive, info),
         };
         let reply = chat::parse_reply(&report.text);
+        // A non-streaming turn still gets reported to the terminal: what the model *did* was call a
+        // tool is the first thing worth knowing about a finished agent turn.
+        for (i, c) in reply.calls.iter().enumerate() {
+            if !c.name.is_empty() {
+                status.phase(Phase::Call { index: i, name: c.name.clone() });
+            }
+        }
         return send(write, &chat_json(info, tok, &r, &report, &reply), keep_alive, info);
     }
     // SSE. Headers and the role chunk go out before the engine has produced anything, which is what
     // makes a first-token latency visible to the client.
     write(sse_head(info).as_bytes())?;
     write(&chunked(format!("data: {}\n\n", first_chunk(&r).dump()).as_bytes()))?;
-    let mut sse = Sse { info: info.clone(), r, stream: ReplyStream::new() };
+    let mut sse = Sse {
+        info: info.clone(),
+        r,
+        stream: ReplyStream::new(),
+        status: status.clone(),
+    };
     let mut failed: Option<GenError> = None;
     let rgen = sse.r.gen.clone();
     {
@@ -458,7 +523,8 @@ fn chat_completion(
                 let _ = write(&bytes);
             }
         };
-        match gen.run(&rgen, Some(&mut on_text)) {
+        let mut feed = Feed { text: Some(&mut on_text), status: status.clone() };
+        match gen.run(&rgen, &mut feed) {
             Ok(report) => {
                 let reply = chat::parse_reply(&report.text);
                 let tail = sse.tail(&report, &reply);
@@ -489,11 +555,15 @@ fn chat_completion(
 // POST /v1/completions and /completion
 // ---------------------------------------------------------------------------------------------
 
+// The same order a request is thought about: what it asks, on what model, with what engine, and then
+// the two things that differ between the two spellings of this route (streaming and `content`).
+#[allow(clippy::too_many_arguments)]
 fn text_completion(
     info: &Info,
     tok: &Tokenizer,
     req: &Request,
     gen: &mut dyn Engine,
+    status: &Status,
     write: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
     keep_alive: bool,
     native: bool,
@@ -515,11 +585,54 @@ fn text_completion(
         Ok(r) => r,
         Err(resp) => return send(write, &resp, keep_alive, info),
     };
-    let report = match gen.run(&r.gen, None) {
-        Ok(g) => g,
-        Err(e) => return send(write, &e.response(), keep_alive, info),
+    if !r.stream {
+        let mut feed = Feed { text: None, status: status.clone() };
+        let report = match gen.run(&r.gen, &mut feed) {
+            Ok(g) => g,
+            Err(e) => return send(write, &e.response(), keep_alive, info),
+        };
+        return send(write, &text_json(info, tok, &r, &report), keep_alive, info);
+    }
+    // A streamed text completion. The reference spells a chunk `choices[0].text` — there is no `delta`
+    // object on this route (`to_json_oaicompat`), and clients that read this route read that key.
+    write(sse_head(info).as_bytes())?;
+    let mut ts = TextStream {
+        info,
+        r: &r,
+        stop: sn_core::stop::Stop::new(Vec::new(), &r.gen.stop),
+        sent: 0,
+        status: status.clone(),
     };
-    send(write, &text_json(info, tok, &r, &report), keep_alive, info)
+    let mut failed: Option<GenError> = None;
+    let rgen = r.gen.clone();
+    {
+        let mut on_text = |text: &str| {
+            let bytes = ts.delta(text);
+            if !bytes.is_empty() {
+                let _ = write(&bytes);
+            }
+        };
+        let mut feed = Feed { text: Some(&mut on_text), status: status.clone() };
+        match gen.run(&rgen, &mut feed) {
+            Ok(report) => {
+                let _ = write(&ts.tail(&report));
+            }
+            Err(e) => {
+                let j = Json::Obj(vec![(
+                    "error".into(),
+                    Json::Obj(vec![
+                        ("message".into(), Json::Str(e.message.clone())),
+                        ("type".into(), Json::Str(e.kind.to_string())),
+                    ]),
+                )]);
+                let _ = write(&chunked(format!("data: {}\n\n", j.dump()).as_bytes()));
+                failed = Some(e);
+            }
+        }
+    }
+    write(&chunked(b"data: [DONE]\n\n"))?;
+    write(&chunked_end())?;
+    Ok(failed.is_none() && keep_alive)
 }
 
 fn prompt_ids(body: &Json, tok: &Tokenizer) -> Result<Vec<u32>, String> {
@@ -826,13 +939,14 @@ fn chunk_body(r: &Req, delta: Json, finish: Option<&str>) -> Json {
 }
 
 /// The SSE half. Every chunk carries the same id/created/model; the delta fields carry only what is
-/// new; the order is fixed — role, reasoning, content, calls, finish, usage, `[DONE]`. A chunk that
-/// turns out to be a reject never re-sends text, because the splitter only ever emits what it has not
-/// emitted (`ReplyStream` re-parses and diffs).
+/// new; the order is fixed — role, reasoning, content, call fragments, finish, usage, `[DONE]`. A chunk
+/// that turns out to be a reject never re-sends text, because the splitter only ever emits what it has
+/// not emitted (`ReplyStream` re-parses and diffs).
 struct Sse {
     info: Info,
     r: Req,
     stream: ReplyStream,
+    status: Status,
 }
 
 impl Sse {
@@ -842,48 +956,16 @@ impl Sse {
 
     /// The engine has decoded `text` so far: emit whichever part of it is now attributable.
     fn delta(&mut self, text: &str) -> Vec<u8> {
-        let (reasoning, content) = self.stream.push(text);
-        let mut out = Vec::new();
-        if !reasoning.is_empty() {
-            out.extend_from_slice(&self.chunk(Json::Obj(vec![("reasoning_content".into(), Json::Str(reasoning))]), None));
-        }
-        if !content.is_empty() {
-            out.extend_from_slice(&self.chunk(Json::Obj(vec![("content".into(), Json::Str(content))]), None));
-        }
-        out
+        let d = self.stream.push(text);
+        self.emit(d)
     }
 
-    /// The end of the stream: the held-back tail, the calls, the finish chunk, maybe usage.
-    fn tail(&mut self, report: &GenReport, reply: &Reply) -> Vec<u8> {
-        let mut out = Vec::new();
-        let (reasoning, content) = self.stream.finish(&report.text);
-        if !reasoning.is_empty() {
-            out.extend_from_slice(&self.chunk(Json::Obj(vec![("reasoning_content".into(), Json::Str(reasoning))]), None));
-        }
-        if !content.is_empty() {
-            out.extend_from_slice(&self.chunk(Json::Obj(vec![("content".into(), Json::Str(content))]), None));
-        }
-        for (i, c) in reply.calls.iter().enumerate() {
-            out.extend_from_slice(&self.chunk(
-                Json::Obj(vec![(
-                    "tool_calls".into(),
-                    Json::Arr(vec![Json::Obj(vec![
-                        ("index".into(), Json::Num(i as f64)),
-                        ("id".into(), Json::Str(format!("call_{i}"))),
-                        ("type".into(), Json::Str("function".into())),
-                        (
-                            "function".into(),
-                            Json::Obj(vec![
-                                ("name".into(), Json::Str(c.name.clone())),
-                                ("arguments".into(), Json::Str(c.arguments.clone())),
-                            ]),
-                        ),
-                    ])]),
-                )]),
-                None,
-            ));
-        }
-        let fin = finish_of(report, reply);
+    /// The end of the stream: the held-back tail, the last bytes of any call, the finish chunk,
+    /// maybe usage.
+    fn tail(&mut self, report: &GenReport, _reply: &Reply) -> Vec<u8> {
+        let d = self.stream.finish(&report.text);
+        let mut out = self.emit(d);
+        let fin = finish_of(report, _reply);
         out.extend_from_slice(&self.chunk(Json::Obj(Vec::new()), Some(fin.as_str())));
         if self.r.include_usage {
             let body = Json::Obj(vec![
@@ -893,6 +975,121 @@ impl Sse {
                 ("model".into(), Json::Str(self.r.alias.clone())),
                 ("choices".into(), Json::Arr(Vec::new())),
                 ("usage".into(), usage(&self.info, report)),
+            ]);
+            out.extend_from_slice(&chunked(format!("data: {}\n\n", body.dump()).as_bytes()));
+        }
+        out
+    }
+
+    /// Turn one attributed slice into chunks. A call is not one object that appears at the end: the
+    /// chunk that names it goes out when the name exists, and every later one carries more of its
+    /// arguments. A client concatenates those and parses the result.
+    fn emit(&mut self, d: chat::ReplyDelta) -> Vec<u8> {
+        let mut out = Vec::new();
+        if !d.reasoning.is_empty() {
+            self.status.phase(Phase::Thinking { chars: d.reasoning.len() });
+            out.extend_from_slice(&self.chunk(Json::Obj(vec![("reasoning_content".into(), Json::Str(d.reasoning))]), None));
+        }
+        if !d.content.is_empty() {
+            self.status.phase(Phase::Content { chars: d.content.len() });
+            out.extend_from_slice(&self.chunk(Json::Obj(vec![("content".into(), Json::Str(d.content))]), None));
+        }
+        for c in d.calls {
+            if !c.name.is_empty() {
+                self.status.phase(Phase::Call { index: c.index, name: c.name.clone() });
+            }
+            out.extend_from_slice(&self.chunk(call_delta_json(&c), None));
+        }
+        out
+    }
+}
+
+/// One tool-call delta in the shape the reference sends: the header chunk carries `id`, `type` and
+/// `function.name`; the ones after it carry `function.arguments` and are keyed by `index` only.
+fn call_delta_json(c: &chat::CallDelta) -> Json {
+    let mut tc: Vec<(String, Json)> = vec![("index".into(), Json::Num(c.index as f64))];
+    if !c.id.is_empty() {
+        tc.push(("id".into(), Json::Str(c.id.clone())));
+        tc.push(("type".into(), Json::Str("function".into())));
+    }
+    let mut f: Vec<(String, Json)> = Vec::new();
+    if !c.name.is_empty() {
+        f.push(("name".into(), Json::Str(c.name.clone())));
+    }
+    f.push(("arguments".into(), Json::Str(c.arguments.clone())));
+    tc.push(("function".into(), Json::Obj(f)));
+    Json::Obj(vec![("tool_calls".into(), Json::Arr(vec![Json::Obj(tc)]))])
+}
+
+/// The streamed half of `/v1/completions`. It has no framing to parse — the completion is the text —
+/// so its only rule is the one `drive()` has too: never send a tail that could still turn out to be a
+/// stop sequence, and cut at the first complete one.
+struct TextStream<'a> {
+    info: &'a Info,
+    r: &'a Req,
+    stop: sn_core::stop::Stop,
+    sent: usize,
+    status: Status,
+}
+
+impl TextStream<'_> {
+    fn chunk(&self, text: &str, finish: Option<&str>) -> Vec<u8> {
+        let choice = Json::Obj(vec![
+            ("text".into(), Json::Str(text.into())),
+            ("index".into(), Json::Num(0.0)),
+            ("logprobs".into(), Json::Null),
+            (
+                "finish_reason".into(),
+                match finish {
+                    Some(f) => Json::Str(f.into()),
+                    None => Json::Null,
+                },
+            ),
+        ]);
+        let body = Json::Obj(vec![
+            ("id".into(), Json::Str(self.r.id.clone())),
+            ("object".into(), Json::Str("text_completion".into())),
+            ("created".into(), Json::Num(self.r.created as f64)),
+            ("model".into(), Json::Str(self.r.alias.clone())),
+            ("system_fingerprint".into(), Json::Str("fp_supernova".into())),
+            ("choices".into(), Json::Arr(vec![choice])),
+        ]);
+        chunked(format!("data: {}\n\n", body.dump()).as_bytes())
+    }
+
+    fn delta(&mut self, text: &str) -> Vec<u8> {
+        let bytes = text.as_bytes();
+        let safe = match sn_core::stop::first_match(bytes, &self.stop.sequences) {
+            Some((at, _)) => at,
+            None => bytes.len() - sn_core::stop::held_back(bytes, &self.stop.sequences),
+        };
+        if safe <= self.sent {
+            return Vec::new();
+        }
+        let piece = String::from_utf8_lossy(&bytes[self.sent..safe]).into_owned();
+        self.sent = safe;
+        self.status.phase(Phase::Content { chars: piece.len() });
+        self.chunk(&piece, None)
+    }
+
+    fn tail(&mut self, report: &GenReport) -> Vec<u8> {
+        let mut out = Vec::new();
+        // Whatever the stop rules held back at the end of the stream is owed, unless the answer stopped
+        // before it — which is what `report.text` (the truncated text) is the authority on.
+        if report.text.len() > self.sent {
+            let piece = String::from_utf8_lossy(&report.text.as_bytes()[self.sent..]).into_owned();
+            self.sent = report.text.len();
+            out.extend_from_slice(&self.chunk(&piece, None));
+        }
+        out.extend_from_slice(&self.chunk("", Some(finish_of(report, &Reply::default()).as_str())));
+        if self.r.include_usage {
+            let body = Json::Obj(vec![
+                ("id".into(), Json::Str(self.r.id.clone())),
+                ("object".into(), Json::Str("text_completion".into())),
+                ("created".into(), Json::Num(self.r.created as f64)),
+                ("model".into(), Json::Str(self.r.alias.clone())),
+                ("choices".into(), Json::Arr(Vec::new())),
+                ("usage".into(), usage(self.info, report)),
             ]);
             out.extend_from_slice(&chunked(format!("data: {}\n\n", body.dump()).as_bytes()));
         }
