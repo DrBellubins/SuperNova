@@ -104,13 +104,16 @@ because they are what a client feels:
   uses the token boundaries measured from the model (`</` + `parameter` + `>` is three tokens) to keep
   that true.
 * **Text is attributed once, to whichever channel is current when it arrives.** `parse_reply` may look
-  back once the whole completion is known; a stream cannot take bytes back. So a thinking block whose
-  *opening* tag never arrived is streamed as `content` while the same text parsed at the end is
-  `reasoning`. That is this checkpoint's measured shape — it writes the body of its thinking and closes
-  it with `</think>`, because the opener is the `<think>` **control token** (248068) and the detokeniser
-  drops specials — and the honest answer is that nothing was known when those bytes were sent. The
-  alternative is holding the whole turn back until its shape is provable, which is what "the answer
-  arrives in blocks" means. Framing tags are never part of `content`.
+  back once the whole completion is known; a stream cannot take bytes back. That rule is right; what it
+  was applied to was not. This checkpoint's thinking turns *are* opened before the first generated
+  token — by **`chat::render`**, whose generation opener writes the <think> tag into the prompt
+  (`chat.rs:597-603`), after which the model writes only the body and the </think> close. The
+  opener is not "dropped by the detokeniser": `piece_bytes` keeps control pieces literal. A stream that
+  is not told what the prompt framed therefore sends every thinking word as `content`, which is why
+  "reasoning never arrives as `reasoning_content`" — see **`Docs/streaming-findings.md`** for the
+  measured traces and the fix (`chat::framing` of the rendered prompt feeding `ReplyStream` and
+  `parse_reply`). Attributing once stays the rule; it just gets told the truth about the channel.
+  Framing tags are never part of `content`.
 
 Measured on the device of record (q4ag-src, ctx 2048, greedy): 46 content deltas, gaps median 37 ms /
 max 111 ms = 26.4 chunks/s, first token 1.18 s after a 24-token prefill; a tool turn announced
@@ -208,12 +211,16 @@ size, tensor count, architecture, vocab and trained context.
   names sampling fields, `n_probs`, or a grammar. Adding `top_logprobs: 1` makes it answer. Either the
   server should treat `logprobs` as a reason to enable the sampler, or the route should say so; today it
   is silent.
-* **An unopened thinking block streams as `content`.** This checkpoint starts a thinking turn without
-  emitting the opening tag (it is a control token, and the detokeniser drops specials) and closes it in
-  text, so a stream cannot know what that prose was until the `</think>` arrives — and the same text,
-  parsed once the completion is complete, *is* classified as reasoning (`chat::parse_reply`'s orphan-close
-  rule). Deliberate: see "Streaming" above. What is never true either way is that a framing tag reaches
-  `content`, or that a streamed byte is sent twice.
+* **A streamed thinking turn is served as `content` — a bug, with the fix planned.** The premise this
+  file used to state ("the model opens thinking with a control token and the detokeniser drops it") is
+  **wrong**: `piece_bytes` keeps CONTROL/USER_DEFINED pieces literal (`sn detokenize` 248068 / 248069
+  gives <think> / </think>), and `chat::render` writes the opening tag into the *prompt*
+  generation opener. So the model only ever writes the body and the close, and `ReplyStream` — which
+  sees completions, never prompts — starts on the content channel. The same defect makes an open call
+  block emit a phantom close every token, so its own text reaches `content` as well as `tool_calls`.
+  Measured traces, code cites and the fix (tell the parser what the prompt framed) are in
+  **`Docs/streaming-findings.md`**; until it lands, treat "reasoning appears in `content`" and "a call's
+  text arrives twice" as known-broken, not as deliberate.
 * **Sessions reuse at the conversation boundary, not the end of a turn.** A follow-up turn shares the
   conversation up to the previous prompt's last token *minus the generation opener*: the opener that
   invites this answer sits in the middle of the next turn's prompt, so a snapshot taken at the end of

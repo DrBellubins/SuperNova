@@ -1,0 +1,3 @@
+{"messages":[{"role":"user","content":"What is the weather in Oslo right now?"}],
+ "tools":[{"type":"function","function":{"name":"get_weather","description":"Current weather in a city.","parameters":{"type":"object","properties":{"city":{"type":"string","description":"city name"}},"required":["city"]}}}],
+ "tool_choice":"required"}
