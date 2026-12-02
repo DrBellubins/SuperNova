@@ -50,10 +50,13 @@ pub fn choose(
     resolve(named.as_deref()).map_err(|e| Error::msg(format!("{e}\n  usage: {usage}")))
 }
 
-/// `--model`/`$SN_MODEL`/the default link, in that order. A name from `paths::KNOWN_MODELS` is
-/// accepted where a path is expected, so `SN_MODEL=q4_k_m` works as well as a path.
+/// `--model`/`$SN_MODEL`/`nova.json`'s `model`/the default link, in that order. A name from
+/// `paths::KNOWN_MODELS` is accepted where a path is expected, so `SN_MODEL=q4ag-src` works as well
+/// as a path. The config value is read from the file `sn config path` names — which is why a bare
+/// `sn run` and `sn config show` can never disagree about which image is meant.
 pub fn resolve(named: Option<&str>) -> Result<Chosen> {
-    let ResolvedModel { path, source } = paths::resolve_model(named)?;
+    let cfg = crate::config::get();
+    let ResolvedModel { path, source } = paths::resolve_model(named, cfg.model().as_deref())?;
     Ok(Chosen { path: path.to_string_lossy().into_owned(), source })
 }
 
@@ -61,7 +64,9 @@ pub fn resolve(named: Option<&str>) -> Result<Chosen> {
 /// optional (a chat template that can be forced on the command line), so that not having a default
 /// stays the non-error it is today.
 pub fn implicit() -> Option<String> {
-    paths::resolve_model(None).ok().map(|r| r.path.to_string_lossy().into_owned())
+    paths::resolve_model(None, crate::config::get().model().as_deref())
+        .ok()
+        .map(|r| r.path.to_string_lossy().into_owned())
 }
 
 /// `sn model`: the path the rest of the tools should use. A shell or python script that has no

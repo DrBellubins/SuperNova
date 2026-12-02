@@ -16,6 +16,7 @@ use sn_core::gguf::Gguf;
 use sn_core::plan::{Hyperparams, Plan};
 
 mod chat;
+mod config;
 mod convert;
 mod model;
 mod score;
@@ -27,7 +28,10 @@ sn — SuperNova inference engine
 
 usage:
   sn model [--json]                      the image `sn` would load with no --model, and its type census
-                                         (--model M → $SN_MODEL → $SN_HOME/models/default)
+                                         (--model M → $SN_MODEL → nova.json → models/default)
+  sn config init [--out F] [--force]     write a nova.json with every option `sn` has, commented
+  sn config show [--all]                 which config file is in effect, and what it changes
+  sn config path                         the config file a command would read (nothing if none)
   sn dump --plan [<model.gguf>] [--json]     execution plan + per-token weight budget
   sn dump --tensors [<model.gguf>] [--json]  per-tensor table (name, dims, type, bytes)
   sn dump --meta [<model.gguf>]              GGUF metadata
@@ -70,7 +74,8 @@ usage:
   sn tokens --model M [--sample TEXT]     vocabulary facts: specials, kinds, counts
 
 With no `--model` (and no positional path) every command loads the image `sn model` prints:
-$SN_MODEL, else $SN_HOME/models/default. `Tools/install-models.sh` registers and chooses it.
+$SN_MODEL, else the 'model' key of nova.json, else <home>/models/default. `Tools/install-models.sh`
+registers and chooses it; `sn config` writes and explains nova.json.
 
 Text is tokenised by SuperNova's own GGUF BPE; `Tools/tok` and `Tools/detok` are the oracles it is
 measured against, not the implementation (Docs/design-plan.md §7 Phase 10.1).
@@ -101,10 +106,18 @@ fn run(argv: &[String]) -> sn_core::Result<String> {
     };
     let positional: Vec<String> = argv.iter().filter(|s| !s.starts_with('-')).cloned().collect();
 
+    // The configuration is loaded once, before anything reads a key, so a `nova.json` that does not
+    // parse (or names a key nothing reads) is one error naming the file — not a subtly different
+    // symptom in each command that happens to look at it. Its `debug`/`gpu` keys become environment
+    // variables for the readers inside `sn-hip`, which is where those switches have always lived.
+    let cfg = config::load()?;
+    sn_core::config::apply_env(&cfg);
+
     match argv.first().map(|s| s.as_str()) {
         None | Some("-h") | Some("--help") | Some("help") => Ok(USAGE.to_string()),
         Some("info") => Ok(info()),
         Some("model") => model::cmd_model(&opt_val),
+        Some("config") => config::cmd_config(&positional, &opt_val, &flag),
         Some("dump") => {
             let m = model::choose(&opt_val, positional.get(1).cloned(), "sn dump (--plan|--tensors|--meta) <model.gguf>")?;
             let g = m.open()?;
@@ -367,10 +380,23 @@ fn info() -> String {
 /// The default-model block, shared by `sn info` and `sn model --json` readers.
 fn model_report() -> String {
     use sn_core::paths;
+    let cfg = config::get();
     let mut s = String::new();
     writeln!(s).unwrap();
-    writeln!(s, "model resolution: --model M → ${} → ${}/models/default", paths::MODEL_ENV, paths::HOME_ENV).unwrap();
-    match paths::resolve_model(None) {
+    match cfg.path() {
+        Some(p) => writeln!(s, "config          : {} ({} keys set)", p.display(), cfg.set_keys().len()).unwrap(),
+        None => writeln!(s, "config          : none (sn config init writes one)").unwrap(),
+    }
+    let (home, home_src) = paths::sn_home_with_source();
+    writeln!(s, "model home      : {}  [from {}]", home.display(), home_src.label()).unwrap();
+    writeln!(
+        s,
+        "model resolution: --model M → ${} → {} → models/default",
+        paths::MODEL_ENV,
+        sn_core::config::FILE
+    )
+    .unwrap();
+    match paths::resolve_model(None, cfg.model().as_deref()) {
         Ok(r) => {
             writeln!(s, "  default         : {}  [{}]", r.path.display(), r.source.label()).unwrap();
             match Gguf::open(&r.path) {

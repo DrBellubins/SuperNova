@@ -48,6 +48,7 @@ fn the_chat_corpus_round_trips_through_the_http_layer() {
         api_keys: Vec::new(),
         cors: false,
         parallel: 1,
+        defaults: sn_core::sampler::Params::default(),
     };
 
     let mut files: Vec<_> = std::fs::read_dir(&dir)
@@ -131,6 +132,7 @@ fn the_meta_endpoints_answer_what_a_client_needs_to_start() {
         api_keys: Vec::new(),
         cors: false,
         parallel: 1,
+        defaults: sn_core::sampler::Params::default(),
     };
     let r = handle(&info, &tok, &Request { method: "GET".into(), path: "/health".into(), query: vec![], headers: Vec::new(), body: vec![] });
     assert_eq!((r.status, r.body.as_slice()), (200, b"OK".as_ref()));

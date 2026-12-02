@@ -9,6 +9,13 @@
 #   Tools/install-models.sh                      register everything found, default = q4_k_m
 #   Tools/install-models.sh --default q4ag-src   the fast image instead (see the gate note below)
 #   Tools/install-models.sh --q4_k_m /path/to/SenseNova-Loop-9B-Q4_K_M.gguf
+#   Tools/install-models.sh --home /elsewhere    register somewhere other than the repository
+#
+# Where the registrations go: `$SN_HOME` if it is set, else `<repo>/.sn-home`. A checkout therefore
+# carries its own model registrations, and nothing outside the repository has to exist for `sn` to
+# find an image by name (the engine looks for `.sn-home/models` by the same ancestor search it uses
+# for every other default asset, `sn-core::paths`). `--home ~/.local/share/sensenova` puts them back
+# in the XDG directory, which is where a machine that runs several checkouts may want them.
 #
 # Why the default is `q4_k_m` and not the source-native image: the q4_ag128 image from source is
 # +33.83 % t/s and a bit-faithful 4-bit encoding of the checkpoint, but its perplexity gate G3 is
@@ -16,7 +23,8 @@
 # image that passes its quality gates; flipping it is `--default q4ag-src`.
 set -uo pipefail
 
-HOME_DIR=${SN_HOME:-$HOME/.local/share/sensenova}
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+HOME_DIR=${SN_HOME:-$REPO/.sn-home}
 MODELS=$HOME_DIR/models
 DEFAULT=q4_k_m
 
@@ -30,7 +38,6 @@ declare -A WANT=(
   [q4ag-double]=SenseNova-Loop-9B-q4ag.gguf
 )
 # Built images are found under the repository without being told where it is.
-REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 BUILD_DIRS=("$REPO/Engine/target/q4ag-src" "$REPO/Engine/target/q4ag" "$REPO/Engine/target")
 
 OVER=()
@@ -56,7 +63,9 @@ find_file() { # $1 = alias
 }
 
 mkdir -p "$MODELS"
-echo "registering under $MODELS"
+from_where='repository .sn-home ($SN_HOME is unset)'
+[ -n "${SN_HOME:-}" ] && from_where='$SN_HOME'
+echo "registering under $MODELS  [from $from_where]"
 found=()
 for alias in q4_k_m q4ag-src q4ag-double; do
   if src=$(find_file "$alias"); then

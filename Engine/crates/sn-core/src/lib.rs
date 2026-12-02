@@ -28,6 +28,7 @@ pub mod error;
 pub mod forward;
 pub mod gguf;
 pub mod chat;
+pub mod config;
 pub mod grammar;
 pub mod hf;
 pub mod json;

@@ -11,6 +11,12 @@ Tools/llama.cpp-awq/LightLLM
 # `golden/` used to match Docs/golden too, which silently kept the corpus out of git.
 /golden/
 
+# This machine's configuration and its model registrations: both hold absolute paths, so neither
+# belongs in the tree's history. `sn config init` writes the first, `Tools/install-models.sh` the
+# second (and `--home` says where, e.g. the XDG directory, if a machine keeps one shared set).
+/nova.json
+/.sn-home/
+
 # Phase 2 stage dumps are regenerable (`sn ref --dump`); keep them out of git.
 dumps/
 *.log

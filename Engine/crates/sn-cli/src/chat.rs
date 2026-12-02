@@ -58,7 +58,9 @@ pub fn cmd_chat(argv: &[String], opt_val: impl Fn(&str) -> Option<String>) -> Re
     // auto: trust the native renderer only for a template that is built out of the turn markers it
     // is written in. Anything else is served as plain ChatML, with a warning, because guessing at an
     // unknown template produces a prompt the model was never trained on.
-    match opt_val("--chat-template").as_deref() {
+    // `nova.json`'s `chat.template` is what `--chat-template` would otherwise default to.
+    let cfg = crate::config::get();
+    match opt_val("--chat-template").or_else(|| cfg.text(&["chat", "template"])).as_deref() {
         Some("chatml") => template = Template::Chatml,
         Some("native") => template = Template::Native,
         Some("auto") | None => {

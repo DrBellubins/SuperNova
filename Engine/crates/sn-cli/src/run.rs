@@ -90,7 +90,11 @@ pub fn cmd_run(positional: &[String], opt_val: &dyn Fn(&str) -> Option<String>) 
     let plan = Plan::build(Hyperparams::from_gguf(&g)?)?;
 
     // ---- the prompt ---------------------------------------------------------------------
-    let expected_path = expected_path(opt_val("--expected"));
+    // `nova.json`'s `run` section is what each of these flags would otherwise default to; a flag on
+    // the command line still wins, and the value reaches the same parser either way.
+    let conf = crate::config::get();
+    let rv = |key: &str| conf.text(&["run", key]);
+    let expected_path = expected_path(opt_val("--expected").or_else(|| rv("expected")));
     let mut expect: Option<Expected> = None;
     let prompt: Vec<u32> = if let Some(id) = &golden {
         let e = read_expected(&expected_path, id)?;
@@ -118,11 +122,11 @@ pub fn cmd_run(positional: &[String], opt_val: &dyn Fn(&str) -> Option<String>) 
         return Err(Error::msg("the prompt has no tokens"));
     }
 
-    let n_new: usize = opt_val("-n").or_else(|| opt_val("--max-new")).unwrap_or("8".into()).parse().unwrap_or(8);
-    let n_ctx: usize = opt_val("--ctx").unwrap_or("2048".into()).parse().unwrap_or(2048);
-    let n_seq: usize = opt_val("--seq").unwrap_or("1".into()).parse().unwrap_or(1);
-    let n_snap: usize = opt_val("--snap").unwrap_or("1".into()).parse().unwrap_or(1);
-    let kv = match opt_val("--kv") { Some(v) => KvKind::parse(&v)?, None => KvKind::F16 };
+    let n_new: usize = opt_val("-n").or_else(|| opt_val("--max-new")).or_else(|| rv("max_new_tokens")).unwrap_or("8".into()).parse().unwrap_or(8);
+    let n_ctx: usize = opt_val("--ctx").or_else(|| rv("ctx")).unwrap_or("2048".into()).parse().unwrap_or(2048);
+    let n_seq: usize = opt_val("--seq").or_else(|| rv("seq")).unwrap_or("1".into()).parse().unwrap_or(1);
+    let n_snap: usize = opt_val("--snap").or_else(|| rv("snap")).unwrap_or("1".into()).parse().unwrap_or(1);
+    let kv = match opt_val("--kv").or_else(|| rv("kv")) { Some(v) => KvKind::parse(&v)?, None => KvKind::F16 };
     // `--raw` compiles the program with nothing fused: every step of §2 is a separate launch. It
     // exists to answer "is this difference the fusion or the maths?" without rebuilding anything.
     let fusion = if flag("--raw") {
@@ -138,20 +142,20 @@ pub fn cmd_run(positional: &[String], opt_val: &dyn Fn(&str) -> Option<String>) 
         n_snap,
         kv,
         fusion,
-        drop_classes: opt_val("--drop")
+        drop_classes: opt_val("--drop").or_else(|| rv("drop"))
             .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
             .unwrap_or_default(),
-        drop_match: opt_val("--drop-match"),
-        n_chunk: opt_val("--chunk").and_then(|v| v.parse::<usize>().ok()).unwrap_or(512),
+        drop_match: opt_val("--drop-match").or_else(|| rv("drop_match")),
+        n_chunk: opt_val("--chunk").or_else(|| rv("chunk")).and_then(|v| v.parse::<usize>().ok()).unwrap_or(512),
         // Phase 9: `--draft K` opens the engine with a K-token MTP lookahead. It is an `open`-time
         // number, not a per-call one: it sizes the GDN snapshot slots, the MTP block's KV region, the
         // multi-row logits buffer and the verify program.
-        n_draft: opt_val("--draft").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0),
+        n_draft: opt_val("--draft").or_else(|| rv("draft")).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0),
     };
     // The accept rule. Greedy is the default because it is the rule the Phase 9 gate is written in
     // ("output bit-identical to non-speculative decoding"), and `--accept typical[:tau]` asks for the
     // distribution-aware rule, which costs a logits read-back per verified row.
-    let accept = match opt_val("--accept").as_deref() {
+    let accept = match opt_val("--accept").or_else(|| rv("accept")).as_deref() {
         None => sn_hip::driver::Accept::Greedy,
         // `greedy` carries no argument, so it never reaches split_once(':') - match it before.
         Some("greedy") => sn_hip::driver::Accept::Greedy,
@@ -170,10 +174,10 @@ pub fn cmd_run(positional: &[String], opt_val: &dyn Fn(&str) -> Option<String>) 
             sn_hip::gemm::MAX_ROW_GEMV_ROWS
         )));
     }
-    if opt_val("--accept").is_some() && cfg.n_draft == 0 {
+    if opt_val("--accept").or_else(|| rv("accept")).is_some() && cfg.n_draft == 0 {
         return Err(Error::msg("--accept only means something with --draft K"));
     }
-    let seed: u64 = opt_val("--seed").and_then(|v| v.parse().ok()).unwrap_or(0x5EED);
+    let seed: u64 = opt_val("--seed").or_else(|| rv("seed")).and_then(|v| v.parse().ok()).unwrap_or(0x5EED);
     // The chunk the run actually uses: `--chunk 0` keeps the per-token prefill loop.
     let chunk = cfg.n_chunk;
 

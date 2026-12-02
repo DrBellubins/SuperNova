@@ -266,7 +266,8 @@ fn build(info: &Info, body: &Json, req: &Request, ids: Vec<u32>, is_chat: bool, 
             "logit_bias is not served: it wants the whole logits row on the host, which every other route avoids on purpose",
         ));
     }
-    let mut params = sn_core::sampler::from_json(body).map_err(bad)?;
+    // The configured defaults are the starting point; every field the request names overwrites one.
+    let mut params = sn_core::sampler::from_json_with(body, info.defaults).map_err(bad)?;
     let top = body.get("top_logprobs").and_then(|v| v.as_i64()).unwrap_or(0);
     if top > 20 {
         return Err(bad("top_logprobs must be <= 20"));

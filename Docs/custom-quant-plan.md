@@ -181,6 +181,11 @@ There is no default today: `sn run` fails with `sn run --model <gguf> …` if `-
 --model <path>   →  $SN_MODEL  →  $SN_HOME/models/default  →  error
 ```
 
+*(Added after this section shipped, 2026-12-02: a `nova.json` `model` key sits between `$SN_MODEL` and
+the default link, and `home` has an order of its own that prefers the repository's own `.sn-home` to
+`$SN_HOME`. Both are one file's worth of mechanism, described in `Docs/config.md`; everything below
+still holds.)*
+
 * The error names each candidate searched and prints the three it knows about by name
   (`q4ag-src`, `q4_k_m`, `q4ag-double`) so a fresh checkout is self-explaining.
 * `$SN_HOME` defaults to `~/.local/share/sensenova`; `models/default` is a **symlink**, which is what
@@ -497,6 +502,8 @@ is implemented as **the mechanism plus an explicit decision**, not as a flip:
 | 5.1 `$SN_HOME` + `models/default` as a symlink, no registry | **done.** `Tools/install-models.sh` registers `q4_k_m` / `q4ag-src` / `q4ag-double` as symlinks and points `default` at one (`--default <alias>`). |
 | 5.1 banner prints the resolved path, where it came from, and the type census | **done** — `sn-cli::model::Chosen::banner` + `Gguf::census` (`177 × q4_k, 33 × q6_k, 280 × f32` vs `210 × q4_ag128, 280 × f32`), in `sn run`, `sn gpu gemm/dq/phase6/prefill/route`, `sn dump --plan`, `sn info`, `sn model --json`. An explicitly named `--model` prints its path without the `[from …]` suffix; anything inherited says so. |
 | 5.1 `sn info` answers "which default am I on?" | **done.** `sn model` (path only, for scripts) and `sn model --json` (path + source + census) come with it. |
+| follow-up (2026-12-02): nothing outside the repository | **done.** `Tools/install-models.sh` registers into `$SN_HOME` if set, else `<repo>/.sn-home` (`--home <dir>` overrides; `~/.local/share/sensenova` is the last resort, not the first). `paths::repo_root` is the anchor (`the nearest ancestor with Engine/Cargo.toml`), `sn_home_with` is the pure order (`$SN_HOME` → `nova.json home` → repo `.sn-home` → XDG, 1 new test). On this machine the registrations moved to `.sn-home/models` and `default` points at `q4ag-src`. Both `.sn-home/` and `nova.json` are gitignored: they name absolute paths on this disk. |
+| follow-up (2026-12-02): `nova.json` — one file for the machine's configuration | **done.** `sn-core::config` (a schema table that generates the commented template, validates every key and rejects unknown ones by name) + `sn-cli::config` (`sn config init / show / path`). `model` is an absolute path to a `.gguf`; the resolution order is `--model` → `$SN_MODEL` → `nova.json` → default link, and the same precedence rule applies to every other key (flag → env → file → built-in default). `sn serve`'s flags, the sampler defaults (`Info.defaults` → `sampler::from_json_with`) and the `SN_*` switches all read it. Docs: `Docs/config.md`; 11 new tests, and the generated file parses back through the reader that reads it. |
 | 5.2 re-freeze the corpus | **not done, correctly.** D2's precondition is G7 **and** G3 green; G3 is red, so `Docs/golden/` is byte-for-byte untouched and still belongs to the image the default loads. If the default ever moves, 5.2 runs as written. |
 | 5.3 tools take `$SN_MODEL` / the default instead of hard-coded paths | **done** for the checkers and benches: `Tools/model_path.py` (python) and `Tools/model-path.sh` (shell) implement `$SN_MODEL` → `sn model` → the Q4_K_M fallback, and `golden-check/-ref/-embd`, `text-check`, `chat-check`, `openai-check`, `position-check`, `prefix-check`, `kernel-check`, `probe-tokenize`, `phase0.sh`, `probe-branch.sh`, `rocprof_check.sh`, `ask.sh`, `mtp-reference.sh` now use them. `--model` still wins; a **positional** path still beats the environment, so no existing invocation changed model. `quant-ab.py` stays positional (it exists to compare two images); `orig-audit.py`'s default stays the reference file (it is the truth side of G1, not a model to run). |
 | 5.3 `bench.md` §13 memo, `design-plan.md`, `awq-plan` forward reference | **done.** |

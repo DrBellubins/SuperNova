@@ -11,6 +11,10 @@ sn serve <model.gguf> [--alias NAME] [--host 127.0.0.1] [--port 8080]
                       [--api-key k1,k2] [--cors 1]
 ```
 
+Every flag below also has a `nova.json` key (`docs/config.md`), which is what makes "the same server
+twice" a file rather than a shell history: a flag still wins over the file, and the file only says
+what the flag would have defaulted to. `sn config show` prints which of the two answered.
+
 | flag | meaning |
 |---|---|
 | `--alias` | the `id` every response reports. Defaults to the file's basename. Any `model` in a request is accepted (single-model mode is lenient, as llama.cpp's is). |

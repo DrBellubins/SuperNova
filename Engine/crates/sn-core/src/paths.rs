@@ -68,20 +68,41 @@ pub fn resolve_dir(rel: &str) -> Option<PathBuf> {
     resolve(rel, true)
 }
 
+/// The repository root: the nearest ancestor of the working directory or of the running executable
+/// that is a SuperNova checkout — it has `Engine/Cargo.toml` under it. Where [`resolve_file`] answers
+/// "where is this asset", this answers "which tree am I in", and is what anchors a file that is
+/// meant to be *at* the root (`nova.json`) rather than merely inside the tree.
+pub fn repo_root() -> Option<PathBuf> {
+    roots().into_iter().find(|r| r.join("Engine/Cargo.toml").is_file())
+}
+
 // ---------------------------------------------------------------------------------------------
 // Which model an invocation loads when it does not name one (`Docs/custom-quant-plan.md` §5.1).
 //
 // `sn` had no default: every command required `--model`, and there was nothing to change when a new
-// image became the one to ship. "The default" is therefore a *resolution order*, and the middle of
-// it is a symlink (`$SN_HOME/models/default`), which keeps the engine free of a registry and makes
+// image became the one to ship. "The default" is therefore a *resolution order*, and the middle of it
+// is a symlink (`<home>/models/default`), which keeps the engine free of a registry and makes
 // rollback one `ln -sfn`. An explicit path is still never rewritten — but a name (`q4_k_m`) is
 // accepted too, so `SN_MODEL=q4_k_m` is a shorter rollback than typing a path.
+//
+// ```text
+//   --model <path|name>   →   $SN_MODEL   →   nova.json "model"   →   <home>/models/default
+// ```
+//
+// `home`, the directory those symlinks live in, has an order of its own: `$SN_HOME`, then
+// `nova.json`'s `home` key, then the repository's own `.sn-home` (found by the same ancestor search
+// as every other default asset, which is what keeps a checkout self-contained: nothing outside the
+// tree has to exist for it to run), then `~/.local/share/sensenova` for a machine that keeps its
+// models in the usual place. Every answer is printed with its source: a default that changed
+// underneath someone is the failure mode to make visible (§5.1).
 // ---------------------------------------------------------------------------------------------
 
 /// Overrides the resolved model, exactly as `--model` does.
 pub const MODEL_ENV: &str = "SN_MODEL";
-/// Where `models/default` lives. Defaults to `~/.local/share/sensenova`.
+/// Where `models/default` lives.
 pub const HOME_ENV: &str = "SN_HOME";
+/// The repository-local home directory, used when `$SN_HOME` and `nova.json` name neither.
+pub const REPO_HOME: &str = ".sn-home";
 /// A directory to look for the images named in [`KNOWN_MODELS`] when they are not registered under
 /// `$SN_HOME/models`. One line in a shell profile points it at a checkout of the model files.
 pub const MODEL_DIR_ENV: &str = "SN_MODEL_DIR";
@@ -126,7 +147,9 @@ pub enum ModelSource {
     CliName,
     Env,
     EnvName,
-    /// `$SN_HOME/models/default`.
+    /// The `model` key of the `nova.json` this command read.
+    Config,
+    /// `<home>/models/default`.
     DefaultLink,
 }
 
@@ -137,7 +160,8 @@ impl ModelSource {
             ModelSource::CliName => "--model (by name)",
             ModelSource::Env => "$SN_MODEL",
             ModelSource::EnvName => "$SN_MODEL (by name)",
-            ModelSource::DefaultLink => "$SN_HOME/models/default",
+            ModelSource::Config => "nova.json",
+            ModelSource::DefaultLink => "models/default",
         }
     }
 }
@@ -150,12 +174,71 @@ pub struct ResolvedModel {
 
 /// `$SN_HOME`, or `~/.local/share/sensenova` when it is not set.
 pub fn sn_home() -> PathBuf {
-    if let Some(h) = std::env::var_os(HOME_ENV) {
-        let h = h.to_string_lossy();
-        if !h.trim().is_empty() {
-            return expand_tilde(&h);
+    sn_home_with_source().0
+}
+
+/// The same answer with the rule that gave it, for `sn info` and `sn config show`: the registration
+/// directory is the one place a machine's configuration can disagree with itself, so a reader has to
+/// be able to see which of the four sources answered.
+pub fn sn_home_with_source() -> (PathBuf, HomeSource) {
+    let env_home = non_empty(HOME_ENV);
+    // A config that does not parse is reported by the command that loads it (`sn-cli`) before it gets
+    // here; at this point its absence is the normal "no file" case, not a swallowed error.
+    let cfg_home = crate::config::Config::load().ok().and_then(|c| c.home());
+    let repo = resolve_dir(REPO_HOME);
+    sn_home_with(
+        env_home.as_deref(),
+        cfg_home.as_deref(),
+        repo,
+        xdg_home(),
+    )
+}
+
+/// The home order as a pure function: `$SN_HOME` → `nova.json`'s `home` → the repository's
+/// `.sn-home` → the XDG directory. Tested with the sources injected, because a test that read this
+/// machine's `$SN_HOME` would change its answer when the machine is configured.
+pub fn sn_home_with(
+    env_home: Option<&str>,
+    cfg_home: Option<&str>,
+    repo_home: Option<PathBuf>,
+    fallback: PathBuf,
+) -> (PathBuf, HomeSource) {
+    if let Some(h) = env_home.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        return (expand_tilde(h), HomeSource::Env);
+    }
+    if let Some(h) = cfg_home.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        return (expand_tilde(h), HomeSource::Config);
+    }
+    if let Some(p) = repo_home {
+        return (p, HomeSource::Repo);
+    }
+    (fallback, HomeSource::Xdg)
+}
+
+/// Where the registration directory came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HomeSource {
+    Env,
+    Config,
+    /// The repository's own `.sn-home`.
+    Repo,
+    /// `~/.local/share/sensenova`.
+    Xdg,
+}
+
+impl HomeSource {
+    pub fn label(&self) -> &'static str {
+        match self {
+            HomeSource::Env => "$SN_HOME",
+            HomeSource::Config => "nova.json",
+            HomeSource::Repo => "repository .sn-home",
+            HomeSource::Xdg => "~/.local/share/sensenova",
         }
     }
+}
+
+/// The XDG fallback, which is what a machine with nothing configured gets.
+fn xdg_home() -> PathBuf {
     let base = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
@@ -257,14 +340,16 @@ fn spec_as_file(spec: &str, exists: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
 }
 
 /// The order itself, with the filesystem and the name table injected so the precedence is testable:
-/// explicit (`--model`) → `$SN_MODEL` → `$SN_HOME/models/default`. Each spec is tried as a path and
-/// then as a name. A `$SN_MODEL` that is set but does not exist is an error rather than a quiet
-/// fall-through to the default — an override that does nothing is the worst kind of silent change.
+/// explicit (`--model`) → `$SN_MODEL` → `nova.json`'s `model` → `<home>/models/default`. Each spec
+/// is tried as a path and then as a name. A `$SN_MODEL` that is set but does not exist is an error
+/// rather than a quiet fall-through to the default — an override that does nothing is the worst kind
+/// of silent change, and a config file that names a moved file is the same mistake made persistent.
 ///
 /// Returns the chosen path and source, or the list of candidates that were tried.
 pub fn choose_model(
     cli: Option<&str>,
     env_model: Option<&str>,
+    cfg_model: Option<&str>,
     default_link: &Path,
     by_name: &dyn Fn(&str) -> Option<PathBuf>,
     exists: &dyn Fn(&Path) -> bool,
@@ -273,6 +358,7 @@ pub fn choose_model(
     for (spec, path_src, name_src) in [
         (cli, ModelSource::Cli, ModelSource::CliName),
         (env_model, ModelSource::Env, ModelSource::EnvName),
+        (cfg_model, ModelSource::Config, ModelSource::Config),
     ] {
         let Some(spec) = spec.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
             if spec.is_some() {
@@ -290,7 +376,10 @@ pub fn choose_model(
         }
         tried.push(format!("{} = {spec} (no such file, and not a known image name)", path_src.label()));
     }
-    if cli.map(|s| !s.trim().is_empty()).unwrap_or(false) || env_model.map(|s| !s.trim().is_empty()).unwrap_or(false) {
+    if cli.map(|s| !s.trim().is_empty()).unwrap_or(false)
+        || env_model.map(|s| !s.trim().is_empty()).unwrap_or(false)
+        || cfg_model.map(|s| !s.trim().is_empty()).unwrap_or(false)
+    {
         // An override was named and nothing matched it: say so instead of loading a different model.
         tried.push(format!("{} = {} (not consulted: an override was named)", ModelSource::DefaultLink.label(), default_link.display()));
         return Err(tried);
@@ -306,8 +395,8 @@ pub fn choose_model(
 /// project knows and where it is, and the one `ln -sfn` that would configure a default. A fresh
 /// checkout should be able to read this and know what to do, which is why it is built from the
 /// search state rather than from a generic "model not found".
-pub fn model_not_found_message(cli: Option<&str>, tried: &[String]) -> String {
-    let head = match cli.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+pub fn model_not_found_message(named: Option<&str>, tried: &[String]) -> String {
+    let head = match named.map(|s| s.trim()).filter(|s| !s.is_empty()) {
         Some(spec) => format!("nothing matches the model {spec:?} (it is not a readable file and not a name below).\n"),
         None => String::from("no model was named, and no default is configured.\n"),
     };
@@ -325,25 +414,41 @@ pub fn model_not_found_message(cli: Option<&str>, tried: &[String]) -> String {
         }
     }
     s.push_str(&format!(
-        "  to set a default: mkdir -p {} && ln -sfn <image.gguf> {}",
+        "  to set a default: Tools/install-models.sh --default <alias>, or a \"model\" key in \"{}\".\n\
+         \x20 A by-hand default is: mkdir -p {} && ln -sfn <image.gguf> {}",
+        crate::config::FILE,
         model_dir().display(),
         default_model_link().display()
     ));
     s
 }
 
-/// Resolve the model to load: `--model <path|name>` → `$SN_MODEL` → `$SN_HOME/models/default`.
+/// Resolve the model to load: `--model <path|name>` → `$SN_MODEL` → `nova.json` → the default link.
 /// The error names every candidate searched and every image this project knows about (§5.1: a fresh
-/// checkout must be self-explaining).
-pub fn resolve_model(cli: Option<&str>) -> crate::Result<ResolvedModel> {
-    match choose_model(cli, non_empty(MODEL_ENV).as_deref(), &default_model_link(), &find_model_name, &|p: &Path| p.exists()) {
+/// checkout must be self-explaining). `cfg_model` is the `model` key of the config file this command
+/// read, or `None`.
+pub fn resolve_model(cli: Option<&str>, cfg_model: Option<&str>) -> crate::Result<ResolvedModel> {
+    match choose_model(
+        cli,
+        non_empty(MODEL_ENV).as_deref(),
+        cfg_model,
+        &default_model_link(),
+        &find_model_name,
+        &|p: &Path| p.exists(),
+    ) {
         // Report the file, not the symlink: `$SN_HOME/models/default` is how the choice was made
         // (and is printed as its source), but the banner should name the bytes that were opened.
         Ok(r) => Ok(ResolvedModel {
             path: std::fs::canonicalize(&r.path).unwrap_or(r.path),
             ..r
         }),
-        Err(tried) => Err(crate::Error::msg(model_not_found_message(cli, &tried))),
+        Err(tried) => {
+            // The head of the message names the spec the caller *did* give, whichever level it came
+            // from: "no model was named" is the wrong sentence when nova.json named one that moved.
+            let env_model = non_empty(MODEL_ENV);
+            let named = cli.or(env_model.as_deref()).or(cfg_model);
+            Err(crate::Error::msg(model_not_found_message(named, &tried)))
+        }
     }
 }
 
@@ -372,6 +477,17 @@ mod tests {
         assert!(resolve_file("   ").is_none());
     }
 
+    #[test]
+    fn the_repository_root_is_found_from_inside_the_workspace() {
+        // Tests run with the package directory as the cwd, so the root is three levels up. The test
+        // asserts the *shape* of the answer, not this machine's paths: it must be the directory with
+        // `Engine/Cargo.toml` in it, and it must be an ancestor of the manifest.
+        let root = repo_root().expect("the tests run inside a SuperNova checkout");
+        assert!(root.join("Engine/Cargo.toml").is_file());
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(manifest.starts_with(&root), "{root:?} is not an ancestor of {manifest:?}");
+    }
+
     // ---- the default model (`Docs/custom-quant-plan.md` §5.1) -------------------------------
 
     /// A filesystem that is a set of paths, and a name table that is a map. `choose_model` takes
@@ -390,16 +506,16 @@ mod tests {
     #[test]
     fn an_explicit_path_beats_the_env_and_the_default() {
         let fx = Fx { files: vec!["/a/explicit.gguf", "/env/model.gguf", DEFAULT], names: vec![] };
-        let r = choose_model(Some("/a/explicit.gguf"), Some("/env/model.gguf"), Path::new(DEFAULT), &fx.by_name(), &fx.exists()).unwrap();
+        let r = choose_model(Some("/a/explicit.gguf"), Some("/env/model.gguf"), None, Path::new(DEFAULT), &fx.by_name(), &fx.exists()).unwrap();
         assert_eq!((r.path.to_str().unwrap(), r.source), ("/a/explicit.gguf", ModelSource::Cli));
     }
 
     #[test]
     fn without_an_explicit_path_the_env_comes_before_the_default_link() {
         let fx = Fx { files: vec!["/env/model.gguf", DEFAULT], names: vec![] };
-        let r = choose_model(None, Some("/env/model.gguf"), Path::new(DEFAULT), &fx.by_name(), &fx.exists()).unwrap();
+        let r = choose_model(None, Some("/env/model.gguf"), None, Path::new(DEFAULT), &fx.by_name(), &fx.exists()).unwrap();
         assert_eq!(r.source, ModelSource::Env);
-        let r = choose_model(None, None, Path::new(DEFAULT), &fx.by_name(), &fx.exists()).unwrap();
+        let r = choose_model(None, None, None, Path::new(DEFAULT), &fx.by_name(), &fx.exists()).unwrap();
         assert_eq!((r.path.to_str().unwrap(), r.source), (DEFAULT, ModelSource::DefaultLink));
     }
 
@@ -409,19 +525,54 @@ mod tests {
             files: vec!["/x/SenseNova-Loop-9B-Q4_K_M.gguf"],
             names: vec![("q4_k_m", "/x/SenseNova-Loop-9B-Q4_K_M.gguf")],
         };
-        let r = choose_model(Some("q4_k_m"), None, Path::new(DEFAULT), &fx.by_name(), &fx.exists()).unwrap();
+        let r = choose_model(Some("q4_k_m"), None, None, Path::new(DEFAULT), &fx.by_name(), &fx.exists()).unwrap();
         assert_eq!((r.path.to_str().unwrap(), r.source), ("/x/SenseNova-Loop-9B-Q4_K_M.gguf", ModelSource::CliName));
         // A path is tried before a name, so a real file called `q4_k_m` is not shadowed by the table.
         let fx2 = Fx { files: vec!["q4_k_m"], names: fx.names.clone() };
-        assert_eq!(choose_model(Some("q4_k_m"), None, Path::new(DEFAULT), &fx2.by_name(), &fx2.exists()).unwrap().source, ModelSource::Cli);
+        assert_eq!(choose_model(Some("q4_k_m"), None, None, Path::new(DEFAULT), &fx2.by_name(), &fx2.exists()).unwrap().source, ModelSource::Cli);
     }
 
     #[test]
     fn an_override_that_matches_nothing_does_not_silently_load_the_default() {
         let fx = Fx { files: vec![DEFAULT], names: vec![] };
-        let e = choose_model(None, Some("/env/typo.gguf"), Path::new(DEFAULT), &fx.by_name(), &fx.exists()).unwrap_err();
+        let e = choose_model(None, Some("/env/typo.gguf"), None, Path::new(DEFAULT), &fx.by_name(), &fx.exists()).unwrap_err();
         assert!(e.iter().any(|t| t.contains("$SN_MODEL") && t.contains("no such file")), "{e:?}");
         assert!(e.iter().any(|t| t.contains("not consulted")), "{e:?}");
+    }
+
+    #[test]
+    fn the_config_file_is_an_override_so_the_default_link_is_not_consulted() {
+        // `nova.json` naming an image that does not exist must be an error, not a quiet load of
+        // whatever the default link happens to point at: the file is the machine's stated intent.
+        let fx = Fx { files: vec!["/cfg/model.gguf", "/env/model.gguf", DEFAULT], names: vec![] };
+        let r = choose_model(None, None, Some("/cfg/model.gguf"), Path::new(DEFAULT), &fx.by_name(), &fx.exists()).unwrap();
+        assert_eq!((r.path.to_str().unwrap(), r.source), ("/cfg/model.gguf", ModelSource::Config));
+        // …but it sits below the environment, so a one-off `SN_MODEL=` still wins over the file.
+        let r = choose_model(None, Some("/env/model.gguf"), Some("/cfg/model.gguf"), Path::new(DEFAULT), &fx.by_name(), &fx.exists()).unwrap();
+        assert_eq!(r.source, ModelSource::Env);
+        let e = choose_model(None, None, Some("/cfg/moved.gguf"), Path::new(DEFAULT), &fx.by_name(), &fx.exists()).unwrap_err();
+        assert!(e.iter().any(|t| t.contains("nova.json") && t.contains("no such file")), "{e:?}");
+        assert!(e.iter().any(|t| t.contains("not consulted")), "{e:?}");
+    }
+
+    #[test]
+    fn the_home_order_is_env_then_config_then_the_repository_then_xdg() {
+        let xdg = PathBuf::from("/xdg");
+        let repo = PathBuf::from("/repo/.sn-home");
+        // The whole point of `sn_home_with` taking its inputs: the order is testable without a real
+        // `$SN_HOME`, and the expected answer is part of the row.
+        type Row = (Option<&'static str>, Option<&'static str>, Option<PathBuf>, (PathBuf, HomeSource));
+        let cases: [Row; 5] = [
+            (Some("/env-home"), Some("/cfg-home"), Some(repo.clone()), (PathBuf::from("/env-home"), HomeSource::Env)),
+            (None, Some("/cfg-home"), Some(repo.clone()), (PathBuf::from("/cfg-home"), HomeSource::Config)),
+            (None, None, Some(repo.clone()), (repo.clone(), HomeSource::Repo)),
+            (None, None, None, (xdg.clone(), HomeSource::Xdg)),
+            // A variable set to the empty string is not an answer; neither is a whitespace-only one.
+            (Some("   "), None, Some(repo.clone()), (repo, HomeSource::Repo)),
+        ];
+        for (env, cfg, found, want) in cases {
+            assert_eq!(sn_home_with(env, cfg, found, xdg.clone()), want);
+        }
     }
 
     #[test]
@@ -429,7 +580,7 @@ mod tests {
         // Through the pure resolver and the message builder, so the assertions do not depend on what
         // happens to be registered in `$SN_HOME` on the machine running the test.
         let fx = Fx { files: vec![], names: vec![] };
-        let tried = choose_model(None, None, Path::new(DEFAULT), &fx.by_name(), &fx.exists()).unwrap_err();
+        let tried = choose_model(None, None, None, Path::new(DEFAULT), &fx.by_name(), &fx.exists()).unwrap_err();
         let e = model_not_found_message(None, &tried);
         for want in ["SN_MODEL", "models/default", "q4_k_m", "q4ag-src", "q4ag-double", "ln -sfn"] {
             assert!(e.contains(want), "the error text is missing {want}:\n{e}");

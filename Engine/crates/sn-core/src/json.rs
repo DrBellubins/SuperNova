@@ -43,6 +43,17 @@ impl Json {
         Ok(v)
     }
 
+    /// [`Self::parse`] after [`strip_comments`] — the shape a config file is written in.
+    ///
+    /// A hand-edited file needs to say what each key means, and JSON has no comments. Rather than
+    /// invent a second format (or stuff `_comment` keys into the data, which every reader would have
+    /// to know to skip), a config file is read as JSON with `//` and `/* */` comments removed. The
+    /// grammar itself stays strict: no trailing commas, no single quotes, no `NaN`. Anything that
+    /// parses here parses with [`Self::parse`].
+    pub fn parse_jsonc(text: &str) -> Result<Json> {
+        Json::parse(&strip_comments(text))
+    }
+
     /// Field lookup by exact key (last occurrence wins, as in a map).
     pub fn get(&self, key: &str) -> Option<&Json> {
         match self {
@@ -264,6 +275,57 @@ impl Json {
     {
         Json::Obj(entries.into_iter().map(|(k, v)| (k.into(), v.into())).collect())
     }
+}
+
+/// Remove `//` line comments and `/* */` block comments, leaving string literals alone (a path in a
+/// config can contain `//`, and a comment can contain a quote). Line breaks inside a block comment are
+/// kept, so a parse error still points at the right line. Comments inside a string are not comments:
+/// `"http://x"` survives byte for byte.
+pub fn strip_comments(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < b.len() {
+                    match b[i] {
+                        b'\\' => i += 2,
+                        b'"' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                out.push_str(&text[start..i.min(b.len())]);
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
+                    // Keep the line structure of the file: replacing the comment with spaces of the
+                    // same shape means a syntax error after it still reports the line it is on.
+                    out.push(if b[i] == b'\n' { '\n' } else { ' ' });
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+            }
+            c => {
+                // Copy whole UTF-8 sequences; the byte's length says how many follow.
+                let start = i;
+                i += crate::text::utf8_len(c).max(1);
+                out.push_str(&text[start..i.min(b.len())]);
+            }
+        }
+    }
+    out
 }
 
 fn nl_indent(out: &mut String, indent: Option<&str>, depth: usize) {

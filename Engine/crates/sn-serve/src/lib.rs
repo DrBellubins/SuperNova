@@ -43,6 +43,10 @@ pub struct Info {
     pub cors: bool,
     /// `--parallel`: the captured `n_seq` capacity, reported by `/props`.
     pub parallel: usize,
+    /// The sampling parameters a request that names none runs with (`nova.json`'s `sampling`
+    /// section). Built-in defaults are greedy, so a server with no config file behaves exactly as it
+    /// did before there was one.
+    pub defaults: sn_core::sampler::Params,
 }
 
 #[derive(Clone, Debug)]

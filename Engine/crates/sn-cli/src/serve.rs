@@ -350,21 +350,33 @@ fn request_on(stream: &mut std::net::TcpStream) -> Result<Option<Request>> {
 pub fn cmd_serve(positional: &[String], opt_val: impl Fn(&str) -> Option<String>) -> Result<String> {
     let chosen = crate::model::choose(&opt_val, positional.get(1).cloned(), "sn serve <model.gguf> [--host H] [--port P] [--ctx N] [--parallel N]")?;
     let path = chosen.path;
-    let host = opt_val("--host").unwrap_or_else(|| "127.0.0.1".into());
-    let port: u16 = opt_val("--port").unwrap_or_else(|| "8080".into()).parse().map_err(|_| Error::msg("--port is not a number"))?;
-    let ctx: usize = opt_val("--ctx").and_then(|v| v.parse().ok()).unwrap_or(4096);
-    let parallel: usize = opt_val("--parallel").and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
-    let chunk: usize = opt_val("--chunk").and_then(|v| v.parse().ok()).unwrap_or(512);
-    let kv = match opt_val("--kv") {
+    // A value in `nova.json` says what a flag would otherwise default to, so it is spliced into the
+    // same chain the flag value goes through: one parser, one error message, whether the number came
+    // from the terminal or from the file — and a flag still wins.
+    let cfg = crate::config::get();
+    let sv = |key: &str| cfg.text(&["serve", key]);
+    let host = opt_val("--host").or_else(|| sv("host")).unwrap_or_else(|| "127.0.0.1".into());
+    let port: u16 = opt_val("--port")
+        .or_else(|| sv("port"))
+        .unwrap_or_else(|| "8080".into())
+        .parse()
+        .map_err(|_| Error::msg("--port is not a number"))?;
+    let ctx: usize = opt_val("--ctx").or_else(|| sv("ctx")).and_then(|v| v.parse().ok()).unwrap_or(4096);
+    let parallel: usize = opt_val("--parallel").or_else(|| sv("parallel")).and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    let chunk: usize = opt_val("--chunk").or_else(|| sv("chunk")).and_then(|v| v.parse().ok()).unwrap_or(512);
+    let kv = match opt_val("--kv").or_else(|| sv("kv")) {
         Some(v) => KvKind::parse(&v)?,
         None => KvKind::F16,
     };
-    let alias = opt_val("--alias").unwrap_or_else(|| path.rsplit('/').next().unwrap_or(&path).to_string());
-    let api_keys: Vec<String> = match opt_val("--api-key") {
+    let alias = opt_val("--alias").or_else(|| sv("alias")).unwrap_or_else(|| path.rsplit('/').next().unwrap_or(&path).to_string());
+    let api_keys: Vec<String> = match opt_val("--api-key").or_else(|| sv("api_keys")) {
         Some(v) => v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
         None => Vec::new(),
     };
-    let cors = opt_val("--cors").map(|v| v != "0" && v != "false").unwrap_or(false);
+    let cors = opt_val("--cors")
+        .or_else(|| sv("cors"))
+        .map(|v| v != "0" && v != "false")
+        .unwrap_or(false);
 
     let g = Gguf::open(&path).map_err(|e| Error::msg(format!("{path}: {e}")))?;
     let plan = Plan::build(Hyperparams::from_gguf(&g)?)?;
@@ -382,12 +394,16 @@ pub fn cmd_serve(positional: &[String], opt_val: impl Fn(&str) -> Option<String>
         api_keys,
         cors,
         parallel,
+        // What a request that names no sampling fields runs with. Without a config file this is
+        // `Params::default()`, i.e. greedy, which is what the server has always done.
+        defaults: sn_core::config::sampling_defaults(&cfg),
     };
 
     // Sessions own one sequence each, and the snapshot slots that make prefix reuse legal are the last
     // ones — the deep boundary (end of the last turn) and the shallow one (end of the last prompt), so
     // that `--parallel N` and `--snap` are checked here, at startup, rather than at request time.
     let n_snap = opt_val("--snap")
+        .or_else(|| sv("snap"))
         .and_then(|v| v.parse().ok())
         .unwrap_or(2usize)
         .max(1);
@@ -400,7 +416,7 @@ pub fn cmd_serve(positional: &[String], opt_val: impl Fn(&str) -> Option<String>
         drop_classes: Vec::new(),
         drop_match: None,
         n_chunk: chunk.max(1),
-        n_draft: opt_val("--draft").and_then(|v| v.parse().ok()).unwrap_or(0),
+        n_draft: opt_val("--draft").or_else(|| sv("draft")).and_then(|v| v.parse().ok()).unwrap_or(0),
     };
     let t0 = Instant::now();
     let eng = Engine::open(&g, &plan, &cfg)?;

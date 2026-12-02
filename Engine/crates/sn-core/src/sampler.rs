@@ -143,7 +143,15 @@ pub fn is_greedy(p: &Params) -> bool {
 /// are the aliases. `frequency_penalty`/`presence_penalty` map straight onto `penalty_freq` /
 /// `penalty_present` in this fork (server-schema.cpp:135,138 — no `/10` scaling).
 pub fn from_json(body: &crate::json::Json) -> std::result::Result<Params, String> {
-    let mut p = Params::default();
+    from_json_with(body, Params::default())
+}
+
+/// The same, starting from the defaults a server was configured with (`nova.json`'s `sampling`
+/// section, [`crate::config::sampling_defaults`]) instead of the built-in ones. A request that names
+/// a field still decides that field: the defaults only say what a request that names *nothing* runs,
+/// which is the only place a server's configuration can change what a model outputs.
+pub fn from_json_with(body: &crate::json::Json, defaults: Params) -> std::result::Result<Params, String> {
+    let mut p = defaults;
     // One reader for every numeric field: the first name in the list that is present wins, a `null`
     // is "absent", and anything that is not a number is a 400 naming the field it came in on.
     let num = |name: &str, aliases: &[&str]| -> std::result::Result<Option<f64>, String> {
